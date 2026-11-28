@@ -76,12 +76,12 @@ pub fn trap_handler(tf *raw task.TrapFrame) u64 {
             cr2 := arch.read_cr2()
             is_user := ((*tf).cs & u64(3)) == u64(3)
             if vec == u64(14) && !is_user {
-                if vmm_handle_demand_pf(cr2, (*tf).error_code) || vmm_handle_cow_pf(cr2, (*tf).error_code) {
+                if vmm_handle_demand_pf(cr2, (*tf).error_code) || vmm_handle_cow_pf(cr2, (*tf).error_code) || user_handle_cow_pf(cr2, (*tf).error_code) {
                     << tf as u64
                 }
             }
             if vec == u64(14) && is_user {
-                if user_handle_demand_pf(cr2, (*tf).error_code) {
+                if user_handle_demand_pf(cr2, (*tf).error_code) || user_handle_cow_pf(cr2, (*tf).error_code) {
                     << tf as u64
                 }
             }

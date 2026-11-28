@@ -10,7 +10,7 @@ import time
 
 
 class QemuSession:
-    def __init__(self, kernel_path: str, disk_path: str, nvme_path: str, timeout: float = 15.0):
+    def __init__(self, kernel_path: str, disk_path: str, nvme_path: str, sata_path: str, timeout: float = 15.0):
         self.timeout = timeout
         self.proc = subprocess.Popen(
             [
@@ -31,6 +31,14 @@ class QemuSession:
                 f"file={nvme_path},if=none,format=raw,id=nvme0",
                 "-device",
                 "nvme,serial=xuos0,drive=nvme0",
+                "-drive",
+                f"file={sata_path},if=none,format=raw,id=sata0",
+                "-device",
+                "ich9-ahci,id=ahci",
+                "-device",
+                "ide-hd,drive=sata0,bus=ahci.0",
+                "-device",
+                "virtio-rng-pci",
                 "-netdev",
                 "user,id=n0,guestfwd=tcp:10.0.2.100:8080-cmd:/bin/cat",
                 "-device",
@@ -125,8 +133,10 @@ def main() -> int:
     font_ttf = os.path.join(root_dir, "assets", "font.ttf")
     disk = os.path.join(build_dir, "disk.img")
     nvme_img = os.path.join(build_dir, "nvme.img")
+    sata_img = os.path.join(build_dir, "sata.img")
     mkdisk = os.path.join(root_dir, "scripts", "mkdisk.py")
     mkfat32 = os.path.join(root_dir, "scripts", "mkfat32.py")
+    mkext2 = os.path.join(root_dir, "scripts", "mkext2.py")
     for p in (kernel, hello_elf, fault_elf, linux_app, macos_app, desktop_linux, desktop_macos, font_ttf):
         if not os.path.exists(p):
             print(f"Required build artifact not found: {p}", file=sys.stderr)
@@ -147,8 +157,9 @@ def main() -> int:
         ]
     )
     subprocess.check_call([sys.executable, mkfat32, nvme_img])
+    subprocess.check_call([sys.executable, mkext2, sata_img])
 
-    sess = QemuSession(kernel, disk, nvme_img, timeout=45.0)
+    sess = QemuSession(kernel, disk, nvme_img, sata_img, timeout=45.0)
     try:
         boot_out = sess.read_until("xu-os> ")
         must_contain(boot_out, "Xu OS Test Kernel (x86_64 Long Mode, Freestanding)", "boot")
@@ -185,10 +196,14 @@ def main() -> int:
         must_contain(out_help, "tcptest", "help")
         must_contain(out_help, "nvmetest", "help")
         must_contain(out_help, "isttest", "help")
+        must_contain(out_help, "ucowtest", "help")
+        must_contain(out_help, "ahcitest", "help")
+        must_contain(out_help, "rngtest", "help")
+        must_contain(out_help, "rtctest", "help")
 
         out_self = sess.send_cmd("selftest")
-        must_contain(out_self, "[PASS] 34/34", "selftest")
-        must_contain(out_self, "[SELFTEST] ALL 34 CHECKS PASSED", "selftest")
+        must_contain(out_self, "[PASS] 38/38", "selftest")
+        must_contain(out_self, "[SELFTEST] ALL 38 CHECKS PASSED", "selftest")
 
         out_info = sess.send_cmd("info")
         must_contain(out_info, "CPU Vendor     :", "info")
@@ -356,6 +371,24 @@ def main() -> int:
         must_contain(out_ist, "df_ist=1 nmi_ist=1 guard_page=OK", "isttest")
         must_contain(out_ist, "[IST-GUARD] PASS", "isttest")
 
+        out_ucow = sess.send_cmd("ucowtest")
+        must_contain(out_ucow, "[UCOW] mprotect=OK clone_refcnt=2->1 cow_split=OK isolated=OK reclaim=OK", "ucowtest")
+        must_contain(out_ucow, "[UCOW] PASS", "ucowtest")
+
+        out_ahci = sess.send_cmd("ahcitest")
+        must_contain(out_ahci, "[AHCI-EXT2] port=0 sectors=2048 magic=0xEF53 file=hello.txt bytes=24 rw=OK", "ahcitest")
+        must_contain(out_ahci, "[AHCI-EXT2] PASS", "ahcitest")
+
+        out_rng = sess.send_cmd("rngtest")
+        must_contain(out_rng, "[RNG] virtio-rng-pci samples=64B distinct=", "rngtest")
+        must_contain(out_rng, "seeded=OK", "rngtest")
+        must_contain(out_rng, "[RNG] PASS", "rngtest")
+
+        out_rtc = sess.send_cmd("rtctest")
+        must_contain(out_rtc, "[RTC] utc=", "rtctest")
+        must_contain(out_rtc, "clock_realtime=OK", "rtctest")
+        must_contain(out_rtc, "[RTC] PASS", "rtctest")
+
         out_spawn = sess.send_cmd("spawn")
         must_contain(out_spawn, "[SCHED] Spawned dyn_worker tid=", "spawn")
 
@@ -386,7 +419,7 @@ def main() -> int:
             raise AssertionError(f"[xufs] Expected /tmp/persist.txt == b'XUFS-PERSIST-OK', got {persisted!r}")
 
         print(sess.full_log)
-        print("VERIFICATION PASSED: All 34 kernel subsystems (incl. Kernel W^X+SMEP+SMAP, CoW #PF Refcount, TSS IST1+Guard Page, Dual-Core SMP Scheduler & Pipe IPC, Real MSI-X IRQ, VirtIO-Net ARP/ICMP/DHCPv4/TCP, PCIe NVMe+GPT+FAT32, XuFS CRC32C/Unlink, Static-PIE RELRO, Mach-O __DATA_CONST, and User TLS) verified in QEMU!")
+        print("VERIFICATION PASSED: All 38 kernel subsystems (incl. Kernel W^X+SMEP+SMAP, User mprotect+CoW #PF, TSS IST1+Guard Page, Dual-Core SMP Scheduler & Pipe IPC, Real MSI-X IRQ, VirtIO-Net ARP/ICMP/DHCPv4/TCP, PCIe NVMe+GPT+FAT32, PCIe SATA AHCI+ext2, VirtIO-PCI RNG, CMOS RTC, XuFS CRC32C/Unlink, Static-PIE RELRO, Mach-O __DATA_CONST, and User TLS) verified in QEMU!")
         return 0
     finally:
         sess.close()

@@ -378,6 +378,120 @@ pub fn vmm_destroy_user_pml4(user_pml4 u64) {
     }
 }
 
+fn vmm_clone_pt_cow(src_pt u64, dst_pml4 u64, i4 int, i3 int, i2 int, st *raw VmmState, flush_src bool) bool {
+    unsafe {
+        $dst_pt := u64(0)
+        $i1 := 0
+        while i1 < 512 {
+            src_slot := (src_pt + u64(i1 * 8)) as *raw u64
+            pte := *src_slot
+            if (pte & u64(VMM_PAGE_PRESENT | VMM_PAGE_USER)) == u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) {
+                if dst_pt == u64(0) {
+                    pdpt := vmm_ensure_next_table(dst_pml4, i4, st, true)
+                    if pdpt == u64(0) { << false }
+                    pd := vmm_ensure_next_table(pdpt, i3, st, true)
+                    if pd == u64(0) { << false }
+                    dst_pt = vmm_ensure_next_table(pd, i2, st, true)
+                    if dst_pt == u64(0) { << false }
+                }
+                pa := pte & u64(VMM_ADDR_MASK)
+                if pmm_ref_inc(pa) == u16(0) {
+                    << false
+                }
+                ro_cow_pte := pa | (pte & VMM_PAGE_NX) | u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) | VMM_PAGE_COW
+                *src_slot = ro_cow_pte
+                *((dst_pt + u64(i1 * 8)) as *raw u64) = ro_cow_pte
+                (*st).active_mapped_pages += 1
+                if flush_src {
+                    va := (u64(i4) << u64(39)) | (u64(i3) << u64(30)) | (u64(i2) << u64(21)) | (u64(i1) << u64(12))
+                    arch.invlpg(va)
+                }
+            }
+            i1 += 1
+        }
+    }
+    << true
+}
+
+fn vmm_clone_pd_cow(src_pd u64, dst_pml4 u64, i4 int, i3 int, i2_start int, i2_end int, st *raw VmmState, flush_src bool) bool {
+    unsafe {
+        $i2 := i2_start
+        while i2 < i2_end {
+            e2 := *((src_pd + u64(i2 * 8)) as *raw u64)
+            if (e2 & u64(VMM_PAGE_PRESENT)) != u64(0) && (e2 & u64(VMM_PAGE_HUGE)) == u64(0) {
+                if !vmm_clone_pt_cow(e2 & u64(VMM_ADDR_MASK), dst_pml4, i4, i3, i2, st, flush_src) {
+                    << false
+                }
+            }
+            i2 += 1
+        }
+    }
+    << true
+}
+
+pub fn vmm_clone_user_pml4_cow(src_pml4 u64) u64 {
+    if src_pml4 == u64(0) || src_pml4 == vmm_kernel_pml4() {
+        << u64(0)
+    }
+    dst_pml4 := vmm_create_user_pml4()
+    if dst_pml4 == u64(0) {
+        << u64(0)
+    }
+    $ok := true
+    unsafe {
+        st := vmm_state()
+        guard := (*st).lock.acquire()
+        flush_src := arch.read_cr3() == src_pml4
+
+        e4_0 := *((src_pml4) as *raw u64)
+        if (e4_0 & u64(VMM_PAGE_PRESENT)) != u64(0) {
+            src_pdpt := e4_0 & u64(VMM_ADDR_MASK)
+            e3_0 := *((src_pdpt) as *raw u64)
+            if (e3_0 & u64(VMM_PAGE_PRESENT)) != u64(0) && (e3_0 & u64(VMM_PAGE_HUGE)) == u64(0) {
+                if !vmm_clone_pd_cow(e3_0 & u64(VMM_ADDR_MASK), dst_pml4, 0, 0, 2, 8, st, flush_src) {
+                    ok = false
+                }
+            }
+            $i3_hi := 4
+            while ok && i3_hi < 512 {
+                e3 := *((src_pdpt + u64(i3_hi * 8)) as *raw u64)
+                if (e3 & u64(VMM_PAGE_PRESENT)) != u64(0) && (e3 & u64(VMM_PAGE_HUGE)) == u64(0) {
+                    if !vmm_clone_pd_cow(e3 & u64(VMM_ADDR_MASK), dst_pml4, 0, i3_hi, 0, 512, st, flush_src) {
+                        ok = false
+                        <-
+                    }
+                }
+                i3_hi += 1
+            }
+        }
+
+        $i4 := 1
+        while ok && i4 < 512 {
+            e4 := *((src_pml4 + u64(i4 * 8)) as *raw u64)
+            if (e4 & u64(VMM_PAGE_PRESENT)) != u64(0) {
+                src_pdpt := e4 & u64(VMM_ADDR_MASK)
+                $i3 := 0
+                while ok && i3 < 512 {
+                    e3 := *((src_pdpt + u64(i3 * 8)) as *raw u64)
+                    if (e3 & u64(VMM_PAGE_PRESENT)) != u64(0) && (e3 & u64(VMM_PAGE_HUGE)) == u64(0) {
+                        if !vmm_clone_pd_cow(e3 & u64(VMM_ADDR_MASK), dst_pml4, i4, i3, 0, 512, st, flush_src) {
+                            ok = false
+                            <-
+                        }
+                    }
+                    i3 += 1
+                }
+            }
+            i4 += 1
+        }
+    }
+    if !ok {
+        vmm_destroy_user_pml4(dst_pml4)
+        << u64(0)
+    }
+    << dst_pml4
+}
+
 pub fn vmm_unmap_and_free_range(pml4 u64, start_va u64, len u64) {
     if pml4 == u64(0) || len == u64(0) {
         <<

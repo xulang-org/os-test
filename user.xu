@@ -481,6 +481,51 @@ pub fn user_handle_demand_pf(cr2 u64, err u64) bool {
     << true
 }
 
+pub fn user_handle_cow_pf(cr2 u64, err u64) bool {
+    if (err & u64(3)) != u64(3) {
+        << false
+    }
+    unsafe {
+        cl := cpu_local()
+        pml4 := (*cl).active_user_pml4
+        if pml4 == u64(0) {
+            << false
+        }
+        page_va := cr2 - (cr2 & u64(0xFFF))
+        pte := vmm_get_pte(pml4, page_va)
+        cow_mask := u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) | VMM_PAGE_COW
+        if (pte & cow_mask) != cow_mask || (pte & u64(VMM_PAGE_WRITABLE)) != u64(0) {
+            << false
+        }
+        old_pa := pte & u64(VMM_ADDR_MASK)
+        rc := pmm_ref_count(old_pa)
+        if rc == u16(0) {
+            << false
+        }
+        rw_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_USER) | (pte & vmm_nx_bit())
+        if rc > u16(1) {
+            new_pa := pmm_alloc_frame()
+            if new_pa == u64(0) {
+                << false
+            }
+            mem.memcpy(new_pa as *raw u8, old_pa as *raw u8, PAGE_SIZE)
+            if !vmm_map_page(pml4, page_va, new_pa, rw_flags) {
+                pmm_free_frame(new_pa)
+                << false
+            }
+            _ := pmm_ref_dec(old_pa)
+        } else {
+            if !vmm_protect_page(pml4, page_va, rw_flags) {
+                << false
+            }
+        }
+        arch.invlpg(page_va)
+        vs := vmm_state()
+        (*vs).cow_faults += u64(1)
+    }
+    << true
+}
+
 fn sys_open_vdev(path_ptr u64) u64 {
     p_fb0 := "/dev/fb0"
     p_in := "/dev/input"
@@ -920,17 +965,63 @@ fn sys_munmap_anon(addr u64, len u64) u64 {
     << u64(0)
 }
 
+fn sys_mprotect(addr u64, len u64, prot u64) u64 {
+    if len == u64(0) {
+        << u64(0)
+    }
+    if (addr & u64(0xFFF)) != u64(0) {
+        << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
+    }
+    unsafe {
+        cl := cpu_local()
+        pml4 := (*cl).active_user_pml4
+        cursor := (*cl).mmap_cursor
+        if pml4 == u64(0) || addr < USER_MMAP_BASE || addr >= cursor {
+            << u64(0)
+        }
+        $aligned := ((len + u64(4095)) / u64(4096)) * u64(4096)
+        max_avail := cursor - addr
+        if aligned == u64(0) || aligned > max_avail {
+            aligned = max_avail
+        }
+        $base_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_USER)
+        if (prot & u64(4)) == u64(0) {
+            base_flags = base_flags | vmm_nx_bit()
+        }
+        $rw_flags := base_flags
+        if (prot & u64(2)) != u64(0) {
+            rw_flags = rw_flags | u64(VMM_PAGE_WRITABLE)
+        }
+        $va := addr
+        end_va := addr + aligned
+        while va < end_va {
+            pte := vmm_get_pte(pml4, va)
+            if (pte & u64(VMM_PAGE_PRESENT)) != u64(0) {
+                $eff_flags := rw_flags
+                if (pte & VMM_PAGE_COW) != u64(0) {
+                    if (prot & u64(2)) == u64(0) || pmm_ref_count(pte & u64(VMM_ADDR_MASK)) > u16(1) {
+                        eff_flags = base_flags | VMM_PAGE_COW
+                    }
+                }
+                _ := vmm_protect_page(pml4, va, eff_flags)
+            }
+            va += u64(4096)
+        }
+    }
+    << u64(0)
+}
+
 fn sys_clock_gettime(ts_ptr u64) u64 {
     if !user_range_ok(ts_ptr, u64(16), u64(16)) {
         << 0xFFFFFFFFFFFFFFF2u64
     }
-    ticks := trap_ticks()
-    sec := ticks / u64(100)
-    nsec := (ticks % u64(100)) * u64(10000000)
+    $sec := u64(0)
+    $subticks := u64(0)
     unsafe {
+        rtc_unix_clock(($&sec) as *raw u64, ($&subticks) as *raw u64)
         $ts := [2]u64{}
         ts[0] = sec
-        ts[1] = nsec
+        ts[1] = subticks * u64(10000000)
         if !user_copy_to_user(ts_ptr, ($&ts[0]) as *raw u8, usize(16)) {
             << 0xFFFFFFFFFFFFFFF2u64
         }
@@ -945,13 +1036,13 @@ fn sys_gettimeofday(tv_ptr u64) u64 {
     if !user_range_ok(tv_ptr, u64(16), u64(16)) {
         << 0xFFFFFFFFFFFFFFF2u64
     }
-    ticks := trap_ticks()
-    sec := ticks / u64(100)
-    usec := (ticks % u64(100)) * u64(10000)
+    $sec := u64(0)
+    $subticks := u64(0)
     unsafe {
+        rtc_unix_clock(($&sec) as *raw u64, ($&subticks) as *raw u64)
         $tv := [2]u64{}
         tv[0] = sec
-        tv[1] = usec
+        tv[1] = subticks * u64(10000)
         if !user_copy_to_user(tv_ptr, ($&tv[0]) as *raw u8, usize(16)) {
             << 0xFFFFFFFFFFFFFFF2u64
         }
@@ -1046,7 +1137,10 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             if dnr == u64(MAC_MUNMAP) {
                 << sys_munmap_anon(a0, a1)
             }
-            if dnr == u64(MAC_MPROTECT) || dnr == u64(MAC_FCNTL) {
+            if dnr == u64(MAC_MPROTECT) {
+                << sys_mprotect(a0, a1, a2)
+            }
+            if dnr == u64(MAC_FCNTL) {
                 << u64(0)
             }
             if dnr == u64(MAC_GETPID) || dnr == u64(MAC_THREAD_SELFID) {
@@ -1130,7 +1224,10 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
         if nr == u64(LNX_MUNMAP) {
             << sys_munmap_anon(a0, a1)
         }
-        if nr == u64(LNX_MPROTECT) || nr == u64(LNX_FCNTL) || nr == u64(LNX_SCHED_YIELD) ||
+        if nr == u64(LNX_MPROTECT) {
+            << sys_mprotect(a0, a1, a2)
+        }
+        if nr == u64(LNX_FCNTL) || nr == u64(LNX_SCHED_YIELD) ||
            nr == u64(LNX_RT_SIGACTION) || nr == u64(LNX_RT_SIGPROCMASK) || nr == u64(LNX_FUTEX) {
             << u64(0)
         }
@@ -2302,6 +2399,186 @@ pub fn user_smap_self_test() bool {
     }
     if ok {
         serial_puts("[SMAP] cr4_smap=1 fmask_ac=1 copy_user=OK kptr_reject=1 OK\n")
+    }
+    << ok
+}
+
+pub fn user_cow_mprotect_self_test() bool {
+    free_before := pmm_free_frames()
+    $pt_before := 0
+    $cf_before := u64(0)
+    unsafe {
+        vs := vmm_state()
+        pt_before = (*vs).pt_frames_allocated
+        cf_before = (*vs).cow_faults
+    }
+
+    parent_pml4 := vmm_create_user_pml4()
+    if parent_pml4 == u64(0) {
+        << false
+    }
+    orig_pa := pmm_alloc_frame()
+    if orig_pa == u64(0) {
+        vmm_destroy_user_pml4(parent_pml4)
+        << false
+    }
+
+    unsafe {
+        *(orig_pa as *raw u64) = 0x1122334455667788u64
+        *((orig_pa + u64(8)) as *raw u64) = 0xAABBCCDDEEFF0011u64
+    }
+
+    test_va := USER_MMAP_BASE + u64(0x1000)
+    rw_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_USER) | vmm_nx_bit()
+    if !vmm_map_page(parent_pml4, test_va, orig_pa, rw_flags) {
+        pmm_free_frame(orig_pa)
+        vmm_destroy_user_pml4(parent_pml4)
+        << false
+    }
+
+    $ok := true
+    $saved_pml4 := u64(0)
+    $saved_cursor := u64(0)
+    unsafe {
+        cl := cpu_local()
+        saved_pml4 = (*cl).active_user_pml4
+        saved_cursor = (*cl).mmap_cursor
+        (*cl).active_user_pml4 = parent_pml4
+        (*cl).mmap_cursor = USER_MMAP_BASE + u64(0x4000)
+    }
+
+    nx_bit := vmm_nx_bit()
+    // 1. sys_mprotect RO (prot=1 -> NX set, WRITABLE clear)
+    if sys_mprotect(test_va, u64(4096), u64(1)) != u64(0) {
+        ok = false
+    }
+    pte_ro := vmm_get_pte(parent_pml4, test_va)
+    if (pte_ro & u64(VMM_PAGE_PRESENT | VMM_PAGE_USER)) != u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) ||
+       (pte_ro & u64(VMM_PAGE_WRITABLE)) != u64(0) ||
+       (pte_ro & nx_bit) != nx_bit {
+        ok = false
+    }
+
+    // 2. sys_mprotect RX (prot=5 -> WRITABLE clear, NX clear)
+    if sys_mprotect(test_va, u64(4096), u64(5)) != u64(0) {
+        ok = false
+    }
+    pte_rx := vmm_get_pte(parent_pml4, test_va)
+    if (pte_rx & u64(VMM_PAGE_PRESENT | VMM_PAGE_USER)) != u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) ||
+       (pte_rx & u64(VMM_PAGE_WRITABLE)) != u64(0) ||
+       (pte_rx & VMM_PAGE_NX) != u64(0) {
+        ok = false
+    }
+
+    // 3. sys_mprotect RW (prot=3 -> WRITABLE set, NX set)
+    if sys_mprotect(test_va, u64(4096), u64(3)) != u64(0) {
+        ok = false
+    }
+    pte_rw := vmm_get_pte(parent_pml4, test_va)
+    if (pte_rw & u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_USER)) != u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_USER) ||
+       (pte_rw & nx_bit) != nx_bit {
+        ok = false
+    }
+
+    // 4. Out-of-range mprotect must safely no-op and return 0
+    if sys_mprotect(u64(0x600000), u64(4096), u64(1)) != u64(0) {
+        ok = false
+    }
+
+    child_pml4 := vmm_clone_user_pml4_cow(parent_pml4)
+    if child_pml4 == u64(0) {
+        unsafe {
+            cl := cpu_local()
+            (*cl).active_user_pml4 = saved_pml4
+            (*cl).mmap_cursor = saved_cursor
+        }
+        vmm_destroy_user_pml4(parent_pml4)
+        << false
+    }
+
+    if pmm_ref_count(orig_pa) != u16(2) {
+        ok = false
+    }
+    if vmm_translate(parent_pml4, test_va) != orig_pa || vmm_translate(child_pml4, test_va) != orig_pa {
+        ok = false
+    }
+    cow_mask := u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) | VMM_PAGE_COW
+    p_cow := vmm_get_pte(parent_pml4, test_va)
+    c_cow := vmm_get_pte(child_pml4, test_va)
+    if (p_cow & cow_mask) != cow_mask || (p_cow & u64(VMM_PAGE_WRITABLE)) != u64(0) {
+        ok = false
+    }
+    if (c_cow & cow_mask) != cow_mask || (c_cow & u64(VMM_PAGE_WRITABLE)) != u64(0) {
+        ok = false
+    }
+
+    // Trigger genuine hardware CoW #PF split on child_pml4 under SMAP
+    unsafe {
+        cl := cpu_local()
+        irq_flags := arch.irq_save()
+        orig_cr3 := arch.read_cr3()
+        (*cl).active_user_pml4 = child_pml4
+        arch.write_cr3(child_pml4)
+
+        smap_stac()
+        vp := test_va as *raw u64
+        if *vp != 0x1122334455667788u64 {
+            ok = false
+        }
+        *vp = 0xDEADBEEFCAFEBABEu64
+        if *vp != 0xDEADBEEFCAFEBABEu64 {
+            ok = false
+        }
+        smap_clac()
+
+        arch.write_cr3(orig_cr3)
+        (*cl).active_user_pml4 = saved_pml4
+        (*cl).mmap_cursor = saved_cursor
+        arch.irq_restore(irq_flags)
+    }
+
+    child_pa := vmm_translate(child_pml4, test_va)
+    if child_pa == u64(0) || child_pa == orig_pa {
+        ok = false
+    }
+    if vmm_translate(parent_pml4, test_va) != orig_pa {
+        ok = false
+    }
+    if pmm_ref_count(orig_pa) != u16(1) {
+        ok = false
+    }
+    unsafe {
+        vs := vmm_state()
+        if (*vs).cow_faults != cf_before + u64(1) {
+            ok = false
+        }
+        if *(orig_pa as *raw u64) != 0x1122334455667788u64 {
+            ok = false
+        }
+        if *(child_pa as *raw u64) != 0xDEADBEEFCAFEBABEu64 || *((child_pa + u64(8)) as *raw u64) != 0xAABBCCDDEEFF0011u64 {
+            ok = false
+        }
+    }
+    c_after := vmm_get_pte(child_pml4, test_va)
+    if (c_after & u64(VMM_PAGE_WRITABLE)) == u64(0) || (c_after & VMM_PAGE_COW) != u64(0) {
+        ok = false
+    }
+
+    vmm_destroy_user_pml4(child_pml4)
+    vmm_destroy_user_pml4(parent_pml4)
+
+    unsafe {
+        vs := vmm_state()
+        if (*vs).pt_frames_allocated != pt_before {
+            ok = false
+        }
+    }
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+
+    if ok {
+        serial_puts("[UCOW] mprotect=OK clone_refcnt=2->1 cow_split=OK isolated=OK reclaim=OK\n")
     }
     << ok
 }

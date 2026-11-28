@@ -1,0 +1,288 @@
+@main
+$freestanding
+
+#core/arch
+#core/sync
+
+const RTC_CMOS_ADDR = 0x70
+const RTC_CMOS_DATA = 0x71
+const RTC_REG_SEC = 0x00
+const RTC_REG_MIN = 0x02
+const RTC_REG_HOUR = 0x04
+const RTC_REG_DAY = 0x07
+const RTC_REG_MONTH = 0x08
+const RTC_REG_YEAR = 0x09
+const RTC_REG_STATUS_A = 0x0A
+const RTC_REG_STATUS_B = 0x0B
+const RTC_REG_CENTURY = 0x32
+const RTC_MIN_VALID_EPOCH = 1704067200u64
+
+@repr("C")
+struct RtcRawSample {
+    pub sec u8
+    pub min u8
+    pub hour u8
+    pub day u8
+    pub month u8
+    pub year u8
+    pub century u8
+    pub reg_b u8
+}
+
+static $g_boot_epoch u64 = 0
+static $g_boot_ticks u64 = 0
+static $g_rtc_ready sync.AtomicU64
+
+fn rtc_cmos_read_reg(reg u8) u8 {
+    unsafe {
+        arch.out8(u16(RTC_CMOS_ADDR), reg & u8(0x7F))
+        << arch.in8(u16(RTC_CMOS_DATA))
+    }
+}
+
+fn rtc_wait_uip_clear() {
+    $spins := 0
+    while spins < 1000000 {
+        if (rtc_cmos_read_reg(u8(RTC_REG_STATUS_A)) & u8(0x80)) == u8(0) {
+            <<
+        }
+        unsafe { arch.pause() }
+        spins += 1
+    }
+}
+
+fn rtc_read_raw_sample() RtcRawSample {
+    rtc_wait_uip_clear()
+    << RtcRawSample{
+        sec: rtc_cmos_read_reg(u8(RTC_REG_SEC)),
+        min: rtc_cmos_read_reg(u8(RTC_REG_MIN)),
+        hour: rtc_cmos_read_reg(u8(RTC_REG_HOUR)),
+        day: rtc_cmos_read_reg(u8(RTC_REG_DAY)),
+        month: rtc_cmos_read_reg(u8(RTC_REG_MONTH)),
+        year: rtc_cmos_read_reg(u8(RTC_REG_YEAR)),
+        century: rtc_cmos_read_reg(u8(RTC_REG_CENTURY)),
+        reg_b: rtc_cmos_read_reg(u8(RTC_REG_STATUS_B))
+    }
+}
+
+fn rtc_samples_equal(a RtcRawSample, b RtcRawSample) bool {
+    << a.sec == b.sec && a.min == b.min && a.hour == b.hour &&
+       a.day == b.day && a.month == b.month && a.year == b.year &&
+       a.century == b.century && a.reg_b == b.reg_b
+}
+
+fn rtc_bcd_to_bin(v u8) int {
+    << int(v >> u8(4)) * 10 + int(v & u8(0x0F))
+}
+
+fn rtc_decode_field(v u8, is_binary bool) int {
+    if is_binary {
+        << int(v)
+    }
+    << rtc_bcd_to_bin(v)
+}
+
+fn rtc_is_leap(year int) bool {
+    if (year % 400) == 0 { << true }
+    if (year % 100) == 0 { << false }
+    << (year % 4) == 0
+}
+
+fn rtc_month_days(month int, leap bool) int {
+    if month == 2 {
+        if leap { << 29 }
+        << 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        << 30
+    }
+    << 31
+}
+
+fn rtc_to_unix_epoch(year int, month int, day int, hour int, minute int, sec int) u64 {
+    if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 {
+        << u64(0)
+    }
+    $days := 0
+    $y := 1970
+    while y < year {
+        if rtc_is_leap(y) {
+            days += 366
+        } else {
+            days += 365
+        }
+        y += 1
+    }
+    leap := rtc_is_leap(year)
+    $m := 1
+    while m < month {
+        days += rtc_month_days(m, leap)
+        m += 1
+    }
+    days += day - 1
+    << u64(days) * u64(86400) + u64(hour) * u64(3600) + u64(minute) * u64(60) + u64(sec)
+}
+
+pub fn rtc_cmos_read_epoch(out_y *raw int, out_m *raw int, out_d *raw int, out_h *raw int, out_min *raw int, out_s *raw int) u64 {
+    $sample := RtcRawSample{sec: u8(0), min: u8(0), hour: u8(0), day: u8(0), month: u8(0), year: u8(0), century: u8(0), reg_b: u8(0)}
+    unsafe {
+        irq_flags := arch.irq_save()
+        $prev := rtc_read_raw_sample()
+        $tries := 0
+        while tries < 64 {
+            cur := rtc_read_raw_sample()
+            if rtc_samples_equal(prev, cur) {
+                sample = cur
+                <-
+            }
+            prev = cur
+            tries += 1
+        }
+        if tries >= 64 {
+            sample = prev
+        }
+        arch.irq_restore(irq_flags)
+    }
+
+    is_binary := (sample.reg_b & u8(0x04)) != u8(0)
+    is_24h := (sample.reg_b & u8(0x02)) != u8(0)
+    is_pm := (sample.hour & u8(0x80)) != u8(0)
+
+    sec := rtc_decode_field(sample.sec, is_binary)
+    minute := rtc_decode_field(sample.min, is_binary)
+    $hour := rtc_decode_field(sample.hour & u8(0x7F), is_binary)
+    if !is_24h {
+        if is_pm {
+            if hour < 12 { hour += 12 }
+        } else {
+            if hour == 12 { hour = 0 }
+        }
+    } else {
+        hour = rtc_decode_field(sample.hour, is_binary)
+    }
+    day := rtc_decode_field(sample.day, is_binary)
+    month := rtc_decode_field(sample.month, is_binary)
+    yr2 := rtc_decode_field(sample.year, is_binary)
+    cent := rtc_decode_field(sample.century, is_binary)
+
+    $year := 2000 + yr2
+    if cent >= 19 && cent <= 21 {
+        year = cent * 100 + yr2
+    } else if yr2 >= 70 {
+        year = 1900 + yr2
+    }
+
+    unsafe {
+        if (out_y as usize) != usize(0) { *out_y = year }
+        if (out_m as usize) != usize(0) { *out_m = month }
+        if (out_d as usize) != usize(0) { *out_d = day }
+        if (out_h as usize) != usize(0) { *out_h = hour }
+        if (out_min as usize) != usize(0) { *out_min = minute }
+        if (out_s as usize) != usize(0) { *out_s = sec }
+    }
+    << rtc_to_unix_epoch(year, month, day, hour, minute, sec)
+}
+
+pub fn rtc_init() {
+    unsafe {
+        irq_flags := arch.irq_save()
+        $y := 0
+        $m := 0
+        $d := 0
+        $h := 0
+        $mi := 0
+        $s := 0
+        epoch := rtc_cmos_read_epoch(($&y) as *raw int, ($&m) as *raw int, ($&d) as *raw int, ($&h) as *raw int, ($&mi) as *raw int, ($&s) as *raw int)
+        ticks := trap_ticks()
+        g_boot_epoch = epoch
+        g_boot_ticks = ticks
+        g_rtc_ready.store(u64(1))
+        arch.irq_restore(irq_flags)
+    }
+}
+
+pub fn rtc_unix_clock(out_sec *raw u64, out_subticks *raw u64) {
+    unsafe {
+        if g_rtc_ready.load() == u64(0) {
+            rtc_init()
+        }
+        ticks := trap_ticks()
+        $elapsed := u64(0)
+        if ticks >= g_boot_ticks {
+            elapsed = ticks - g_boot_ticks
+        }
+        if (out_sec as usize) != usize(0) {
+            *out_sec = g_boot_epoch + (elapsed / u64(100))
+        }
+        if (out_subticks as usize) != usize(0) {
+            *out_subticks = elapsed % u64(100)
+        }
+    }
+}
+
+pub fn rtc_unix_seconds() u64 {
+    $sec := u64(0)
+    $subticks := u64(0)
+    unsafe {
+        rtc_unix_clock(($&sec) as *raw u64, ($&subticks) as *raw u64)
+    }
+    << sec
+}
+
+fn rtc_put_2d(v int) {
+    serial_putc(u8(48 + ((v / 10) % 10)))
+    serial_putc(u8(48 + (v % 10)))
+}
+
+fn rtc_put_4d(v int) {
+    serial_putc(u8(48 + ((v / 1000) % 10)))
+    serial_putc(u8(48 + ((v / 100) % 10)))
+    serial_putc(u8(48 + ((v / 10) % 10)))
+    serial_putc(u8(48 + (v % 10)))
+}
+
+fn rtc_put_u64(v u64) {
+    if v >= u64(10) {
+        rtc_put_u64(v / u64(10))
+    }
+    serial_putc(u8(48 + int(v % u64(10))))
+}
+
+pub fn rtc_self_test() bool {
+    $y := 0
+    $m := 0
+    $d := 0
+    $h := 0
+    $mi := 0
+    $s := 0
+    $epoch := u64(0)
+    unsafe {
+        epoch = rtc_cmos_read_epoch(($&y) as *raw int, ($&m) as *raw int, ($&d) as *raw int, ($&h) as *raw int, ($&mi) as *raw int, ($&s) as *raw int)
+    }
+    if y < 2024 || y > 2099 || m < 1 || m > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59 {
+        << false
+    }
+    if epoch < RTC_MIN_VALID_EPOCH {
+        << false
+    }
+    now_sec := rtc_unix_seconds()
+    if now_sec < epoch - u64(2) {
+        << false
+    }
+    serial_puts("[RTC] utc=")
+    rtc_put_4d(y)
+    serial_putc(u8(45))
+    rtc_put_2d(m)
+    serial_putc(u8(45))
+    rtc_put_2d(d)
+    serial_putc(u8(32))
+    rtc_put_2d(h)
+    serial_putc(u8(58))
+    rtc_put_2d(mi)
+    serial_putc(u8(58))
+    rtc_put_2d(s)
+    serial_puts(" epoch=")
+    rtc_put_u64(epoch)
+    serial_puts(" clock_realtime=OK\n")
+    << true
+}

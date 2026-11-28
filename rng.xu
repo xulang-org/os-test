@@ -1,0 +1,553 @@
+@main
+$freestanding
+
+#core/arch
+#core/mem
+#core/pci
+#core/sync
+#core/virtio
+
+const VIRTIO_RNG_DEV_LEGACY = 0x1005
+const VIRTIO_RNG_DEV_MODERN = 0x1044
+const RNG_DMA_PAGES = 2
+const RNG_DMA_BYTES = 8192
+const RNG_MAX_QUEUE_SIZE = 16
+const RNG_MAX_BYTES = 4096
+
+@repr("C")
+struct RngState {
+    pub ready u64
+    pub is_modern u32
+    pub q_size u32
+    pub io_base u16
+    pub avail_idx u16
+    pub last_used u16
+    pub pci_bus u8
+    pub pci_dev u8
+    pub pci_func u8
+    pub pad0 u8
+    pub bounce_cap u32
+    pub dma_base u64
+    pub common_cfg u64
+    pub isr_cfg u64
+    pub notify_addr u64
+    pub desc_addr u64
+    pub avail_addr u64
+    pub used_addr u64
+    pub bounce_phys u64
+    pub lock sync.IrqSpinlock
+}
+
+@align(64)
+static $g_rng_state RngState
+
+fn rng_align_up_4k(v u64) u64 {
+    << ((v + u64(4095)) / u64(4096)) * u64(4096)
+}
+
+fn rng_align_down_4k(v u64) u64 {
+    << v - (v & u64(4095))
+}
+
+fn rng_read_mmio_bar(bus u8, dev u8, func u8, bar_idx u8) u64 {
+    if bar_idx >= u8(6) {
+        << u64(0)
+    }
+    reg := u8(0x10 + int(bar_idx) * 4)
+    lo := pci.pci_read32(bus, dev, func, reg)
+    if (lo & u32(1)) != u32(0) {
+        << u64(0)
+    }
+    $base := u64(lo & u32(0xFFFFFFF0))
+    if (lo & u32(6)) == u32(4) && bar_idx < u8(5) {
+        hi := pci.pci_read32(bus, dev, func, u8(0x10 + (int(bar_idx) + 1) * 4))
+        base = base | (u64(hi) << u64(32))
+    }
+    << base
+}
+
+fn rng_probe_modern_caps(vdev &pci.PciDevice, out *raw virtio.VirtioPciModernCaps) bool {
+    if (out as usize) == usize(0) {
+        << false
+    }
+    status := pci.pci_read16(vdev.bus, vdev.dev, vdev.func, u8(0x06))
+    if (status & u16(0x0010)) == u16(0) {
+        << false
+    }
+
+    $cap_off := pci.pci_read8(vdev.bus, vdev.dev, vdev.func, u8(0x34)) & u8(0xFC)
+    $common := u64(0)
+    $notify := u64(0)
+    $isr := u64(0)
+    $devcfg := u64(0)
+    $mult := u32(0)
+    $min_pa := u64(0)
+    $max_pa := u64(0)
+    $steps := 0
+
+    while cap_off >= u8(0x40) && steps < 48 {
+        d0 := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, cap_off)
+        cap_id := d0 & u32(0xFF)
+        next_off := u8((d0 >> u32(8)) & u32(0xFC))
+        if cap_id == u32(pci.PCI_CAP_VENDOR) {
+            cfg_type := (d0 >> u32(24)) & u32(0xFF)
+            d1 := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 4))
+            bar_idx := u8(d1 & u32(0xFF))
+            off := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 8))
+            $length := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 12))
+            if length == u32(0) || length > u32(0x10000) {
+                length = u32(4096)
+            }
+            bar_base := rng_read_mmio_bar(vdev.bus, vdev.dev, vdev.func, bar_idx)
+            if bar_base != u64(0) {
+                pa := bar_base + u64(off)
+                pa_end := pa + u64(length)
+                if cfg_type == u32(virtio.VIRTIO_PCI_CAP_COMMON_CFG) && common == u64(0) {
+                    common = pa
+                } else if cfg_type == u32(virtio.VIRTIO_PCI_CAP_NOTIFY_CFG) && notify == u64(0) {
+                    notify = pa
+                    mult = pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 16))
+                } else if cfg_type == u32(virtio.VIRTIO_PCI_CAP_ISR_CFG) && isr == u64(0) {
+                    isr = pa
+                } else if cfg_type == u32(virtio.VIRTIO_PCI_CAP_DEVICE_CFG) && devcfg == u64(0) {
+                    devcfg = pa
+                }
+                if cfg_type >= u32(virtio.VIRTIO_PCI_CAP_COMMON_CFG) && cfg_type <= u32(virtio.VIRTIO_PCI_CAP_DEVICE_CFG) {
+                    if min_pa == u64(0) || pa < min_pa {
+                        min_pa = pa
+                    }
+                    if pa_end > max_pa {
+                        max_pa = pa_end
+                    }
+                }
+            }
+        }
+        if next_off == cap_off {
+            <-
+        }
+        cap_off = next_off
+        steps += 1
+    }
+
+    if common == u64(0) || notify == u64(0) || min_pa == u64(0) {
+        << false
+    }
+
+    aligned_base := rng_align_down_4k(min_pa)
+    aligned_end := rng_align_up_4k(max_pa)
+    span := aligned_end - aligned_base
+    if span == u64(0) || span > u64(0x100000) {
+        << false
+    }
+
+    unsafe {
+        *out = virtio.VirtioPciModernCaps{
+            pci_dev: vdev.dev,
+            pad0: u8(0),
+            pad1: u16(0),
+            notify_off_multiplier: mult,
+            bar_phys: aligned_base,
+            bar_span: span,
+            common_cfg: common,
+            notify_base: notify,
+            isr_cfg: isr,
+            device_cfg: devcfg
+        }
+    }
+    << true
+}
+
+fn rng_map_mmio_span(bar_phys u64, bar_span u64) bool {
+    pml4 := vmm_kernel_pml4()
+    mmio_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_PCD | VMM_PAGE_PWT) | vmm_nx_bit()
+    $off := u64(0)
+    while off < bar_span {
+        pa := bar_phys + off
+        if !vmm_map_page(pml4, pa, pa, mmio_flags) {
+            << false
+        }
+        off += u64(4096)
+    }
+    << true
+}
+
+fn rng_init_modern(vdev &pci.PciDevice, caps &virtio.VirtioPciModernCaps, dma_base u64) bool {
+    if !rng_map_mmio_span(caps.bar_phys, caps.bar_span) {
+        << false
+    }
+
+    pci.pci_enable_bus_master(vdev.bus, vdev.dev, vdev.func)
+
+    unsafe {
+        st_p := usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8
+        volatile_write(st_p, u8(virtio.VIRTIO_STATUS_RESET))
+        arch.fence()
+        volatile_write(st_p, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE))
+        volatile_write(st_p, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER))
+
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(0))
+        _feat_lo := volatile_read(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT)) as *raw u32)
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(0))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT)) as *raw u32, u32(0))
+
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(1))
+        feat_hi := volatile_read(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT)) as *raw u32)
+        if (feat_hi & u32(1)) == u32(0) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(1))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT)) as *raw u32, u32(1))
+
+        st_fok := u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER | virtio.VIRTIO_STATUS_FEATURES_OK)
+        volatile_write(st_p, st_fok)
+        if (volatile_read(st_p) & u8(virtio.VIRTIO_STATUS_FEATURES_OK)) == u8(0) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+
+        mem.memset(usize(dma_base) as *raw u8, u8(0), RNG_DMA_BYTES)
+        arch.fence()
+
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_SELECT)) as *raw u16, u16(0))
+        qmax := volatile_read(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_SIZE)) as *raw u16)
+        if qmax == u16(0) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+        $q_sz := qmax
+        if q_sz > u16(RNG_MAX_QUEUE_SIZE) {
+            q_sz = u16(RNG_MAX_QUEUE_SIZE)
+        }
+        if (u32(q_sz) & (u32(q_sz) - u32(1))) != u32(0) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_SIZE)) as *raw u16, q_sz)
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_MSIX)) as *raw u16, u16(0xFFFF))
+
+        desc_pa := dma_base
+        avail_pa := dma_base + u64(512)
+        used_pa := dma_base + u64(1024)
+
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_DESC_LO)) as *raw u32, u32(desc_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_DESC_HI)) as *raw u32, u32(desc_pa >> u64(32)))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_AVAIL_LO)) as *raw u32, u32(avail_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_AVAIL_HI)) as *raw u32, u32(avail_pa >> u64(32)))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_USED_LO)) as *raw u32, u32(used_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_USED_HI)) as *raw u32, u32(used_pa >> u64(32)))
+
+        q_notify_off := volatile_read(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_NOTIFY_OFF)) as *raw u16)
+        notify_addr := caps.notify_base + u64(q_notify_off) * u64(caps.notify_off_multiplier)
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_ENABLE)) as *raw u16, u16(1))
+
+        volatile_write(st_p, st_fok | u8(virtio.VIRTIO_STATUS_DRIVER_OK))
+        arch.mb()
+
+        g_rng_state.is_modern = u32(1)
+        g_rng_state.q_size = u32(q_sz)
+        g_rng_state.io_base = u16(0)
+        g_rng_state.avail_idx = u16(0)
+        g_rng_state.last_used = u16(0)
+        g_rng_state.pci_bus = vdev.bus
+        g_rng_state.pci_dev = vdev.dev
+        g_rng_state.pci_func = vdev.func
+        g_rng_state.bounce_cap = u32(RNG_MAX_BYTES)
+        g_rng_state.dma_base = dma_base
+        g_rng_state.common_cfg = caps.common_cfg
+        g_rng_state.isr_cfg = caps.isr_cfg
+        g_rng_state.notify_addr = notify_addr
+        g_rng_state.desc_addr = desc_pa
+        g_rng_state.avail_addr = avail_pa
+        g_rng_state.used_addr = used_pa
+        g_rng_state.bounce_phys = dma_base + u64(4096)
+        g_rng_state.ready = u64(1)
+    }
+    << true
+}
+
+fn rng_init_legacy(vdev &pci.PciDevice, dma_base u64) bool {
+    bar0 := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(0x10))
+    if (bar0 & u32(1)) == u32(0) {
+        << false
+    }
+    io := u16(bar0 & u32(0xFFFC))
+    if io == u16(0) {
+        << false
+    }
+
+    pci.pci_enable_bus_master(vdev.bus, vdev.dev, vdev.func)
+
+    unsafe {
+        arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS), u8(virtio.VIRTIO_STATUS_RESET))
+        arch.fence()
+        arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS), u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE))
+        arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS), u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER))
+
+        _dev_feat := arch.in32(io + u16(virtio.VIRTIO_PCI_DEV_FEATURES))
+        arch.out32(io + u16(virtio.VIRTIO_PCI_GUEST_FEATURES), u32(0))
+
+        arch.out16(io + u16(virtio.VIRTIO_PCI_QUEUE_SEL), u16(0))
+        q_sz := u32(arch.in16(io + u16(virtio.VIRTIO_PCI_QUEUE_NUM)))
+        if q_sz == u32(0) || q_sz > u32(128) || (q_sz & (q_sz - u32(1))) != u32(0) {
+            arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS), u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+
+        avail_off := u64(q_sz) * u64(16)
+        used_off := rng_align_up_4k(avail_off + u64(6) + u64(q_sz) * u64(2))
+        used_end := used_off + u64(6) + u64(q_sz) * u64(8)
+        bounce_off := ((used_end + u64(63)) / u64(64)) * u64(64)
+        if bounce_off >= u64(RNG_DMA_BYTES) {
+            arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS), u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+
+        mem.memset(usize(dma_base) as *raw u8, u8(0), RNG_DMA_BYTES)
+        arch.fence()
+
+        arch.out32(io + u16(virtio.VIRTIO_PCI_QUEUE_PFN), u32(dma_base >> u64(12)))
+        arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS),
+                  u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER | virtio.VIRTIO_STATUS_DRIVER_OK))
+        arch.mb()
+
+        g_rng_state.is_modern = u32(0)
+        g_rng_state.q_size = q_sz
+        g_rng_state.io_base = io
+        g_rng_state.avail_idx = u16(0)
+        g_rng_state.last_used = u16(0)
+        g_rng_state.pci_bus = vdev.bus
+        g_rng_state.pci_dev = vdev.dev
+        g_rng_state.pci_func = vdev.func
+        g_rng_state.bounce_cap = u32(u64(RNG_DMA_BYTES) - bounce_off)
+        g_rng_state.dma_base = dma_base
+        g_rng_state.common_cfg = u64(0)
+        g_rng_state.isr_cfg = u64(0)
+        g_rng_state.notify_addr = u64(0)
+        g_rng_state.desc_addr = dma_base
+        g_rng_state.avail_addr = dma_base + avail_off
+        g_rng_state.used_addr = dma_base + used_off
+        g_rng_state.bounce_phys = dma_base + bounce_off
+        g_rng_state.ready = u64(1)
+    }
+    << true
+}
+
+fn rng_find_virtio_rng(out *raw pci.PciDevice) bool {
+    if (out as usize) == usize(0) {
+        << false
+    }
+    if pci.pci_find_device(u16(virtio.VIRTIO_PCI_VENDOR), u16(VIRTIO_RNG_DEV_LEGACY), out) {
+        << true
+    }
+    if pci.pci_find_device(u16(virtio.VIRTIO_PCI_VENDOR), u16(VIRTIO_RNG_DEV_MODERN), out) {
+        << true
+    }
+    << false
+}
+
+pub fn rng_init() bool {
+    unsafe {
+        if g_rng_state.ready != u64(0) {
+            << true
+        }
+    }
+
+    $vdev := pci.PciDevice{
+        bus: u8(0), dev: u8(0), func: u8(0), header_type: u8(0),
+        vendor_id: u16(0), device_id: u16(0), class_code: u8(0),
+        subclass: u8(0), prog_if: u8(0), irq_line: u8(0), bar0: u32(0), bar1: u32(0)
+    }
+    $found := false
+    unsafe {
+        found = rng_find_virtio_rng(($&vdev) as *raw pci.PciDevice)
+    }
+    if !found {
+        << false
+    }
+
+    dma_phys := pmm_alloc_contiguous(RNG_DMA_PAGES)
+    if dma_phys == u64(0) {
+        << false
+    }
+
+    unsafe {
+        g_rng_state.lock = sync.irq_spinlock_new()
+        $caps := virtio.VirtioPciModernCaps{
+            pci_dev: u8(0), pad0: u8(0), pad1: u16(0),
+            notify_off_multiplier: u32(0), bar_phys: u64(0), bar_span: u64(0),
+            common_cfg: u64(0), notify_base: u64(0), isr_cfg: u64(0), device_cfg: u64(0)
+        }
+        if rng_probe_modern_caps(&vdev, ($&caps) as *raw virtio.VirtioPciModernCaps) {
+            if rng_init_modern(&vdev, &caps, dma_phys) {
+                << true
+            }
+        }
+        if rng_init_legacy(&vdev, dma_phys) {
+            << true
+        }
+        pmm_free_contiguous(dma_phys, RNG_DMA_PAGES)
+    }
+    << false
+}
+
+pub fn rng_read_bytes(out *raw u8, len int) bool {
+    if (out as usize) == usize(0) || len <= 0 || len > RNG_MAX_BYTES {
+        << false
+    }
+    unsafe {
+        if g_rng_state.ready == u64(0) {
+            << false
+        }
+        guard := g_rng_state.lock.acquire()
+
+        $done := 0
+        $zero_reads := 0
+        while done < len {
+            $req_len := len - done
+            if req_len > int(g_rng_state.bounce_cap) {
+                req_len = int(g_rng_state.bounce_cap)
+            }
+
+            d := usize(g_rng_state.desc_addr) as *raw virtio.VirtqDesc
+            *d = virtio.VirtqDesc{
+                addr: g_rng_state.bounce_phys,
+                len: u32(req_len),
+                flags: u16(virtio.VIRTQ_DESC_F_WRITE),
+                next: u16(0)
+            }
+
+            avail_slot := u64(g_rng_state.avail_idx) & u64(g_rng_state.q_size - u32(1))
+            ring_p := usize(g_rng_state.avail_addr + u64(4) + avail_slot * u64(2)) as *raw u16
+            volatile_write(ring_p, u16(0))
+            arch.wmb()
+
+            next_avail := u16((u32(g_rng_state.avail_idx) + u32(1)) & u32(0xFFFF))
+            g_rng_state.avail_idx = next_avail
+            volatile_write(usize(g_rng_state.avail_addr + u64(2)) as *raw u16, next_avail)
+            arch.mb()
+
+            if g_rng_state.is_modern != u32(0) {
+                volatile_write(usize(g_rng_state.notify_addr) as *raw u16, u16(0))
+            } else {
+                arch.out16(g_rng_state.io_base + u16(virtio.VIRTIO_PCI_QUEUE_NOTIFY), u16(0))
+            }
+
+            used_idx_p := usize(g_rng_state.used_addr + u64(2)) as *raw u16
+            $spins := 0
+            $cur_used := g_rng_state.last_used
+            while spins < 10000000 {
+                arch.rmb()
+                cur_used = volatile_read(used_idx_p)
+                if cur_used != g_rng_state.last_used {
+                    <-
+                }
+                arch.pause()
+                spins += 1
+            }
+            if cur_used == g_rng_state.last_used {
+                << false
+            }
+            arch.rmb()
+
+            used_slot := u64(g_rng_state.last_used) & u64(g_rng_state.q_size - u32(1))
+            elem_p := usize(g_rng_state.used_addr + u64(4) + used_slot * u64(8)) as *raw virtio.VirtqUsedElem
+            elem := *elem_p
+            g_rng_state.last_used = cur_used
+
+            if g_rng_state.is_modern != u32(0) {
+                if g_rng_state.isr_cfg != u64(0) {
+                    _isr := volatile_read(usize(g_rng_state.isr_cfg) as *raw u8)
+                }
+            } else {
+                arch.in8(g_rng_state.io_base + u16(virtio.VIRTIO_PCI_ISR))
+            }
+
+            $got := int(elem.len)
+            if got > req_len {
+                got = req_len
+            }
+            if got <= 0 {
+                zero_reads += 1
+                if zero_reads >= 8 {
+                    << false
+                }
+                ->
+            }
+
+            dst := ((out as usize) + usize(done)) as *raw u8
+            src := usize(g_rng_state.bounce_phys) as *raw u8
+            mem.memcpy(dst, src, got)
+            done += got
+        }
+    }
+    << true
+}
+
+pub fn rng_self_test() bool {
+    if !rng_init() {
+        serial_puts("[RNG] FAIL: virtio-rng-pci init failed\n")
+        << false
+    }
+
+    $s1 := [32]u8{}
+    $s2 := [32]u8{}
+    unsafe {
+        p1 := ($&s1[0]) as *raw u8
+        p2 := ($&s2[0]) as *raw u8
+        if !rng_read_bytes(p1, 32) || !rng_read_bytes(p2, 32) {
+            serial_puts("[RNG] FAIL: virtio-rng-pci read failed\n")
+            << false
+        }
+        if mem.memcmp(p1, p2, 32) == 0 {
+            serial_puts("[RNG] FAIL: duplicate 32B samples\n")
+            << false
+        }
+    }
+
+    $nz1 := false
+    $nz2 := false
+    for i in 0:32 {
+        if s1[i] != u8(0) { nz1 = true }
+        if s2[i] != u8(0) { nz2 = true }
+    }
+    if !nz1 || !nz2 {
+        serial_puts("[RNG] FAIL: all-zero entropy sample\n")
+        << false
+    }
+
+    $seen := [32]u8{}
+    $distinct := 0
+    for i in 0:32 {
+        b1 := int(s1[i])
+        idx1 := b1 >> 3
+        mask1 := u8(1) << u8(b1 & 7)
+        if (seen[idx1] & mask1) == u8(0) {
+            seen[idx1] = seen[idx1] | mask1
+            distinct += 1
+        }
+        b2 := int(s2[i])
+        idx2 := b2 >> 3
+        mask2 := u8(1) << u8(b2 & 7)
+        if (seen[idx2] & mask2) == u8(0) {
+            seen[idx2] = seen[idx2] | mask2
+            distinct += 1
+        }
+    }
+    if distinct < 12 {
+        serial_puts("[RNG] FAIL: low entropy distinct bytes\n")
+        << false
+    }
+
+    unsafe {
+        $seed := u64(0)
+        mem.memcpy((($&seed) as *raw u64) as *raw u8, ($&s1[0]) as *raw u8, 8)
+        cl := cpu_local()
+        (*cl).rng_state = (*cl).rng_state ^ seed
+    }
+
+    serial_puts("[RNG] virtio-rng-pci samples=64B distinct=")
+    serial_put_dec(distinct)
+    serial_puts(" seeded=OK\n")
+    << true
+}

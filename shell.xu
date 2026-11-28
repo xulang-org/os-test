@@ -7,7 +7,7 @@ $freestanding
 
 const SHELL_BUF_CAP = 120
 const SHELL_RING_CAP = 256
-const NUM_SHELL_CMDS = 43
+const NUM_SHELL_CMDS = 47
 
 @repr("C")
 pub struct ShellState {
@@ -500,17 +500,49 @@ fn cmd_selftest(coop_ok bool) {
 
     // 34. TSS IST1 Dedicated #DF/#NMI Stack & Kernel Guard Page
     if vmm_ist_guard_self_test() {
-        serial_puts("[PASS] 34/34 TSS IST1 #DF/#NMI Stack & Kernel Guard Page\n")
+        serial_puts("[PASS] 34/38 TSS IST1 #DF/#NMI Stack & Kernel Guard Page\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 34/34 TSS IST1 #DF/#NMI Stack & Kernel Guard Page\n")
+        serial_puts("[FAIL] 34/38 TSS IST1 #DF/#NMI Stack & Kernel Guard Page\n")
     }
 
-    if passed == 34 {
-        serial_puts("[SELFTEST] ALL 34 CHECKS PASSED\n")
+    // 35. User mprotect + Cross-PML4 Ring 3 Copy-on-Write Clone & Split
+    if user_cow_mprotect_self_test() {
+        serial_puts("[PASS] 35/38 User mprotect + Cross-PML4 CoW Clone & Split\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 35/38 User mprotect + Cross-PML4 CoW Clone & Split\n")
+    }
+
+    // 36. PCIe SATA AHCI Controller + ext2 Filesystem Reader
+    if ahci_ext2_self_test() {
+        serial_puts("[PASS] 36/38 PCIe SATA AHCI Controller + ext2 Reader\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 36/38 PCIe SATA AHCI Controller + ext2 Reader\n")
+    }
+
+    // 37. VirtIO-PCI Hardware RNG + Kernel CSPRNG Entropy Seed
+    if rng_self_test() {
+        serial_puts("[PASS] 37/38 VirtIO-PCI Hardware RNG + Kernel Entropy Seed\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 37/38 VirtIO-PCI Hardware RNG + Kernel Entropy Seed\n")
+    }
+
+    // 38. CMOS RTC UTC Wall-Clock + CLOCK_REALTIME Calibration
+    if rtc_self_test() {
+        serial_puts("[PASS] 38/38 CMOS RTC UTC Wall-Clock & CLOCK_REALTIME\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 38/38 CMOS RTC UTC Wall-Clock & CLOCK_REALTIME\n")
+    }
+
+    if passed == 38 {
+        serial_puts("[SELFTEST] ALL 38 CHECKS PASSED\n")
     } else {
         serial_puts("[SELFTEST] FAILED: ")
-        serial_put_dec(34 - passed)
+        serial_put_dec(38 - passed)
         serial_puts(" checks failed\n")
     }
     gui_force_redraw()
@@ -835,6 +867,38 @@ fn cmd_isttest_h(coop_ok bool) {
     }
 }
 
+fn cmd_ucowtest_h(coop_ok bool) {
+    if user_cow_mprotect_self_test() {
+        serial_puts("[UCOW] PASS\n")
+    } else {
+        serial_puts("[UCOW] FAIL\n")
+    }
+}
+
+fn cmd_ahcitest_h(coop_ok bool) {
+    if ahci_ext2_self_test() {
+        serial_puts("[AHCI-EXT2] PASS\n")
+    } else {
+        serial_puts("[AHCI-EXT2] FAIL\n")
+    }
+}
+
+fn cmd_rngtest_h(coop_ok bool) {
+    if rng_self_test() {
+        serial_puts("[RNG] PASS\n")
+    } else {
+        serial_puts("[RNG] FAIL\n")
+    }
+}
+
+fn cmd_rtctest_h(coop_ok bool) {
+    if rtc_self_test() {
+        serial_puts("[RTC] PASS\n")
+    } else {
+        serial_puts("[RTC] FAIL\n")
+    }
+}
+
 fn cmd_poweroff_h(coop_ok bool) {
     serial_puts("[KERNEL] Powering off QEMU...\n")
     unsafe {
@@ -883,11 +947,15 @@ static shell_cmds [NUM_SHELL_CMDS]ShellCmd = [
     ShellCmd{name: "tcptest",     desc: "Run live TCPv4 handshake, echo & teardown test",  handler: (cmd_tcptest_h) as *raw u8},
     ShellCmd{name: "nvmetest",    desc: "Run PCIe NVMe + GPT CRC32 + FAT32 read/write",   handler: (cmd_nvmetest_h) as *raw u8},
     ShellCmd{name: "isttest",     desc: "Verify TSS IST1 #DF/#NMI stack & Guard Page",    handler: (cmd_isttest_h) as *raw u8},
+    ShellCmd{name: "ucowtest",    desc: "Verify sys_mprotect & cross-PML4 CoW clone/split",handler: (cmd_ucowtest_h) as *raw u8},
+    ShellCmd{name: "ahcitest",    desc: "Run PCIe SATA AHCI DMA + ext2 filesystem reader", handler: (cmd_ahcitest_h) as *raw u8},
+    ShellCmd{name: "rngtest",     desc: "Run virtio-rng-pci hardware entropy & CSPRNG seed",handler: (cmd_rngtest_h) as *raw u8},
+    ShellCmd{name: "rtctest",     desc: "Read CMOS RTC UTC wall-clock & CLOCK_REALTIME",   handler: (cmd_rtctest_h) as *raw u8},
     ShellCmd{name: "ui",          desc: "Launch #ui/widgets Ring 3 desktop (Linux ELF64)",   handler: (cmd_ui_h) as *raw u8},
     ShellCmd{name: "uimac",       desc: "Launch #ui/widgets Ring 3 desktop (macOS Mach-O)",  handler: (cmd_uimac_h) as *raw u8},
     ShellCmd{name: "clear",       desc: "Clear GUI terminal screen",                         handler: (cmd_clear_h) as *raw u8},
     ShellCmd{name: "spawn",       desc: "Spawn dynamic kernel worker task",                  handler: (cmd_spawn_h) as *raw u8},
-    ShellCmd{name: "selftest",    desc: "Run full 34-part OS verification suite",            handler: (cmd_selftest_h) as *raw u8},
+    ShellCmd{name: "selftest",    desc: "Run full 38-part OS verification suite",            handler: (cmd_selftest_h) as *raw u8},
     ShellCmd{name: "poweroff",  desc: "Cleanly shut down QEMU",                            handler: (cmd_poweroff_h) as *raw u8}
 ]
 
