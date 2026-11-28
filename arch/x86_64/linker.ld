@@ -13,27 +13,35 @@ SECTIONS
 
     .text : ALIGN(4096)
     {
+        _text_start = .;
         KEEP(*(.multiboot))
         *(.text.boot)
         *(.text .text.*)
+        . = ALIGN(4096);
+        _text_end = .;
     } :text
 
     . = ALIGN(4096);
     .rodata : ALIGN(4096)
     {
+        _rodata_start = .;
         *(.rodata.boot)
         *(.rodata .rodata.*)
+        . = ALIGN(4096);
+        _rodata_end = .;
     } :rodata
 
     . = ALIGN(4096);
     .data : ALIGN(4096)
     {
+        _data_start = .;
         *(.data.boot)
         *(.data .data.*)
     } :data
 
     .bss (NOLOAD) : ALIGN(4096)
     {
+        _bss_start = .;
         *(.bss.boot)
         *(.bss .bss.*)
         *(COMMON)

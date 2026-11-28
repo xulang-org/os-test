@@ -5,6 +5,14 @@ $freestanding
 #core/mem
 #core/sync
 
+extern "C" {
+    let _text_start u8
+    let _text_end u8
+    let _rodata_start u8
+    let _rodata_end u8
+    let _data_start u8
+}
+
 pub const VMM_PAGE_PRESENT = 1
 pub const VMM_PAGE_WRITABLE = 2
 pub const VMM_PAGE_USER = 4
@@ -28,6 +36,10 @@ pub struct VmmState {
 }
 
 static $g_vmm_state VmmState
+static $g_vmm_wp_enabled int
+static $g_vmm_smep_enabled int
+static $g_bt_chain [3]u64
+static $g_bt_barrier u64
 
 pub fn vmm_state() *raw VmmState {
     unsafe {
@@ -42,33 +54,44 @@ pub fn vmm_kernel_pml4() u64 {
     }
 }
 
+fn vmm_kernel_page_flags(pa u64, text_start u64, text_end u64, rodata_start u64, rodata_end u64, data_start u64, nx_bit u64) u64 {
+    if pa < text_start {
+        << u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
+    }
+    if pa < text_end {
+        << u64(VMM_PAGE_PRESENT)
+    }
+    if pa >= rodata_start && pa < rodata_end {
+        << u64(VMM_PAGE_PRESENT) | nx_bit
+    }
+    if pa >= data_start {
+        << u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE) | nx_bit
+    }
+    << u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE) | nx_bit
+}
+
 pub fn vmm_init() bool {
     unsafe {
         mem.memset((($&g_vmm_state) as *raw VmmState) as *raw u8, u8(0), sizeof(VmmState))
+        g_vmm_wp_enabled = 0
+        g_vmm_smep_enabled = 0
     }
 
     pml4 := pmm_alloc_frame()
     pdpt := pmm_alloc_frame()
     pd := pmm_alloc_frame()
-    if pml4 == u64(0) || pdpt == u64(0) || pd == u64(0) {
+    pt0 := pmm_alloc_frame()
+    pt1 := pmm_alloc_frame()
+    if pml4 == u64(0) || pdpt == u64(0) || pd == u64(0) || pt0 == u64(0) || pt1 == u64(0) {
+        if pt1 != u64(0) { pmm_free_frame(pt1) }
+        if pt0 != u64(0) { pmm_free_frame(pt0) }
+        if pd != u64(0) { pmm_free_frame(pd) }
+        if pdpt != u64(0) { pmm_free_frame(pdpt) }
+        if pml4 != u64(0) { pmm_free_frame(pml4) }
         << false
     }
 
     unsafe {
-        p_pml4 := pml4 as *raw u64
-        *p_pml4 = pdpt | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
-
-        p_pdpt := pdpt as *raw u64
-        *p_pdpt = pd | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
-
-        // Identity-map [0, 128 MiB) via 64 x 2 MiB huge pages
-        $i := 0
-        while i < 64 {
-            slot := (pd + u64(i * 8)) as *raw u64
-            *slot = u64(i * 0x200000) | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_HUGE)
-            i += 1
-        }
-
         $nx_ok := 0
         $cp := arch.CpuidResult{eax: u32(0), ebx: u32(0), ecx: u32(0), edx: u32(0)}
         arch.cpuid(u32(0x80000000), u32(0), (&cp) as *raw arch.CpuidResult)
@@ -80,18 +103,77 @@ pub fn vmm_init() bool {
                 nx_ok = 1
             }
         }
+        $nx_bit := u64(0)
+        if nx_ok != 0 {
+            nx_bit = VMM_PAGE_NX
+        }
+
+        text_start := ((&_text_start) as *raw u8) as u64
+        text_end := ((&_text_end) as *raw u8) as u64
+        rodata_start := ((&_rodata_start) as *raw u8) as u64
+        rodata_end := ((&_rodata_end) as *raw u8) as u64
+        data_start := ((&_data_start) as *raw u8) as u64
+
+        // Map [0, 4 MiB) via two 4 KiB page tables (pt0, pt1) with granular W^X + NX
+        $p0 := 0
+        while p0 < 512 {
+            pa := u64(p0 * 4096)
+            flags := vmm_kernel_page_flags(pa, text_start, text_end, rodata_start, rodata_end, data_start, nx_bit)
+            *((pt0 + u64(p0 * 8)) as *raw u64) = pa | flags
+            p0 += 1
+        }
+        $p1 := 0
+        while p1 < 512 {
+            pa := u64(0x200000 + p1 * 4096)
+            flags := vmm_kernel_page_flags(pa, text_start, text_end, rodata_start, rodata_end, data_start, nx_bit)
+            *((pt1 + u64(p1 * 8)) as *raw u64) = pa | flags
+            p1 += 1
+        }
+
+        p_pml4 := pml4 as *raw u64
+        *p_pml4 = pdpt | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
+
+        p_pdpt := pdpt as *raw u64
+        *p_pdpt = pd | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
+
+        *((pd + u64(0)) as *raw u64) = pt0 | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
+        *((pd + u64(8)) as *raw u64) = pt1 | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
+
+        // Identity-map [4 MiB, 128 MiB) via 2 MiB huge pages at pd[2..63]
+        $i := 2
+        while i < 64 {
+            slot := (pd + u64(i * 8)) as *raw u64
+            *slot = u64(i * 0x200000) | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_HUGE)
+            i += 1
+        }
 
         st := vmm_state()
         *st = VmmState{
             kernel_pml4: pml4,
             active_mapped_pages: 0,
-            pt_frames_allocated: 3,
+            pt_frames_allocated: 5,
             nx_enabled: nx_ok,
             demand_faults: u64(0),
             lock: sync.irq_spinlock_new()
         }
 
         arch.write_cr3(pml4)
+
+        // Enable Ring 0 write protection (CR0.WP)
+        arch.write_cr0(arch.read_cr0() | u64(1 << 16))
+        g_vmm_wp_enabled = 1
+
+        // Probe CPUID leaf 7 subleaf 0 EBX[7] for SMEP and enable CR4.SMEP
+        $cp7 := arch.CpuidResult{eax: u32(0), ebx: u32(0), ecx: u32(0), edx: u32(0)}
+        arch.cpuid(u32(0), u32(0), (&cp7) as *raw arch.CpuidResult)
+        if cp7.eax >= u32(7) {
+            arch.cpuid(u32(7), u32(0), (&cp7) as *raw arch.CpuidResult)
+            if (cp7.ebx & u32(1 << 7)) != u32(0) {
+                arch.write_cr4(arch.read_cr4() | u64(1 << 20))
+                g_vmm_smep_enabled = 1
+            }
+        }
+
         cr3_now := arch.read_cr3()
         << cr3_now == pml4
     }
@@ -605,4 +687,171 @@ pub fn vmm_demand_pf_self_test() bool {
     if pa1 != u64(0) { pmm_free_frame(pa1) }
     if pa2 != u64(0) { pmm_free_frame(pa2) }
     << ok
+}
+
+pub fn bt_walk_current(out_ras *raw u64, max_frames int) int {
+    if (out_ras as usize) == usize(0) || max_frames <= 0 {
+        << 0
+    }
+    $limit := max_frames
+    if limit > 16 {
+        limit = 16
+    }
+    unsafe {
+        sp := arch.read_rsp()
+        $fp := arch.read_rbp()
+        $lo := u64(0)
+        if sp >= u64(4096) {
+            lo = sp - u64(4096)
+        }
+        hi := sp + u64(16384)
+        text_start := ((&_text_start) as *raw u8) as u64
+        text_end := ((&_text_end) as *raw u8) as u64
+
+        $count := 0
+        while count < limit {
+            if fp == u64(0) || (fp & u64(7)) != u64(0) {
+                <-
+            }
+            if fp < lo || fp + u64(16) > hi {
+                <-
+            }
+            next_fp := *(fp as *raw u64)
+            ra := *((fp + u64(8)) as *raw u64)
+            if ra < text_start || ra >= text_end {
+                <-
+            }
+            *(((out_ras as u64) + u64(count * 8)) as *raw u64) = ra
+            count += 1
+            if next_fp <= fp {
+                <-
+            }
+            fp = next_fp
+        }
+        << count
+    }
+}
+
+fn bt_level3(out_ras *raw u64, max_frames int) int {
+    unsafe {
+        volatile_write(($&g_bt_barrier) as *raw u64, u64(3))
+        depth := bt_walk_current(out_ras, max_frames)
+        volatile_write(($&g_bt_barrier) as *raw u64, u64(depth))
+        << depth
+    }
+}
+
+fn bt_level2(out_ras *raw u64, max_frames int) int {
+    unsafe {
+        volatile_write(($&g_bt_barrier) as *raw u64, u64(2))
+        next_ptr := volatile_read((($&g_bt_chain[2]) as *raw u64))
+        next_fn := (next_ptr as *raw u8) as fn(*raw u64, int) int
+        depth := next_fn(out_ras, max_frames)
+        volatile_write(($&g_bt_barrier) as *raw u64, u64(depth))
+        << depth
+    }
+}
+
+fn bt_level1(out_ras *raw u64, max_frames int) int {
+    unsafe {
+        volatile_write(($&g_bt_barrier) as *raw u64, u64(1))
+        next_ptr := volatile_read((($&g_bt_chain[1]) as *raw u64))
+        next_fn := (next_ptr as *raw u8) as fn(*raw u64, int) int
+        depth := next_fn(out_ras, max_frames)
+        volatile_write(($&g_bt_barrier) as *raw u64, u64(depth))
+        << depth
+    }
+}
+
+pub fn vmm_hardening_self_test() bool {
+    pml4 := vmm_kernel_pml4()
+    if pml4 == u64(0) {
+        serial_puts("[HARDEN-KWX] FAIL: null kernel PML4\n")
+        << false
+    }
+    unsafe {
+        $cr0_wp := 0
+        if (arch.read_cr0() & u64(1 << 16)) != u64(0) {
+            cr0_wp = 1
+        }
+        $cr4_smep := 0
+        if (arch.read_cr4() & u64(1 << 20)) != u64(0) {
+            cr4_smep = 1
+        }
+        if cr0_wp == 0 || g_vmm_wp_enabled == 0 {
+            serial_puts("[HARDEN-KWX] FAIL: CR0.WP not enabled\n")
+            << false
+        }
+        if g_vmm_smep_enabled != 0 && cr4_smep == 0 {
+            serial_puts("[HARDEN-KWX] FAIL: CR4.SMEP not enabled\n")
+            << false
+        }
+
+        text_start := ((&_text_start) as *raw u8) as u64
+        text_end := ((&_text_end) as *raw u8) as u64
+        rodata_start := ((&_rodata_start) as *raw u8) as u64
+        data_start := ((&_data_start) as *raw u8) as u64
+
+        nx_bit := vmm_nx_bit()
+        if nx_bit == u64(0) {
+            serial_puts("[HARDEN-KWX] FAIL: NX bit disabled\n")
+            << false
+        }
+
+        pte_text := vmm_get_pte(pml4, text_start)
+        text_ok := (pte_text & u64(VMM_PAGE_PRESENT)) != u64(0) &&
+            (pte_text & u64(VMM_PAGE_WRITABLE)) == u64(0) &&
+            (pte_text & VMM_PAGE_NX) == u64(0)
+        if !text_ok {
+            serial_puts("[HARDEN-KWX] FAIL: .text PTE not RX\n")
+            << false
+        }
+
+        pte_rodata := vmm_get_pte(pml4, rodata_start)
+        rodata_ok := (pte_rodata & u64(VMM_PAGE_PRESENT)) != u64(0) &&
+            (pte_rodata & u64(VMM_PAGE_WRITABLE)) == u64(0) &&
+            (pte_rodata & VMM_PAGE_NX) != u64(0)
+        if !rodata_ok {
+            serial_puts("[HARDEN-KWX] FAIL: .rodata PTE not R+NX\n")
+            << false
+        }
+
+        pte_data := vmm_get_pte(pml4, data_start)
+        data_ok := (pte_data & u64(VMM_PAGE_PRESENT)) != u64(0) &&
+            (pte_data & u64(VMM_PAGE_WRITABLE)) != u64(0) &&
+            (pte_data & VMM_PAGE_NX) != u64(0)
+        if !data_ok {
+            serial_puts("[HARDEN-KWX] FAIL: .data PTE not RW+NX\n")
+            << false
+        }
+
+        g_bt_chain[0] = (bt_level1 as *raw u8) as u64
+        g_bt_chain[1] = (bt_level2 as *raw u8) as u64
+        g_bt_chain[2] = (bt_level3 as *raw u8) as u64
+        $ras := [16]u64{}
+        entry_ptr := volatile_read((($&g_bt_chain[0]) as *raw u64))
+        entry_fn := (entry_ptr as *raw u8) as fn(*raw u64, int) int
+        bt_depth := entry_fn(($&ras[0]) as *raw u64, 16)
+        if bt_depth < 3 {
+            serial_puts("[HARDEN-KWX] FAIL: backtrace depth < 3\n")
+            << false
+        }
+        $bi := 0
+        while bi < bt_depth {
+            if ras[bi] < text_start || ras[bi] >= text_end {
+                serial_puts("[HARDEN-KWX] FAIL: backtrace RA outside .text\n")
+                << false
+            }
+            bi += 1
+        }
+
+        serial_puts("[HARDEN-KWX] cr0_wp=")
+        serial_put_dec(cr0_wp)
+        serial_puts(" cr4_smep=")
+        serial_put_dec(cr4_smep)
+        serial_puts(" text_rx=OK rodata_rnx=OK data_rwnx=OK bt_depth=")
+        serial_put_dec(bt_depth)
+        serial_puts(" OK\n")
+        << true
+    }
 }

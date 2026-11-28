@@ -5,10 +5,25 @@ $freestanding
 #core/arch
 #core/mem
 #core/sync
+#core/task
 
 extern "C" {
     let ap_trampoline_start u8
     let ap_trampoline_end u8
+}
+
+const SMP_SCHED_TASKS = 4
+const SMP_SCHED_SLICES = 100
+
+@repr("C")
+struct SmpCoopTask {
+    ctx task.TaskContext
+    tid int
+    state int
+    remaining int
+    last_cpu u64
+    done int
+    pad u64
 }
 
 @align(16)
@@ -54,6 +69,22 @@ static $g_fxsave_orig [512]u8
 static $g_fxsave_test [512]u8
 @align(16)
 static $g_fxsave_read [512]u8
+@align(16)
+static $g_smp_sched_stacks [SMP_SCHED_TASKS * 4096]u8
+@align(16)
+static $g_smp_tasks [SMP_SCHED_TASKS]SmpCoopTask
+@align(16)
+static $g_smp_host_ctx [2]task.TaskContext
+static $g_smp_sched_lock sync.IrqSpinlock
+static $g_smp_rq [8]int
+static $g_smp_rq_head int
+static $g_smp_rq_tail int
+static $g_smp_cpu_current_tid [2]int
+static $g_smp_sched_cpu0_slices sync.AtomicU64
+static $g_smp_sched_cpu1_slices sync.AtomicU64
+static $g_smp_sched_migrations sync.AtomicU64
+static $g_smp_sched_done sync.AtomicU64
+static $g_smp_sched_ap_entered sync.AtomicU64
 
 @interrupt
 pub fn smp_ipi82_isr() {
@@ -111,6 +142,15 @@ pub fn smp_ap_main() {
             timer_hits: u64(0)
         }
         arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), (($&g_percpu[1]) as *raw PerCpu) as u64)
+        arch.write_cr0(arch.read_cr0() | u64(1 << 16))
+        $ap_cp := arch.CpuidResult{eax: u32(0), ebx: u32(0), ecx: u32(0), edx: u32(0)}
+        arch.cpuid(u32(0), u32(0), (&ap_cp) as *raw arch.CpuidResult)
+        if ap_cp.eax >= u32(7) {
+            arch.cpuid(u32(7), u32(0), (&ap_cp) as *raw arch.CpuidResult)
+            if (ap_cp.ebx & u32(1 << 7)) != u32(0) {
+                arch.write_cr4(arch.read_cr4() | u64(1 << 20))
+            }
+        }
         g_smp_ap_online.store(u64(1))
         arch.sti()
         if lapic != u64(0) {
@@ -159,6 +199,11 @@ pub fn smp_ap_main() {
                         smp_barrier2_wait()
                         bi += 1
                     }
+                    g_smp_cmd.store(u64(0))
+                    g_smp_ack.fetch_add(u64(1))
+                } else if cmd == u64(4) {
+                    g_smp_sched_ap_entered.store(u64(1))
+                    smp_sched_worker_loop(1)
                     g_smp_cmd.store(u64(0))
                     g_smp_ack.fetch_add(u64(1))
                 } else {
@@ -766,6 +811,166 @@ pub fn smp_barrier_and_tsc_self_test() bool {
         serial_puts("[SMP-BARRIER] tsc_khz=")
         serial_put_dec(int(tsc_khz))
         serial_puts(" rounds=1000 total_hits=2000 OK\n")
+    }
+    << true
+}
+
+@noreturn
+fn smp_sched_task_entry() {
+    unsafe {
+        first_cpu := int(arch.gs_read_u64(u64(0)))
+        my_tid := g_smp_cpu_current_tid[first_cpu]
+        while g_smp_tasks[my_tid].remaining > 0 {
+            cur_cpu := arch.gs_read_u64(u64(0))
+            if cur_cpu == u64(0) {
+                g_smp_sched_cpu0_slices.fetch_add(u64(1))
+            } else {
+                g_smp_sched_cpu1_slices.fetch_add(u64(1))
+            }
+            prev_cpu := g_smp_tasks[my_tid].last_cpu
+            if prev_cpu != u64(0xFF) && prev_cpu != cur_cpu {
+                g_smp_sched_migrations.fetch_add(u64(1))
+            }
+            g_smp_tasks[my_tid].last_cpu = cur_cpu
+            g_smp_tasks[my_tid].remaining -= 1
+            if g_smp_tasks[my_tid].remaining == 0 {
+                g_smp_tasks[my_tid].done = 1
+                g_smp_sched_done.fetch_add(u64(1))
+            }
+            cpu_idx := int(cur_cpu)
+            task.task_switch($&g_smp_tasks[my_tid].ctx, &g_smp_host_ctx[cpu_idx])
+        }
+    }
+    while true {
+        arch.pause()
+    }
+}
+
+fn smp_sched_worker_loop(cpu_id int) {
+    unsafe {
+        while g_smp_sched_done.load() < u64(SMP_SCHED_TASKS) {
+            $tid := -1
+            if true {
+                _g := g_smp_sched_lock.acquire()
+                if g_smp_rq_head != g_smp_rq_tail {
+                    slot := g_smp_rq_head & 7
+                    tid = g_smp_rq[slot]
+                    g_smp_rq_head += 1
+                    g_smp_tasks[tid].state = task.TASK_RUNNING
+                }
+            }
+            if tid >= 0 {
+                g_smp_cpu_current_tid[cpu_id] = tid
+                task.task_switch($&g_smp_host_ctx[cpu_id], &g_smp_tasks[tid].ctx)
+                if g_smp_tasks[tid].remaining > 0 {
+                    if true {
+                        _g := g_smp_sched_lock.acquire()
+                        g_smp_tasks[tid].state = task.TASK_READY
+                        slot := g_smp_rq_tail & 7
+                        g_smp_rq[slot] = tid
+                        g_smp_rq_tail += 1
+                    }
+                } else {
+                    g_smp_tasks[tid].state = task.TASK_DEAD
+                }
+            } else {
+                arch.pause()
+            }
+        }
+    }
+}
+
+pub fn smp_sched_self_test() bool {
+    unsafe {
+        if g_smp_ap_online.load() == u64(0) {
+            if !smp_self_test() {
+                << false
+            }
+        }
+        orig_gs := arch.rdmsr(u32(arch.MSR_IA32_GS_BASE))
+        g_percpu[0].cpu_id = u64(0)
+        arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), (($&g_percpu[0]) as *raw PerCpu) as u64)
+
+        mem.memset((($&g_smp_sched_stacks[0]) as *raw u8), u8(0), sizeof([SMP_SCHED_TASKS * 4096]u8))
+        mem.memset((($&g_smp_tasks[0]) as *raw SmpCoopTask) as *raw u8, u8(0), sizeof([SMP_SCHED_TASKS]SmpCoopTask))
+        mem.memset((($&g_smp_host_ctx[0]) as *raw task.TaskContext) as *raw u8, u8(0), sizeof([2]task.TaskContext))
+
+        g_smp_sched_lock = sync.irq_spinlock_new()
+        g_smp_rq_head = 0
+        g_smp_rq_tail = SMP_SCHED_TASKS
+        g_smp_cpu_current_tid[0] = 0
+        g_smp_cpu_current_tid[1] = 0
+        g_smp_sched_cpu0_slices.store(u64(0))
+        g_smp_sched_cpu1_slices.store(u64(0))
+        g_smp_sched_migrations.store(u64(0))
+        g_smp_sched_done.store(u64(0))
+        g_smp_sched_ap_entered.store(u64(0))
+
+        $i := 0
+        while i < SMP_SCHED_TASKS {
+            stack_top := ((($&g_smp_sched_stacks[0]) as *raw u8) as u64) + u64((i + 1) * 4096)
+            $c := task.task_context_new()
+            c.init(smp_sched_task_entry as u64, stack_top)
+            g_smp_tasks[i] = SmpCoopTask{
+                ctx: c,
+                tid: i,
+                state: task.TASK_READY,
+                remaining: SMP_SCHED_SLICES,
+                last_cpu: u64(0xFF),
+                done: 0,
+                pad: u64(0)
+            }
+            g_smp_rq[i] = i
+            i += 1
+        }
+
+        ack_before := g_smp_ack.load()
+        g_smp_cmd.store(u64(4))
+
+        $wait_enter := 0
+        while g_smp_sched_ap_entered.load() == u64(0) && wait_enter < 20000000 {
+            arch.pause()
+            wait_enter += 1
+        }
+
+        smp_sched_worker_loop(0)
+
+        $wait_ack := 0
+        while g_smp_ack.load() <= ack_before && wait_ack < 20000000 {
+            arch.pause()
+            wait_ack += 1
+        }
+
+        arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), orig_gs)
+
+        bsp_slices := g_smp_sched_cpu0_slices.load()
+        ap_slices := g_smp_sched_cpu1_slices.load()
+        migrations := g_smp_sched_migrations.load()
+        done := g_smp_sched_done.load()
+        total_expected := u64(SMP_SCHED_TASKS * SMP_SCHED_SLICES)
+
+        if g_smp_ack.load() <= ack_before || done != u64(SMP_SCHED_TASKS) ||
+           bsp_slices == u64(0) || ap_slices == u64(0) ||
+           (bsp_slices + ap_slices) != total_expected || migrations == u64(0) {
+            serial_puts("[SMP-SCHED] FAIL: bsp_slices=")
+            serial_put_dec(int(bsp_slices))
+            serial_puts(" ap_slices=")
+            serial_put_dec(int(ap_slices))
+            serial_puts(" migrations=")
+            serial_put_dec(int(migrations))
+            serial_puts(" done=")
+            serial_put_dec(int(done))
+            serial_puts("\n")
+            << false
+        }
+
+        serial_puts("[SMP-SCHED] cpus=2 tasks=4 bsp_slices=")
+        serial_put_dec(int(bsp_slices))
+        serial_puts(" ap_slices=")
+        serial_put_dec(int(ap_slices))
+        serial_puts(" migrations=")
+        serial_put_dec(int(migrations))
+        serial_puts(" OK\n")
     }
     << true
 }

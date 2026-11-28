@@ -3,6 +3,7 @@ $freestanding
 
 #core/arch
 #core/mem
+#core/sync
 #core/task
 
 const NUM_ISR_STUBS = 48
@@ -45,6 +46,7 @@ static $idt_table [256]arch.IdtEntry
 
 static $idtr arch.IdtPointer
 static $g_trap_stats TrapStats
+static $g_msix50_count sync.AtomicU64
 
 pub fn boot_info() *raw BootInfo {
     unsafe {
@@ -223,5 +225,23 @@ pub fn idt_set_gate_pub(vec int, handler u64, attr u8) {
 pub fn idt_pointer_addr() u64 {
     unsafe {
         << (($&idtr) as *raw arch.IdtPointer) as u64
+    }
+}
+
+@interrupt
+pub fn idt_msix50_isr() {
+    unsafe {
+        g_msix50_count.fetch_add(u64(1))
+        arch.lapic_eoi(arch.lapic_base())
+    }
+}
+
+pub fn idt_install_msix50() {
+    idt_set_gate_pub(0x50, (idt_msix50_isr as *raw u8) as u64, u8(arch.IDT_ATTR_INT32))
+}
+
+pub fn idt_msix50_count() u64 {
+    unsafe {
+        << g_msix50_count.load()
     }
 }

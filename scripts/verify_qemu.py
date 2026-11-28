@@ -18,7 +18,7 @@ class QemuSession:
                 "-m",
                 "128M",
                 "-cpu",
-                "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+bmi1,+bmi2",
+                "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+bmi1,+bmi2,+smep",
                 "-smp",
                 "2",
                 "-kernel",
@@ -27,6 +27,10 @@ class QemuSession:
                 f"file={disk_path},if=none,format=raw,id=hd0",
                 "-device",
                 "virtio-blk-pci,drive=hd0",
+                "-netdev",
+                "user,id=n0",
+                "-device",
+                "virtio-net-pci,netdev=n0",
                 "-serial",
                 "stdio",
                 "-display",
@@ -162,10 +166,14 @@ def main() -> int:
         must_contain(out_help, "hpettest", "help")
         must_contain(out_help, "pietest", "help")
         must_contain(out_help, "barriertest", "help")
+        must_contain(out_help, "kwxtest", "help")
+        must_contain(out_help, "smpschedtest", "help")
+        must_contain(out_help, "msixtest", "help")
+        must_contain(out_help, "nettest", "help")
 
         out_self = sess.send_cmd("selftest")
-        must_contain(out_self, "[PASS] 22/22", "selftest")
-        must_contain(out_self, "[SELFTEST] ALL 22 CHECKS PASSED", "selftest")
+        must_contain(out_self, "[PASS] 26/26", "selftest")
+        must_contain(out_self, "[SELFTEST] ALL 26 CHECKS PASSED", "selftest")
 
         out_info = sess.send_cmd("info")
         must_contain(out_info, "CPU Vendor     :", "info")
@@ -281,6 +289,23 @@ def main() -> int:
         must_contain(out_bar, "rounds=1000 total_hits=2000 OK", "barriertest")
         must_contain(out_bar, "[BARRIER-TSC] PASS", "barriertest")
 
+        out_kwx = sess.send_cmd("kwxtest")
+        must_contain(out_kwx, "[HARDEN-KWX] cr0_wp=1 cr4_smep=1 text_rx=OK rodata_rnx=OK data_rwnx=OK", "kwxtest")
+        must_contain(out_kwx, "[KWX] PASS", "kwxtest")
+
+        out_smpsched = sess.send_cmd("smpschedtest")
+        must_contain(out_smpsched, "[SMP-SCHED] cpus=2 tasks=4", "smpschedtest")
+        must_contain(out_smpsched, "[SMP-SCHED] PASS", "smpschedtest")
+
+        out_msix = sess.send_cmd("msixtest")
+        must_contain(out_msix, "[MSIX] vec=0x50", "msixtest")
+        must_contain(out_msix, "[MSIX] PASS", "msixtest")
+
+        out_net = sess.send_cmd("nettest")
+        must_contain(out_net, "[NET] virtio-net-pci mac=", "nettest")
+        must_contain(out_net, "icmp_echo=OK", "nettest")
+        must_contain(out_net, "[NET] PASS", "nettest")
+
         out_spawn = sess.send_cmd("spawn")
         must_contain(out_spawn, "[SCHED] Spawned dyn_worker tid=", "spawn")
 
@@ -311,7 +336,7 @@ def main() -> int:
             raise AssertionError(f"[xufs] Expected /tmp/persist.txt == b'XUFS-PERSIST-OK', got {persisted!r}")
 
         print(sess.full_log)
-        print("VERIFICATION PASSED: All 22 kernel subsystems (incl. Xu v0.14.4 Static-PIE RELRO, Mach-O __DATA_CONST, User TLS, VirtIO 1.0 Modern MMIO, and SMP) verified in QEMU!")
+        print("VERIFICATION PASSED: All 26 kernel subsystems (incl. Kernel W^X+SMEP, Dual-Core SMP Scheduler, Real MSI-X IRQ, VirtIO-Net ARP/ICMP, Static-PIE RELRO, Mach-O __DATA_CONST, and User TLS) verified in QEMU!")
         return 0
     finally:
         sess.close()

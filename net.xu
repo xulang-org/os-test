@@ -1,0 +1,943 @@
+@main
+$freestanding
+
+#core/arch
+#core/mem
+#core/pci
+#core/sync
+#core/virtio
+
+const VIRTIO_NET_DEV_LEGACY = 0x1000
+const VIRTIO_NET_DEV_MODERN = 0x1041
+const VIRTIO_NET_F_MAC = 0x20
+
+const NET_RX_QUEUE = 0
+const NET_TX_QUEUE = 1
+const NET_Q_SIZE = 8
+const NET_BUF_STRIDE = 2048
+const NET_DMA_PAGES = 8
+const NET_DMA_BYTES = 32768
+const NET_HDR_MODERN = 12
+const NET_HDR_LEGACY = 10
+
+const NET_GUEST_IP = 0x0A00020F
+const NET_GW_IP = 0x0A000202
+
+const NET_ETHERTYPE_IPV4 = 0x0800
+const NET_ETHERTYPE_ARP = 0x0806
+const NET_ARP_OP_REQ = 1
+const NET_ARP_OP_REPLY = 2
+const NET_IP_PROTO_ICMP = 1
+const NET_ICMP_ECHO_REPLY = 0
+const NET_ICMP_ECHO_REQ = 8
+const NET_ICMP_ID = 0x5855
+
+@repr("C")
+struct NetState {
+    pub ready u64
+    pub is_modern u32
+    pub hdr_size u32
+    pub io_base u16
+    pub pad0 u16
+    pub pci_bus u8
+    pub pci_dev u8
+    pub pci_func u8
+    pub pad1 u8
+    pub mac [6]u8
+    pub pad2 u16
+    pub dma_base u64
+    pub common_cfg u64
+    pub isr_cfg u64
+    pub device_cfg u64
+    pub rx_notify_addr u64
+    pub tx_notify_addr u64
+    pub rx_q_size u32
+    pub tx_q_size u32
+    pub rx_buf_count u32
+    pub pad3 u32
+    pub rx_desc u64
+    pub rx_avail u64
+    pub rx_used u64
+    pub rx_buf_base u64
+    pub tx_desc u64
+    pub tx_avail u64
+    pub tx_used u64
+    pub tx_buf_base u64
+    pub rx_avail_idx u16
+    pub rx_last_used u16
+    pub tx_avail_idx u16
+    pub tx_last_used u16
+    pub lock sync.IrqSpinlock
+}
+
+@align(64)
+static $g_net_state NetState
+
+fn net_align_up_4k(v u64) u64 {
+    << ((v + u64(4095)) / u64(4096)) * u64(4096)
+}
+
+fn net_align_down_4k(v u64) u64 {
+    << v - (v & u64(4095))
+}
+
+fn net_read_mmio_bar(bus u8, dev u8, func u8, bar_idx u8) u64 {
+    if bar_idx >= u8(6) {
+        << u64(0)
+    }
+    reg := u8(0x10 + int(bar_idx) * 4)
+    lo := pci.pci_read32(bus, dev, func, reg)
+    if (lo & u32(1)) != u32(0) {
+        << u64(0)
+    }
+    $base := u64(lo & u32(0xFFFFFFF0))
+    if (lo & u32(6)) == u32(4) && bar_idx < u8(5) {
+        hi := pci.pci_read32(bus, dev, func, u8(0x10 + (int(bar_idx) + 1) * 4))
+        base = base | (u64(hi) << u64(32))
+    }
+    << base
+}
+
+fn net_probe_modern_caps(vdev &pci.PciDevice, out *raw virtio.VirtioPciModernCaps) bool {
+    if (out as usize) == usize(0) {
+        << false
+    }
+    status := pci.pci_read16(vdev.bus, vdev.dev, vdev.func, u8(0x06))
+    if (status & u16(0x0010)) == u16(0) {
+        << false
+    }
+
+    $cap_off := pci.pci_read8(vdev.bus, vdev.dev, vdev.func, u8(0x34)) & u8(0xFC)
+    $common := u64(0)
+    $notify := u64(0)
+    $isr := u64(0)
+    $devcfg := u64(0)
+    $mult := u32(0)
+    $min_pa := u64(0)
+    $max_pa := u64(0)
+    $steps := 0
+
+    while cap_off >= u8(0x40) && steps < 48 {
+        d0 := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, cap_off)
+        cap_id := d0 & u32(0xFF)
+        next_off := u8((d0 >> u32(8)) & u32(0xFC))
+        if cap_id == u32(pci.PCI_CAP_VENDOR) {
+            cfg_type := (d0 >> u32(24)) & u32(0xFF)
+            d1 := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 4))
+            bar_idx := u8(d1 & u32(0xFF))
+            off := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 8))
+            $length := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 12))
+            if length == u32(0) || length > u32(0x10000) {
+                length = u32(4096)
+            }
+            bar_base := net_read_mmio_bar(vdev.bus, vdev.dev, vdev.func, bar_idx)
+            if bar_base != u64(0) {
+                pa := bar_base + u64(off)
+                pa_end := pa + u64(length)
+                if cfg_type == u32(virtio.VIRTIO_PCI_CAP_COMMON_CFG) && common == u64(0) {
+                    common = pa
+                } else if cfg_type == u32(virtio.VIRTIO_PCI_CAP_NOTIFY_CFG) && notify == u64(0) {
+                    notify = pa
+                    mult = pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 16))
+                } else if cfg_type == u32(virtio.VIRTIO_PCI_CAP_ISR_CFG) && isr == u64(0) {
+                    isr = pa
+                } else if cfg_type == u32(virtio.VIRTIO_PCI_CAP_DEVICE_CFG) && devcfg == u64(0) {
+                    devcfg = pa
+                }
+                if cfg_type >= u32(virtio.VIRTIO_PCI_CAP_COMMON_CFG) && cfg_type <= u32(virtio.VIRTIO_PCI_CAP_DEVICE_CFG) {
+                    if min_pa == u64(0) || pa < min_pa {
+                        min_pa = pa
+                    }
+                    if pa_end > max_pa {
+                        max_pa = pa_end
+                    }
+                }
+            }
+        }
+        if next_off == cap_off {
+            <-
+        }
+        cap_off = next_off
+        steps += 1
+    }
+
+    if common == u64(0) || notify == u64(0) || isr == u64(0) || devcfg == u64(0) || min_pa == u64(0) {
+        << false
+    }
+
+    aligned_base := net_align_down_4k(min_pa)
+    aligned_end := net_align_up_4k(max_pa)
+    span := aligned_end - aligned_base
+    if span == u64(0) || span > u64(0x100000) {
+        << false
+    }
+
+    unsafe {
+        *out = virtio.VirtioPciModernCaps{
+            pci_dev: vdev.dev,
+            pad0: u8(0),
+            pad1: u16(0),
+            notify_off_multiplier: mult,
+            bar_phys: aligned_base,
+            bar_span: span,
+            common_cfg: common,
+            notify_base: notify,
+            isr_cfg: isr,
+            device_cfg: devcfg
+        }
+    }
+    << true
+}
+
+fn net_map_mmio_span(bar_phys u64, bar_span u64) bool {
+    pml4 := vmm_kernel_pml4()
+    mmio_flags := u64(VMM_PAGE_WRITABLE | VMM_PAGE_PCD | VMM_PAGE_PWT) | vmm_nx_bit()
+    $off := u64(0)
+    while off < bar_span {
+        pa := bar_phys + off
+        if !vmm_map_page(pml4, pa, pa, mmio_flags) {
+            << false
+        }
+        off += u64(4096)
+    }
+    << true
+}
+
+fn net_setup_modern_queue(common_cfg u64, notify_base u64, mult u32, q_idx u16,
+                          desc_pa u64, avail_pa u64, used_pa u64, notify_out *raw u64) bool {
+    if (notify_out as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_SELECT)) as *raw u16, q_idx)
+        qmax := volatile_read(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_SIZE)) as *raw u16)
+        if qmax < u16(NET_Q_SIZE) {
+            << false
+        }
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_SIZE)) as *raw u16, u16(NET_Q_SIZE))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_MSIX)) as *raw u16, u16(0xFFFF))
+
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_DESC_LO)) as *raw u32, u32(desc_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_DESC_HI)) as *raw u32, u32(desc_pa >> u64(32)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_AVAIL_LO)) as *raw u32, u32(avail_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_AVAIL_HI)) as *raw u32, u32(avail_pa >> u64(32)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_USED_LO)) as *raw u32, u32(used_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_USED_HI)) as *raw u32, u32(used_pa >> u64(32)))
+
+        q_notify_off := volatile_read(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_NOTIFY_OFF)) as *raw u16)
+        *notify_out = notify_base + u64(q_notify_off) * u64(mult)
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_ENABLE)) as *raw u16, u16(1))
+    }
+    << true
+}
+
+fn net_post_initial_rx(rx_desc u64, rx_avail u64, rx_buf_base u64, count u32) {
+    unsafe {
+        $i := u32(0)
+        while i < count {
+            d := usize(rx_desc + u64(i) * u64(16)) as *raw virtio.VirtqDesc
+            *d = virtio.VirtqDesc{
+                addr: rx_buf_base + u64(i) * u64(NET_BUF_STRIDE),
+                len: u32(NET_BUF_STRIDE),
+                flags: u16(virtio.VIRTQ_DESC_F_WRITE),
+                next: u16(0)
+            }
+            ring_p := usize(rx_avail + u64(4) + u64(i) * u64(2)) as *raw u16
+            volatile_write(ring_p, u16(i))
+            i += u32(1)
+        }
+        arch.wmb()
+        volatile_write(usize(rx_avail + u64(2)) as *raw u16, u16(count))
+        arch.mb()
+    }
+}
+
+fn net_notify_queue(q_idx u16) {
+    unsafe {
+        if g_net_state.is_modern != u32(0) {
+            if q_idx == u16(NET_RX_QUEUE) && g_net_state.rx_notify_addr != u64(0) {
+                volatile_write(usize(g_net_state.rx_notify_addr) as *raw u16, q_idx)
+            } else if q_idx == u16(NET_TX_QUEUE) && g_net_state.tx_notify_addr != u64(0) {
+                volatile_write(usize(g_net_state.tx_notify_addr) as *raw u16, q_idx)
+            }
+        } else if g_net_state.io_base != u16(0) {
+            arch.out16(g_net_state.io_base + u16(virtio.VIRTIO_PCI_QUEUE_NOTIFY), q_idx)
+        }
+    }
+}
+
+fn net_init_modern(vdev &pci.PciDevice, caps &virtio.VirtioPciModernCaps, dma_base u64) bool {
+    if !net_map_mmio_span(caps.bar_phys, caps.bar_span) {
+        << false
+    }
+
+    pci.pci_enable_bus_master(vdev.bus, vdev.dev, vdev.func)
+
+    unsafe {
+        st_p := usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8
+        volatile_write(st_p, u8(virtio.VIRTIO_STATUS_RESET))
+        arch.fence()
+        volatile_write(st_p, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE))
+        volatile_write(st_p, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER))
+
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(0))
+        feat_lo := volatile_read(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT)) as *raw u32)
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(0))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT)) as *raw u32, feat_lo & u32(VIRTIO_NET_F_MAC))
+
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(1))
+        feat_hi := volatile_read(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT)) as *raw u32)
+        if (feat_hi & u32(1)) == u32(0) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(1))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT)) as *raw u32, u32(1))
+
+        st_fok := u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER | virtio.VIRTIO_STATUS_FEATURES_OK)
+        volatile_write(st_p, st_fok)
+        if (volatile_read(st_p) & u8(virtio.VIRTIO_STATUS_FEATURES_OK)) == u8(0) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+
+        mem.memset(usize(dma_base) as *raw u8, u8(0), NET_DMA_BYTES)
+        arch.fence()
+
+        rx_desc := dma_base
+        rx_avail := dma_base + u64(0x0200)
+        rx_used := dma_base + u64(0x0800)
+        tx_desc := dma_base + u64(0x1000)
+        tx_avail := dma_base + u64(0x1200)
+        tx_used := dma_base + u64(0x1800)
+        rx_buf_base := dma_base + u64(0x2000)
+        tx_buf_base := dma_base + u64(0x6000)
+
+        $rx_notify := u64(0)
+        $tx_notify := u64(0)
+        if !net_setup_modern_queue(caps.common_cfg, caps.notify_base, caps.notify_off_multiplier,
+                                   u16(NET_RX_QUEUE), rx_desc, rx_avail, rx_used, ($&rx_notify) as *raw u64) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+        if !net_setup_modern_queue(caps.common_cfg, caps.notify_base, caps.notify_off_multiplier,
+                                   u16(NET_TX_QUEUE), tx_desc, tx_avail, tx_used, ($&tx_notify) as *raw u64) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+
+        for i in 0:6 {
+            g_net_state.mac[i] = volatile_read(usize(caps.device_cfg + u64(i)) as *raw u8)
+        }
+
+        net_post_initial_rx(rx_desc, rx_avail, rx_buf_base, u32(NET_Q_SIZE))
+
+        volatile_write(st_p, st_fok | u8(virtio.VIRTIO_STATUS_DRIVER_OK))
+        arch.mb()
+
+        g_net_state.is_modern = u32(1)
+        g_net_state.hdr_size = u32(NET_HDR_MODERN)
+        g_net_state.io_base = u16(0)
+        g_net_state.pci_bus = vdev.bus
+        g_net_state.pci_dev = vdev.dev
+        g_net_state.pci_func = vdev.func
+        g_net_state.dma_base = dma_base
+        g_net_state.common_cfg = caps.common_cfg
+        g_net_state.isr_cfg = caps.isr_cfg
+        g_net_state.device_cfg = caps.device_cfg
+        g_net_state.rx_notify_addr = rx_notify
+        g_net_state.tx_notify_addr = tx_notify
+        g_net_state.rx_q_size = u32(NET_Q_SIZE)
+        g_net_state.tx_q_size = u32(NET_Q_SIZE)
+        g_net_state.rx_buf_count = u32(NET_Q_SIZE)
+        g_net_state.rx_desc = rx_desc
+        g_net_state.rx_avail = rx_avail
+        g_net_state.rx_used = rx_used
+        g_net_state.rx_buf_base = rx_buf_base
+        g_net_state.tx_desc = tx_desc
+        g_net_state.tx_avail = tx_avail
+        g_net_state.tx_used = tx_used
+        g_net_state.tx_buf_base = tx_buf_base
+        g_net_state.rx_avail_idx = u16(NET_Q_SIZE)
+        g_net_state.rx_last_used = u16(0)
+        g_net_state.tx_avail_idx = u16(0)
+        g_net_state.tx_last_used = u16(0)
+        g_net_state.ready = u64(1)
+
+        net_notify_queue(u16(NET_RX_QUEUE))
+    }
+    << true
+}
+
+fn net_init_legacy(vdev &pci.PciDevice, dma_base u64) bool {
+    bar0 := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(0x10))
+    if (bar0 & u32(1)) == u32(0) {
+        << false
+    }
+    io := u16(bar0 & u32(0xFFFC))
+    if io == u16(0) {
+        << false
+    }
+
+    pci.pci_enable_bus_master(vdev.bus, vdev.dev, vdev.func)
+
+    unsafe {
+        arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS), u8(virtio.VIRTIO_STATUS_RESET))
+        arch.fence()
+        arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS), u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE))
+        arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS), u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER))
+
+        dev_feat := arch.in32(io + u16(virtio.VIRTIO_PCI_DEV_FEATURES))
+        arch.out32(io + u16(virtio.VIRTIO_PCI_GUEST_FEATURES), dev_feat & u32(VIRTIO_NET_F_MAC))
+
+        arch.out16(io + u16(virtio.VIRTIO_PCI_QUEUE_SEL), u16(NET_RX_QUEUE))
+        rx_q := u32(arch.in16(io + u16(virtio.VIRTIO_PCI_QUEUE_NUM)))
+        arch.out16(io + u16(virtio.VIRTIO_PCI_QUEUE_SEL), u16(NET_TX_QUEUE))
+        tx_q := u32(arch.in16(io + u16(virtio.VIRTIO_PCI_QUEUE_NUM)))
+        if rx_q < u32(8) || rx_q > u32(256) || (rx_q & (rx_q - u32(1))) != u32(0) {
+            arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS), u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+        if tx_q < u32(8) || tx_q > u32(256) || (tx_q & (tx_q - u32(1))) != u32(0) {
+            arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS), u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+
+        rx_avail_off := u64(rx_q) * u64(16)
+        rx_used_off := net_align_up_4k(rx_avail_off + u64(6) + u64(rx_q) * u64(2))
+        rx_span := net_align_up_4k(rx_used_off + u64(6) + u64(rx_q) * u64(8))
+
+        tx_avail_off := u64(tx_q) * u64(16)
+        tx_used_off := net_align_up_4k(tx_avail_off + u64(6) + u64(tx_q) * u64(2))
+        tx_span := net_align_up_4k(tx_used_off + u64(6) + u64(tx_q) * u64(8))
+
+        if rx_span + tx_span + u64(4096) > u64(NET_DMA_BYTES) {
+            arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS), u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+
+        mem.memset(usize(dma_base) as *raw u8, u8(0), NET_DMA_BYTES)
+        arch.fence()
+
+        rx_base := dma_base
+        tx_base := dma_base + rx_span
+        buf_region := tx_base + tx_span
+        avail_buf_bytes := u64(NET_DMA_BYTES) - (rx_span + tx_span)
+        $rx_cnt := u32(avail_buf_bytes / u64(NET_BUF_STRIDE))
+        if rx_cnt < u32(2) {
+            arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS), u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+        rx_cnt = rx_cnt - u32(1)
+        if rx_cnt > rx_q {
+            rx_cnt = rx_q
+        }
+
+        rx_desc := rx_base
+        rx_avail := rx_base + rx_avail_off
+        rx_used := rx_base + rx_used_off
+        tx_desc := tx_base
+        tx_avail := tx_base + tx_avail_off
+        tx_used := tx_base + tx_used_off
+        rx_buf_base := buf_region
+        tx_buf_base := buf_region + u64(rx_cnt) * u64(NET_BUF_STRIDE)
+
+        arch.out16(io + u16(virtio.VIRTIO_PCI_QUEUE_SEL), u16(NET_RX_QUEUE))
+        arch.out32(io + u16(virtio.VIRTIO_PCI_QUEUE_PFN), u32(rx_base >> u64(12)))
+        arch.out16(io + u16(virtio.VIRTIO_PCI_QUEUE_SEL), u16(NET_TX_QUEUE))
+        arch.out32(io + u16(virtio.VIRTIO_PCI_QUEUE_PFN), u32(tx_base >> u64(12)))
+
+        for i in 0:6 {
+            g_net_state.mac[i] = arch.in8(io + u16(0x14 + i))
+        }
+
+        net_post_initial_rx(rx_desc, rx_avail, rx_buf_base, rx_cnt)
+
+        arch.out8(io + u16(virtio.VIRTIO_PCI_STATUS),
+                  u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER | virtio.VIRTIO_STATUS_DRIVER_OK))
+        arch.mb()
+
+        g_net_state.is_modern = u32(0)
+        g_net_state.hdr_size = u32(NET_HDR_LEGACY)
+        g_net_state.io_base = io
+        g_net_state.pci_bus = vdev.bus
+        g_net_state.pci_dev = vdev.dev
+        g_net_state.pci_func = vdev.func
+        g_net_state.dma_base = dma_base
+        g_net_state.common_cfg = u64(0)
+        g_net_state.isr_cfg = u64(0)
+        g_net_state.device_cfg = u64(0)
+        g_net_state.rx_notify_addr = u64(0)
+        g_net_state.tx_notify_addr = u64(0)
+        g_net_state.rx_q_size = rx_q
+        g_net_state.tx_q_size = tx_q
+        g_net_state.rx_buf_count = rx_cnt
+        g_net_state.rx_desc = rx_desc
+        g_net_state.rx_avail = rx_avail
+        g_net_state.rx_used = rx_used
+        g_net_state.rx_buf_base = rx_buf_base
+        g_net_state.tx_desc = tx_desc
+        g_net_state.tx_avail = tx_avail
+        g_net_state.tx_used = tx_used
+        g_net_state.tx_buf_base = tx_buf_base
+        g_net_state.rx_avail_idx = u16(rx_cnt)
+        g_net_state.rx_last_used = u16(0)
+        g_net_state.tx_avail_idx = u16(0)
+        g_net_state.tx_last_used = u16(0)
+        g_net_state.ready = u64(1)
+
+        net_notify_queue(u16(NET_RX_QUEUE))
+    }
+    << true
+}
+
+fn net_find_virtio_net(out *raw pci.PciDevice) bool {
+    if (out as usize) == usize(0) {
+        << false
+    }
+    if pci.pci_find_device(u16(virtio.VIRTIO_PCI_VENDOR), u16(VIRTIO_NET_DEV_LEGACY), out) {
+        << true
+    }
+    if pci.pci_find_device(u16(virtio.VIRTIO_PCI_VENDOR), u16(VIRTIO_NET_DEV_MODERN), out) {
+        << true
+    }
+    << false
+}
+
+pub fn net_init() bool {
+    unsafe {
+        if g_net_state.ready != u64(0) {
+            << true
+        }
+    }
+
+    $vdev := pci.PciDevice{
+        bus: u8(0), dev: u8(0), func: u8(0), header_type: u8(0),
+        vendor_id: u16(0), device_id: u16(0), class_code: u8(0),
+        subclass: u8(0), prog_if: u8(0), irq_line: u8(0), bar0: u32(0), bar1: u32(0)
+    }
+    $found := false
+    unsafe {
+        found = net_find_virtio_net(($&vdev) as *raw pci.PciDevice)
+    }
+    if !found {
+        << false
+    }
+
+    dma_phys := pmm_alloc_contiguous(NET_DMA_PAGES)
+    if dma_phys == u64(0) {
+        << false
+    }
+
+    unsafe {
+        g_net_state.lock = sync.irq_spinlock_new()
+        $caps := virtio.VirtioPciModernCaps{
+            pci_dev: u8(0), pad0: u8(0), pad1: u16(0),
+            notify_off_multiplier: u32(0), bar_phys: u64(0), bar_span: u64(0),
+            common_cfg: u64(0), notify_base: u64(0), isr_cfg: u64(0), device_cfg: u64(0)
+        }
+        if net_probe_modern_caps(&vdev, ($&caps) as *raw virtio.VirtioPciModernCaps) {
+            if net_init_modern(&vdev, &caps, dma_phys) {
+                << true
+            }
+        }
+        if net_init_legacy(&vdev, dma_phys) {
+            << true
+        }
+        pmm_free_contiguous(dma_phys, NET_DMA_PAGES)
+    }
+    << false
+}
+
+fn net_send_frame(frame *raw u8, frame_len int) bool {
+    if (frame as usize) == usize(0) || frame_len <= 0 || frame_len > 1514 {
+        << false
+    }
+    unsafe {
+        if g_net_state.ready == u64(0) {
+            << false
+        }
+        guard := g_net_state.lock.acquire()
+        hdr_sz := int(g_net_state.hdr_size)
+        tx_buf := usize(g_net_state.tx_buf_base) as *raw u8
+        mem.memset(tx_buf, u8(0), hdr_sz)
+        mem.memcpy(usize(g_net_state.tx_buf_base + u64(hdr_sz)) as *raw u8, frame, frame_len)
+
+        slot := u16(u32(g_net_state.tx_avail_idx) & u32(g_net_state.tx_q_size - u32(1)))
+        d := usize(g_net_state.tx_desc + u64(slot) * u64(16)) as *raw virtio.VirtqDesc
+        *d = virtio.VirtqDesc{
+            addr: g_net_state.tx_buf_base,
+            len: u32(hdr_sz + frame_len),
+            flags: u16(0),
+            next: u16(0)
+        }
+
+        ring_p := usize(g_net_state.tx_avail + u64(4) + u64(slot) * u64(2)) as *raw u16
+        volatile_write(ring_p, slot)
+        arch.wmb()
+
+        next_avail := u16((u32(g_net_state.tx_avail_idx) + u32(1)) & u32(0xFFFF))
+        g_net_state.tx_avail_idx = next_avail
+        volatile_write(usize(g_net_state.tx_avail + u64(2)) as *raw u16, next_avail)
+        arch.mb()
+
+        net_notify_queue(u16(NET_TX_QUEUE))
+
+        used_idx_p := usize(g_net_state.tx_used + u64(2)) as *raw u16
+        $spins := 0
+        $cur_used := g_net_state.tx_last_used
+        while spins < 1000000 {
+            arch.rmb()
+            cur_used = volatile_read(used_idx_p)
+            if cur_used != g_net_state.tx_last_used {
+                <-
+            }
+            arch.pause()
+            spins += 1
+        }
+        if cur_used == g_net_state.tx_last_used {
+            << false
+        }
+        g_net_state.tx_last_used = cur_used
+    }
+    << true
+}
+
+fn net_poll_rx_frame(out_buf *raw u8, max_len int) int {
+    if (out_buf as usize) == usize(0) || max_len <= 0 {
+        << -1
+    }
+    unsafe {
+        if g_net_state.ready == u64(0) {
+            << -1
+        }
+        guard := g_net_state.lock.acquire()
+        used_idx_p := usize(g_net_state.rx_used + u64(2)) as *raw u16
+        arch.rmb()
+        cur_used := volatile_read(used_idx_p)
+        if cur_used == g_net_state.rx_last_used {
+            << 0
+        }
+
+        used_slot := u64(g_net_state.rx_last_used) & u64(g_net_state.rx_q_size - u32(1))
+        elem_p := usize(g_net_state.rx_used + u64(4) + used_slot * u64(8)) as *raw virtio.VirtqUsedElem
+        elem := *elem_p
+        g_net_state.rx_last_used = u16((u32(g_net_state.rx_last_used) + u32(1)) & u32(0xFFFF))
+
+        desc_id := elem.id
+        total_len := int(elem.len)
+        hdr_sz := int(g_net_state.hdr_size)
+        $copied := 0
+        if desc_id < g_net_state.rx_buf_count && total_len > hdr_sz {
+            $pkt_len := total_len - hdr_sz
+            if pkt_len > max_len {
+                pkt_len = max_len
+            }
+            src := usize(g_net_state.rx_buf_base + u64(desc_id) * u64(NET_BUF_STRIDE) + u64(hdr_sz)) as *raw u8
+            mem.memcpy(out_buf, src, pkt_len)
+            copied = pkt_len
+        }
+
+        if desc_id < g_net_state.rx_buf_count {
+            d := usize(g_net_state.rx_desc + u64(desc_id) * u64(16)) as *raw virtio.VirtqDesc
+            *d = virtio.VirtqDesc{
+                addr: g_net_state.rx_buf_base + u64(desc_id) * u64(NET_BUF_STRIDE),
+                len: u32(NET_BUF_STRIDE),
+                flags: u16(virtio.VIRTQ_DESC_F_WRITE),
+                next: u16(0)
+            }
+            avail_slot := u64(g_net_state.rx_avail_idx) & u64(g_net_state.rx_q_size - u32(1))
+            volatile_write(usize(g_net_state.rx_avail + u64(4) + avail_slot * u64(2)) as *raw u16, u16(desc_id))
+            arch.wmb()
+            next_avail := u16((u32(g_net_state.rx_avail_idx) + u32(1)) & u32(0xFFFF))
+            g_net_state.rx_avail_idx = next_avail
+            volatile_write(usize(g_net_state.rx_avail + u64(2)) as *raw u16, next_avail)
+            arch.mb()
+            net_notify_queue(u16(NET_RX_QUEUE))
+        }
+        << copied
+    }
+}
+
+fn net_put_be16(buf *raw u8, off int, v u16) {
+    if (buf as usize) == usize(0) { << }
+    unsafe {
+        p0 := ((buf as usize) + usize(off)) as *raw u8
+        p1 := ((buf as usize) + usize(off + 1)) as *raw u8
+        *p0 = u8((v >> u16(8)) & u16(0xFF))
+        *p1 = u8(v & u16(0xFF))
+    }
+}
+
+fn net_put_be32(buf *raw u8, off int, v u32) {
+    if (buf as usize) == usize(0) { << }
+    unsafe {
+        p0 := ((buf as usize) + usize(off)) as *raw u8
+        p1 := ((buf as usize) + usize(off + 1)) as *raw u8
+        p2 := ((buf as usize) + usize(off + 2)) as *raw u8
+        p3 := ((buf as usize) + usize(off + 3)) as *raw u8
+        *p0 = u8((v >> u32(24)) & u32(0xFF))
+        *p1 = u8((v >> u32(16)) & u32(0xFF))
+        *p2 = u8((v >> u32(8)) & u32(0xFF))
+        *p3 = u8(v & u32(0xFF))
+    }
+}
+
+fn net_get_be16(buf *raw u8, off int) u16 {
+    if (buf as usize) == usize(0) { << u16(0) }
+    unsafe {
+        b0 := u16(*(((buf as usize) + usize(off)) as *raw u8))
+        b1 := u16(*(((buf as usize) + usize(off + 1)) as *raw u8))
+        << (b0 << u16(8)) | b1
+    }
+}
+
+fn net_get_be32(buf *raw u8, off int) u32 {
+    if (buf as usize) == usize(0) { << u32(0) }
+    unsafe {
+        b0 := u32(*(((buf as usize) + usize(off)) as *raw u8))
+        b1 := u32(*(((buf as usize) + usize(off + 1)) as *raw u8))
+        b2 := u32(*(((buf as usize) + usize(off + 2)) as *raw u8))
+        b3 := u32(*(((buf as usize) + usize(off + 3)) as *raw u8))
+        << (b0 << u32(24)) | (b1 << u32(16)) | (b2 << u32(8)) | b3
+    }
+}
+
+fn net_checksum(buf *raw u8, len int) u16 {
+    if (buf as usize) == usize(0) || len <= 0 {
+        << u16(0)
+    }
+    $sum := u32(0)
+    $i := 0
+    unsafe {
+        while i + 1 < len {
+            hi := u32(*(((buf as usize) + usize(i)) as *raw u8))
+            lo := u32(*(((buf as usize) + usize(i + 1)) as *raw u8))
+            sum += (hi << u32(8)) | lo
+            i += 2
+        }
+        if i < len {
+            hi := u32(*(((buf as usize) + usize(i)) as *raw u8))
+            sum += hi << u32(8)
+        }
+    }
+    while (sum >> u32(16)) != u32(0) {
+        sum = (sum & u32(0xFFFF)) + (sum >> u32(16))
+    }
+    << u16(u32(0xFFFF) ^ sum)
+}
+
+fn net_put_hex2(v u8) {
+    hi := int((v >> u8(4)) & u8(0xF))
+    lo := int(v & u8(0xF))
+    $hc := 48 + hi
+    if hi >= 10 { hc = 87 + hi }
+    $lc := 48 + lo
+    if lo >= 10 { lc = 87 + lo }
+    serial_putc(u8(hc))
+    serial_putc(u8(lc))
+}
+
+fn net_put_mac(mac *raw u8) {
+    if (mac as usize) == usize(0) { << }
+    unsafe {
+        for i in 0:6 {
+            if i > 0 {
+                serial_putc(u8(58))
+            }
+            p := ((mac as usize) + usize(i)) as *raw u8
+            net_put_hex2(*p)
+        }
+    }
+}
+
+fn net_build_arp_request(pkt *raw u8) {
+    if (pkt as usize) == usize(0) { << }
+    unsafe {
+        mem.memset(pkt, u8(0), 42)
+        for i in 0:6 {
+            *(((pkt as usize) + usize(i)) as *raw u8) = u8(0xFF)
+            *(((pkt as usize) + usize(6 + i)) as *raw u8) = g_net_state.mac[i]
+            *(((pkt as usize) + usize(22 + i)) as *raw u8) = g_net_state.mac[i]
+        }
+        net_put_be16(pkt, 12, u16(NET_ETHERTYPE_ARP))
+        net_put_be16(pkt, 14, u16(1))
+        net_put_be16(pkt, 16, u16(NET_ETHERTYPE_IPV4))
+        *(((pkt as usize) + usize(18)) as *raw u8) = u8(6)
+        *(((pkt as usize) + usize(19)) as *raw u8) = u8(4)
+        net_put_be16(pkt, 20, u16(NET_ARP_OP_REQ))
+        net_put_be32(pkt, 28, u32(NET_GUEST_IP))
+        net_put_be32(pkt, 38, u32(NET_GW_IP))
+    }
+}
+
+fn net_build_icmp_echo(pkt *raw u8, gw_mac *raw u8) int {
+    if (pkt as usize) == usize(0) || (gw_mac as usize) == usize(0) {
+        << 0
+    }
+    payload := "XU-OS-PING"
+    plen := 10
+    total_len := 14 + 20 + 8 + plen
+    unsafe {
+        mem.memset(pkt, u8(0), total_len)
+        for i in 0:6 {
+            *(((pkt as usize) + usize(i)) as *raw u8) = *(((gw_mac as usize) + usize(i)) as *raw u8)
+            *(((pkt as usize) + usize(6 + i)) as *raw u8) = g_net_state.mac[i]
+        }
+        net_put_be16(pkt, 12, u16(NET_ETHERTYPE_IPV4))
+
+        *(((pkt as usize) + usize(14)) as *raw u8) = u8(0x45)
+        *(((pkt as usize) + usize(15)) as *raw u8) = u8(0x00)
+        net_put_be16(pkt, 16, u16(20 + 8 + plen))
+        net_put_be16(pkt, 18, u16(1))
+        net_put_be16(pkt, 20, u16(0x4000))
+        *(((pkt as usize) + usize(22)) as *raw u8) = u8(64)
+        *(((pkt as usize) + usize(23)) as *raw u8) = u8(NET_IP_PROTO_ICMP)
+        net_put_be16(pkt, 24, u16(0))
+        net_put_be32(pkt, 26, u32(NET_GUEST_IP))
+        net_put_be32(pkt, 30, u32(NET_GW_IP))
+        ip_csum := net_checksum(((pkt as usize) + usize(14)) as *raw u8, 20)
+        net_put_be16(pkt, 24, ip_csum)
+
+        *(((pkt as usize) + usize(34)) as *raw u8) = u8(NET_ICMP_ECHO_REQ)
+        *(((pkt as usize) + usize(35)) as *raw u8) = u8(0)
+        net_put_be16(pkt, 36, u16(0))
+        net_put_be16(pkt, 38, u16(NET_ICMP_ID))
+        net_put_be16(pkt, 40, u16(1))
+        for i in 0:plen {
+            *(((pkt as usize) + usize(42 + i)) as *raw u8) = u8(payload[i])
+        }
+        icmp_csum := net_checksum(((pkt as usize) + usize(34)) as *raw u8, 8 + plen)
+        net_put_be16(pkt, 36, icmp_csum)
+    }
+    << total_len
+}
+
+fn net_check_arp_reply(pkt *raw u8, pkt_len int, out_gw_mac *raw u8) bool {
+    if (pkt as usize) == usize(0) || (out_gw_mac as usize) == usize(0) || pkt_len < 42 {
+        << false
+    }
+    if net_get_be16(pkt, 12) != u16(NET_ETHERTYPE_ARP) {
+        << false
+    }
+    if net_get_be16(pkt, 14) != u16(1) || net_get_be16(pkt, 16) != u16(NET_ETHERTYPE_IPV4) {
+        << false
+    }
+    unsafe {
+        if *(((pkt as usize) + usize(18)) as *raw u8) != u8(6) ||
+           *(((pkt as usize) + usize(19)) as *raw u8) != u8(4) {
+            << false
+        }
+    }
+    if net_get_be16(pkt, 20) != u16(NET_ARP_OP_REPLY) {
+        << false
+    }
+    if net_get_be32(pkt, 28) != u32(NET_GW_IP) || net_get_be32(pkt, 38) != u32(NET_GUEST_IP) {
+        << false
+    }
+    unsafe {
+        for i in 0:6 {
+            *(((out_gw_mac as usize) + usize(i)) as *raw u8) = *(((pkt as usize) + usize(22 + i)) as *raw u8)
+        }
+    }
+    << true
+}
+
+fn net_check_icmp_reply(pkt *raw u8, pkt_len int) bool {
+    if (pkt as usize) == usize(0) || pkt_len < 42 {
+        << false
+    }
+    if net_get_be16(pkt, 12) != u16(NET_ETHERTYPE_IPV4) {
+        << false
+    }
+    unsafe {
+        ver_ihl := *(((pkt as usize) + usize(14)) as *raw u8)
+        if (ver_ihl >> u8(4)) != u8(4) {
+            << false
+        }
+        ihl := int(ver_ihl & u8(0x0F)) * 4
+        if ihl < 20 || pkt_len < 14 + ihl + 8 {
+            << false
+        }
+        if *(((pkt as usize) + usize(23)) as *raw u8) != u8(NET_IP_PROTO_ICMP) {
+            << false
+        }
+        if net_get_be32(pkt, 26) != u32(NET_GW_IP) || net_get_be32(pkt, 30) != u32(NET_GUEST_IP) {
+            << false
+        }
+        icmp_off := 14 + ihl
+        if *(((pkt as usize) + usize(icmp_off)) as *raw u8) != u8(NET_ICMP_ECHO_REPLY) ||
+           *(((pkt as usize) + usize(icmp_off + 1)) as *raw u8) != u8(0) {
+            << false
+        }
+        if net_get_be16(pkt, icmp_off + 4) != u16(NET_ICMP_ID) ||
+           net_get_be16(pkt, icmp_off + 6) != u16(1) {
+            << false
+        }
+    }
+    << true
+}
+
+pub fn net_self_test() bool {
+    if !net_init() {
+        serial_puts("[NET] FAIL: VirtIO-Net PCI initialization failed\n")
+        << false
+    }
+
+    $tx_pkt := [128]u8{}
+    $rx_pkt := [1600]u8{}
+    $gw_mac := [6]u8{}
+    $arp_ok := false
+    $icmp_ok := false
+
+    unsafe {
+        tx_ptr := ($&tx_pkt[0]) as *raw u8
+        rx_ptr := ($&rx_pkt[0]) as *raw u8
+        gw_ptr := ($&gw_mac[0]) as *raw u8
+
+        net_build_arp_request(tx_ptr)
+        if !net_send_frame(tx_ptr, 42) {
+            serial_puts("[NET] FAIL: ARP request TX failed\n")
+            << false
+        }
+
+        for _ in 0:500000 {
+            n := net_poll_rx_frame(rx_ptr, 1600)
+            if n > 0 && net_check_arp_reply(rx_ptr, n, gw_ptr) {
+                arp_ok = true
+                <-
+            }
+            arch.pause()
+        }
+        if !arp_ok {
+            serial_puts("[NET] FAIL: ARP reply timeout for 10.0.2.2\n")
+            << false
+        }
+
+        icmp_len := net_build_icmp_echo(tx_ptr, gw_ptr)
+        if icmp_len <= 0 || !net_send_frame(tx_ptr, icmp_len) {
+            serial_puts("[NET] FAIL: ICMP echo request TX failed\n")
+            << false
+        }
+
+        for _ in 0:500000 {
+            n := net_poll_rx_frame(rx_ptr, 1600)
+            if n > 0 && net_check_icmp_reply(rx_ptr, n) {
+                icmp_ok = true
+                <-
+            }
+            arch.pause()
+        }
+        if !icmp_ok {
+            serial_puts("[NET] FAIL: ICMP echo reply timeout from 10.0.2.2\n")
+            << false
+        }
+
+        serial_puts("[NET] virtio-net-pci mac=")
+        net_put_mac(($&g_net_state.mac[0]) as *raw u8)
+        serial_puts(" arp=10.0.2.2->")
+        net_put_mac(gw_ptr)
+        serial_puts(" icmp_echo=OK\n")
+    }
+    << true
+}

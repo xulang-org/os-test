@@ -125,6 +125,12 @@ fn main() int {
         serial_puts("[BOOT] VirtIO-Blk PCI device not attached.\n")
     }
 
+    if net_init() {
+        serial_puts("[BOOT] VirtIO-Net PCI driver ready [Modern 1.0 MMIO].\n")
+    } else {
+        serial_puts("[BOOT] VirtIO-Net PCI device not attached.\n")
+    }
+
     sched_init()
     if coop_switch_self_test() {
         serial_puts("[BOOT] Cooperative #core/task.switch_context test PASSED.\n")
