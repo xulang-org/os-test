@@ -7,13 +7,13 @@ $freestanding
 #core/sync
 #core/task
 
+const SMP_SCHED_TASKS = 4
+const SMP_SCHED_SLICES = 100
+
 extern "C" {
     let ap_trampoline_start u8
     let ap_trampoline_end u8
 }
-
-const SMP_SCHED_TASKS = 4
-const SMP_SCHED_SLICES = 100
 
 @repr("C")
 struct SmpCoopTask {

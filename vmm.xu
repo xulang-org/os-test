@@ -5,14 +5,6 @@ $freestanding
 #core/mem
 #core/sync
 
-extern "C" {
-    let _text_start u8
-    let _text_end u8
-    let _rodata_start u8
-    let _rodata_end u8
-    let _data_start u8
-}
-
 pub const VMM_PAGE_PRESENT = 1
 pub const VMM_PAGE_WRITABLE = 2
 pub const VMM_PAGE_USER = 4
@@ -28,6 +20,14 @@ pub const COW_VA_LIMIT = 0x0000004000300000u64
 pub const GUARD_TEST_VA = 0x0000004000300000u64
 const VMM_ADDR_MASK = 0x000FFFFFFFFFF000
 const VMM_HUGE_MASK = 0x000FFFFFFFE00000
+
+extern "C" {
+    let _text_start u8
+    let _text_end u8
+    let _rodata_start u8
+    let _rodata_end u8
+    let _data_start u8
+}
 
 @repr("C")
 pub struct VmmState {
