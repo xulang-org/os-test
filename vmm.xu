@@ -437,6 +437,65 @@ pub fn vmm_translate(pml4 u64, virt u64) u64 {
     }
 }
 
+pub fn vmm_protect_page(pml4 u64, virt u64, flags u64) bool {
+    i4 := int((virt >> u64(39)) & u64(0x1FF))
+    i3 := int((virt >> u64(30)) & u64(0x1FF))
+    i2 := int((virt >> u64(21)) & u64(0x1FF))
+    i1 := int((virt >> u64(12)) & u64(0x1FF))
+
+    unsafe {
+        st := vmm_state()
+        guard := (*st).lock.acquire()
+
+        e4 := *((pml4 + u64(i4 * 8)) as *raw u64)
+        if (e4 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
+        pdpt := e4 & u64(VMM_ADDR_MASK)
+
+        e3 := *((pdpt + u64(i3 * 8)) as *raw u64)
+        if (e3 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
+        pd := e3 & u64(VMM_ADDR_MASK)
+
+        e2 := *((pd + u64(i2 * 8)) as *raw u64)
+        if (e2 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
+        if (e2 & u64(VMM_PAGE_HUGE)) != u64(0) { << false }
+        pt := e2 & u64(VMM_ADDR_MASK)
+
+        pte := (pt + u64(i1 * 8)) as *raw u64
+        if (*pte & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
+        phys := *pte & u64(VMM_ADDR_MASK)
+        *pte = phys | flags | u64(VMM_PAGE_PRESENT)
+        arch.invlpg(virt)
+        << true
+    }
+}
+
+pub fn vmm_get_pte(pml4 u64, virt u64) u64 {
+    i4 := int((virt >> u64(39)) & u64(0x1FF))
+    i3 := int((virt >> u64(30)) & u64(0x1FF))
+    i2 := int((virt >> u64(21)) & u64(0x1FF))
+    i1 := int((virt >> u64(12)) & u64(0x1FF))
+
+    unsafe {
+        st := vmm_state()
+        guard := (*st).lock.acquire()
+
+        e4 := *((pml4 + u64(i4 * 8)) as *raw u64)
+        if (e4 & u64(VMM_PAGE_PRESENT)) == u64(0) { << u64(0) }
+        pdpt := e4 & u64(VMM_ADDR_MASK)
+
+        e3 := *((pdpt + u64(i3 * 8)) as *raw u64)
+        if (e3 & u64(VMM_PAGE_PRESENT)) == u64(0) { << u64(0) }
+        pd := e3 & u64(VMM_ADDR_MASK)
+
+        e2 := *((pd + u64(i2 * 8)) as *raw u64)
+        if (e2 & u64(VMM_PAGE_PRESENT)) == u64(0) { << u64(0) }
+        if (e2 & u64(VMM_PAGE_HUGE)) != u64(0) { << u64(0) }
+        pt := e2 & u64(VMM_ADDR_MASK)
+
+        << *((pt + u64(i1 * 8)) as *raw u64)
+    }
+}
+
 pub fn vmm_self_test() bool {
     pml4 := vmm_kernel_pml4()
     frame := pmm_alloc_frame()

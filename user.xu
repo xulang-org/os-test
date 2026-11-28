@@ -24,8 +24,18 @@ const USER_MACHO_TRAMP_VA = 0x000000800EF00000u64
 const USER_ELF_STACK_BASE = 0x000000800F000000u64
 const USER_ELF_STACK_PAGES = 64 // 256 KiB stack
 const USER_ELF_STACK_TOP = 0x000000800F040000u64
+const USER_TLS_VA = 0x000000800EE00000u64
 const USER_KSTACK_BYTES = 4 * PAGE_SIZE
 const MMAP_FREE_CAP = 256
+
+const ELF_PT_DYNAMIC = 2
+const ELF_PT_GNU_RELRO = 0x6474E552
+const ELF_DT_NULL = 0
+const ELF_DT_RELA = 7
+const ELF_DT_RELASZ = 8
+const ELF_DT_RELAENT = 9
+const ELF_R_X86_64_RELATIVE = 8
+const MACHO_SG_READ_ONLY = 0x10
 
 // Legacy native Ring 3 syscalls
 const SYS_WRITE = 1
@@ -41,14 +51,24 @@ const LNX_LSEEK = 8
 const LNX_MMAP = 9
 const LNX_MPROTECT = 10
 const LNX_MUNMAP = 11
+const LNX_RT_SIGACTION = 13
+const LNX_RT_SIGPROCMASK = 14
 const LNX_SCHED_YIELD = 24
 const LNX_NANOSLEEP = 35
 const LNX_GETPID = 39
 const LNX_FCNTL = 72
+const LNX_ARCH_PRCTL = 158
+const LNX_GETTID = 186
+const LNX_FUTEX = 202
+const LNX_SCHED_GETAFFINITY = 204
+const LNX_SET_TID_ADDRESS = 218
 const LNX_CLOCK_GETTIME = 228
 const LNX_EXIT_GROUP = 231
 const LNX_OPENAT = 257
 const LNX_GETRANDOM = 318
+
+const LNX_ARCH_SET_FS = 0x1002
+const LNX_ARCH_GET_FS = 0x1003
 
 // macOS x86_64 Darwin BSD syscalls (0x2000000 + nr)
 const MAC_BASE = 0x02000000u64
@@ -65,7 +85,9 @@ const MAC_SELECT = 93
 const MAC_GETTIMEOFDAY = 116
 const MAC_MMAP = 197
 const MAC_LSEEK = 199
+const MAC_SYSCTL = 202
 const MAC_POLL = 230
+const MAC_THREAD_SELFID = 372
 const MAC_GETENTROPY = 500
 
 // Virtual FDs for userland devices/procfs
@@ -191,6 +213,12 @@ static $app_cap_buf [1024]u8
 static $app_cap_len int
 static $app_cap_active int
 static $app_last_rc u64
+static $g_last_elf_pie int
+static $g_last_elf_relro int
+static $g_last_elf_wx_ok int
+static $g_last_relro_pte u64
+static $g_last_macho_ro_got int
+static $g_last_got_pte u64
 
 pub fn boot_auto_ui() bool {
     unsafe {
@@ -861,8 +889,11 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             if dnr == u64(MAC_MPROTECT) || dnr == u64(MAC_FCNTL) {
                 << u64(0)
             }
-            if dnr == u64(MAC_GETPID) {
+            if dnr == u64(MAC_GETPID) || dnr == u64(MAC_THREAD_SELFID) {
                 << u64(1)
+            }
+            if dnr == u64(MAC_SYSCTL) {
+                << 0xFFFFFFFFFFFFFFD2u64 // -ENOTSUP (triggers clean single-core fallback)
             }
             if dnr == u64(MAC_SELECT) {
                 // host_sleep_os(t=a4) passes timeval pointer in a4 (r8)
@@ -927,11 +958,36 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
         if nr == u64(LNX_MUNMAP) {
             << sys_munmap_anon(a0, a1)
         }
-        if nr == u64(LNX_MPROTECT) || nr == u64(LNX_FCNTL) || nr == u64(LNX_SCHED_YIELD) {
+        if nr == u64(LNX_MPROTECT) || nr == u64(LNX_FCNTL) || nr == u64(LNX_SCHED_YIELD) ||
+           nr == u64(LNX_RT_SIGACTION) || nr == u64(LNX_RT_SIGPROCMASK) || nr == u64(LNX_FUTEX) {
             << u64(0)
         }
-        if nr == u64(LNX_GETPID) {
+        if nr == u64(LNX_GETPID) || nr == u64(LNX_GETTID) || nr == u64(LNX_SET_TID_ADDRESS) {
             << u64(1)
+        }
+        if nr == u64(LNX_ARCH_PRCTL) {
+            if a0 == u64(LNX_ARCH_SET_FS) {
+                if a1 != u64(0) && !user_range_ok(a1, u64(8), u64(8)) {
+                    << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+                }
+                arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), a1)
+                << u64(0)
+            }
+            if a0 == u64(LNX_ARCH_GET_FS) {
+                if !user_range_ok(a1, u64(8), u64(8)) {
+                    << 0xFFFFFFFFFFFFFFF2u64
+                }
+                *(a1 as *raw u64) = arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
+                << u64(0)
+            }
+            << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
+        }
+        if nr == u64(LNX_SCHED_GETAFFINITY) {
+            if a1 < u64(8) || !user_range_ok(a2, u64(8), u64(1024)) {
+                << 0xFFFFFFFFFFFFFFEAu64
+            }
+            *(a2 as *raw u64) = u64(1)
+            << u64(8)
         }
         if nr == u64(LNX_NANOSLEEP) {
             << sys_sleep_tick()
@@ -1114,29 +1170,85 @@ fn map_seg_pages(user_pml4 u64, file_buf *raw u8, seg_va u64, seg_memsz u64, fil
     << true
 }
 
-fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw u64, out_abi *raw u64) bool {
-    img := elf.elf64_parse(bin_buf, usize(bin_size))
-    if !img.validate_exec(u16(elf.EM_X86_64)) {
+fn rd_i64(p *raw u8, off usize) i64 {
+    unsafe {
+        << *(((p as usize) + off) as *raw i64)
+    }
+}
+
+fn validate_elf64_any(bin_buf *raw u8, bin_size int) bool {
+    if (bin_buf as usize) == usize(0) || bin_size < 64 {
         << false
     }
-    entry := img.entry()
+    eh := bin_buf as *raw elf.Elf64Ehdr
+    unsafe {
+        if (*eh).magic != u32(elf.ELF_MAGIC) { << false }
+        if (*eh).elf_class != u8(elf.ELFCLASS64) { << false }
+        if (*eh).elf_data != u8(elf.ELFDATA2LSB) { << false }
+        if (*eh).elf_version != u8(1) { << false }
+        if (*eh).e_type != u16(elf.ET_EXEC) && (*eh).e_type != u16(elf.ET_DYN) { << false }
+        if (*eh).e_machine != u16(elf.EM_X86_64) { << false }
+        if (*eh).e_phentsize != u16(56) || (*eh).e_phnum == u16(0) { << false }
+        phoff := (*eh).e_phoff
+        phsz := u64((*eh).e_phnum) * u64(56)
+        total := u64(bin_size)
+        if phoff > total || phsz > total - phoff {
+            << false
+        }
+    }
+    << true
+}
+
+fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw u64, out_abi *raw u64) bool {
+    if !validate_elf64_any(bin_buf, bin_size) {
+        << false
+    }
+    img := elf.elf64_parse(bin_buf, usize(bin_size))
+    eh := img.ehdr()
+    $is_pie := false
+    unsafe {
+        is_pie = (*eh).e_type == u16(elf.ET_DYN)
+    }
+    $entry := img.entry()
     $is_native := false
-    if entry >= USER_VA_BASE && entry < USER_VA_LIMIT {
+    $load_bias := u64(0)
+    if is_pie {
+        load_bias = USER_LINUX_BASE
+        entry = load_bias + entry
+        if entry < USER_LINUX_BASE || entry >= USER_LINUX_LIMIT {
+            << false
+        }
+    } else if entry >= USER_VA_BASE && entry < USER_VA_LIMIT {
         is_native = true
     } else if entry < USER_LINUX_BASE || entry >= USER_LINUX_LIMIT {
         << false
     }
 
+    unsafe {
+        g_last_elf_pie = 0
+        g_last_elf_relro = 0
+        g_last_elf_wx_ok = 1
+        g_last_relro_pte = u64(0)
+        if is_pie { g_last_elf_pie = 1 }
+    }
+
     ph_cnt := img.phdr_count()
+    $has_relro := false
+    $relro_va := u64(0)
+    $relro_memsz := u64(0)
+    $dyn_off := u64(0)
+    $dyn_sz := u64(0)
+
     $pi := 0
     while pi < ph_cnt {
         ph := img.phdr_at(pi)
         unsafe {
-            if (*ph).p_type == u32(elf.PT_LOAD) {
+            ptype := (*ph).p_type
+            if ptype == u32(elf.PT_LOAD) {
                 if !img.segment_valid(ph) {
                     << false
                 }
-                seg_start := (*ph).p_vaddr
+                seg_start := load_bias + (*ph).p_vaddr
                 seg_memsz := (*ph).p_memsz
                 if seg_memsz == u64(0) {
                     pi += 1
@@ -1152,26 +1264,100 @@ fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw 
                         << false
                     }
                     if is_w && is_x {
+                        g_last_elf_wx_ok = 0
                         << false
                     }
-                    if is_w { pte_flags = pte_flags | u64(VMM_PAGE_WRITABLE) }
-                    if !is_x { pte_flags = pte_flags | vmm_nx_bit() }
                 } else {
                     if seg_start < USER_LINUX_BASE || seg_start >= USER_LINUX_LIMIT || seg_memsz > (USER_LINUX_LIMIT - seg_start) {
                         << false
                     }
-                    // Standard Linux ELF64 ET_EXEC may use a single RWE PT_LOAD
-                    if is_w { pte_flags = pte_flags | u64(VMM_PAGE_WRITABLE) }
-                    if !is_x { pte_flags = pte_flags | vmm_nx_bit() }
+                    // Strict W^X enforced for Xu Static-PIE ET_DYN binaries
+                    if is_pie && is_w && is_x {
+                        g_last_elf_wx_ok = 0
+                        << false
+                    }
                 }
+                if is_w { pte_flags = pte_flags | u64(VMM_PAGE_WRITABLE) }
+                if !is_x { pte_flags = pte_flags | vmm_nx_bit() }
 
                 if !map_seg_pages(user_pml4, bin_buf, seg_start, seg_memsz, (*ph).p_offset, (*ph).p_filesz, pte_flags) {
                     << false
+                }
+            } else if ptype == u32(ELF_PT_DYNAMIC) {
+                dyn_off = (*ph).p_offset
+                dyn_sz = (*ph).p_filesz
+            } else if ptype == u32(ELF_PT_GNU_RELRO) {
+                if (*ph).p_memsz > u64(0) {
+                    has_relro = true
+                    relro_va = load_bias + (*ph).p_vaddr
+                    relro_memsz = (*ph).p_memsz
                 }
             }
         }
         pi += 1
     }
+
+    // Apply any R_X86_64_RELATIVE entries in DT_RELA for ET_DYN PIE images before freezing RELRO
+    if is_pie && dyn_sz >= u64(16) && dyn_off <= u64(bin_size) && dyn_sz <= (u64(bin_size) - dyn_off) {
+        $rela_va := u64(0)
+        $rela_sz := u64(0)
+        $rela_ent := u64(24)
+        $di := u64(0)
+        while di + u64(16) <= dyn_sz {
+            dptr := ((bin_buf as usize) + usize(dyn_off + di)) as *raw u8
+            dtag := rd_i64(dptr, usize(0))
+            dval := rd_u64(dptr, usize(8))
+            if dtag == i64(ELF_DT_NULL) { <- }
+            if dtag == i64(ELF_DT_RELA) { rela_va = load_bias + dval }
+            else if dtag == i64(ELF_DT_RELASZ) { rela_sz = dval }
+            else if dtag == i64(ELF_DT_RELAENT) && dval > u64(0) { rela_ent = dval }
+            di += u64(16)
+        }
+        if rela_va >= USER_LINUX_BASE && rela_sz >= rela_ent {
+            $ri := u64(0)
+            while ri + u64(24) <= rela_sz {
+                r_va := rela_va + ri
+                r_pa := vmm_translate(user_pml4, r_va)
+                if r_pa != u64(0) {
+                    rp := r_pa as *raw u8
+                    r_off := load_bias + rd_u64(rp, usize(0))
+                    r_info := rd_u64(rp, usize(8))
+                    r_addend := rd_i64(rp, usize(16))
+                    if (r_info & u64(0xFFFFFFFF)) == u64(ELF_R_X86_64_RELATIVE) && r_off >= USER_LINUX_BASE && r_off < USER_LINUX_LIMIT {
+                        t_pa := vmm_translate(user_pml4, r_off)
+                        if t_pa != u64(0) {
+                            unsafe {
+                                *(t_pa as *raw u64) = u64(i64(load_bias) + r_addend)
+                            }
+                        }
+                    }
+                }
+                ri += rela_ent
+            }
+        }
+    }
+
+    // Lock PT_GNU_RELRO pages strictly Read-Only + NX
+    if has_relro {
+        ro_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) | vmm_nx_bit()
+        $rva := relro_va - (relro_va & u64(0xFFF))
+        rend := ((relro_va + relro_memsz + u64(4095)) / u64(4096)) * u64(4096)
+        $protected := false
+        while rva < rend {
+            if vmm_translate(user_pml4, rva) != u64(0) {
+                _ := vmm_protect_page(user_pml4, rva, ro_flags)
+                if !protected {
+                    unsafe { g_last_relro_pte = vmm_get_pte(user_pml4, rva) }
+                    protected = true
+                }
+            }
+            rva += u64(4096)
+        }
+        if protected {
+            unsafe { g_last_elf_relro = 1 }
+        }
+    }
+
     unsafe {
         *out_entry = entry
         if is_native { *out_abi = u64(0) } else { *out_abi = u64(1) }
@@ -1197,13 +1383,22 @@ fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *ra
 
     $text_vmaddr := u64(0)
     $data_vmaddr := u64(0)
+    $data_const_vmaddr := u64(0)
+    $data_const_vmsize := u64(0)
+    $data_const_flags := u32(0)
     $entry_off := u64(0)
     $has_main := false
     $off := 32
     $ci := 0
     s_text := "__TEXT"
     s_data := "__DATA"
+    s_data_const := "__DATA_CONST"
     s_dwarf := "__DWARF"
+
+    unsafe {
+        g_last_macho_ro_got = 0
+        g_last_got_pte = u64(0)
+    }
 
     while ci < ncmds && off + 8 <= 32 + sizeofcmds {
         cmd_ptr := ((bin_buf as usize) + usize(off)) as *raw u8
@@ -1220,9 +1415,14 @@ fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *ra
             fileoff := rd_u64(cmd_ptr, usize(40))
             filesize := rd_u64(cmd_ptr, usize(48))
             initprot := rd_u32(cmd_ptr, usize(60))
+            seg_flags := rd_u32(cmd_ptr, usize(68))
 
             if segname_eq(sname_ptr, &s_text) {
                 text_vmaddr = vmaddr
+            } else if segname_eq(sname_ptr, &s_data_const) {
+                data_const_vmaddr = vmaddr
+                data_const_vmsize = vmsize
+                data_const_flags = seg_flags
             } else if segname_eq(sname_ptr, &s_data) {
                 data_vmaddr = vmaddr
             }
@@ -1283,12 +1483,37 @@ fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *ra
         pmm_free_frame(tramp_frame)
         << false
     }
-    if data_vmaddr != u64(0) {
-        data_pa := vmm_translate(user_pml4, data_vmaddr)
-        if data_pa != u64(0) {
+
+    // Bind libSystem/_clock_gettime GOT slot in __DATA_CONST (v0.14.4+) or __DATA (legacy), then lock SG_READ_ONLY
+    $got_vmaddr := data_vmaddr
+    if data_const_vmaddr != u64(0) {
+        got_vmaddr = data_const_vmaddr
+    }
+    if got_vmaddr != u64(0) {
+        got_pa := vmm_translate(user_pml4, got_vmaddr)
+        if got_pa != u64(0) {
             unsafe {
-                *(data_pa as *raw u64) = USER_MACHO_TRAMP_VA
+                *(got_pa as *raw u64) = USER_MACHO_TRAMP_VA
             }
+        }
+    }
+    if data_const_vmaddr != u64(0) && (data_const_flags & u32(MACHO_SG_READ_ONLY)) != u32(0) {
+        ro_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) | vmm_nx_bit()
+        $dva := data_const_vmaddr - (data_const_vmaddr & u64(0xFFF))
+        dend := ((data_const_vmaddr + data_const_vmsize + u64(4095)) / u64(4096)) * u64(4096)
+        $locked := false
+        while dva < dend {
+            if vmm_translate(user_pml4, dva) != u64(0) {
+                _ := vmm_protect_page(user_pml4, dva, ro_flags)
+                if !locked {
+                    unsafe { g_last_got_pte = vmm_get_pte(user_pml4, dva) }
+                    locked = true
+                }
+            }
+            dva += u64(4096)
+        }
+        if locked {
+            unsafe { g_last_macho_ro_got = 1 }
         }
     }
 
@@ -1367,6 +1592,24 @@ fn prepare_user_binary(path *raw u8, path_len int, out_entry *raw u64, out_abi *
         << u64(0)
     }
 
+    // Map per-process 4 KiB Ring 3 TLS page at USER_TLS_VA (RW + USER + NX; PML4[1] auto-freed on destroy)
+    tls_frame := pmm_alloc_frame()
+    if tls_frame == u64(0) {
+        vmm_destroy_user_pml4(user_pml4)
+        << u64(0)
+    }
+    unsafe {
+        mem.memset(tls_frame as *raw u8, u8(0), 4096)
+        if abi == u64(1) || abi == u64(2) {
+            *(tls_frame as *raw u64) = USER_TLS_VA
+        }
+    }
+    if !vmm_map_page(user_pml4, USER_TLS_VA, tls_frame, stk_flags) {
+        pmm_free_frame(tls_frame)
+        vmm_destroy_user_pml4(user_pml4)
+        << u64(0)
+    }
+
     unsafe {
         $user_rsp := USER_ELF_STACK_TOP - u64(8)
         if abi == u64(1) {
@@ -1421,8 +1664,24 @@ pub fn user_run_binary(path *raw u8, path_len int) u64 {
     $exit_code := 0xFFFFFFFFFFFFFFFFu64
     unsafe {
         cl := cpu_local()
+        saved_fs := arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
+        saved_gs := arch.rdmsr(u32(arch.MSR_IA32_GS_BASE))
         init_cl_for_abi(cl, user_pml4, abi, user_rsp)
+        if abi == u64(1) {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), USER_TLS_VA)
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        } else if abi == u64(2) {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), USER_TLS_VA)
+        } else {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        }
+        arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
         exit_code = enter_ring3(entry, user_rsp, cl as u64, user_pml4)
+        arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), saved_fs)
+        arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), saved_gs)
+        arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
         (*cl).active_user_pml4 = u64(0)
         (*cl).mmap_cursor = u64(0)
         mmap_free_count = 0
@@ -1455,6 +1714,8 @@ fn user_exec_subapp(path &string) u64 {
         tss_ptr := ($&user_tss) as *raw Tss64
         saved_cl := *cl
         saved_rsp0 := (*tss_ptr).rsp0
+        saved_fs := arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
+        saved_user_gs := arch.rdmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE))
         saved_mfc := mmap_free_count
         $mi := 0
         while mi < saved_mfc {
@@ -1478,7 +1739,16 @@ fn user_exec_subapp(path &string) u64 {
 
         app_cap_len = 0
         app_cap_active = 1
-        arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        if abi == u64(1) {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), USER_TLS_VA)
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        } else if abi == u64(2) {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), USER_TLS_VA)
+        } else {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        }
         arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
 
         rc := enter_ring3(entry, user_rsp, cl as u64, child_pml4)
@@ -1495,8 +1765,9 @@ fn user_exec_subapp(path &string) u64 {
             app_cap_len = int(fb.len)
         }
 
+        arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), saved_fs)
         arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), cl as u64)
-        arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), u64(0))
+        arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), saved_user_gs)
         (*tss_ptr).rsp0 = saved_rsp0
         *cl = saved_cl
         mmap_free_count = saved_mfc
@@ -1657,6 +1928,78 @@ pub fn ui_desktop_self_test() bool {
 
     if ok {
         serial_puts("[UI-WIDGETS] Ring3 #ui/widgets Desktop (Linux ELF64 + macOS Mach-O) OK\n")
+    }
+    << ok
+}
+
+pub fn pie_hardening_self_test() bool {
+    free_before := pmm_free_frames()
+    p_lnx := "/bin/linux_app"
+    rc_lnx := run_bin_path(&p_lnx)
+    $ok := rc_lnx == u64(0)
+    nx := vmm_nx_bit()
+    unsafe {
+        cl := cpu_local()
+        if g_last_elf_pie != 1 || g_last_elf_relro != 1 || g_last_elf_wx_ok != 1 {
+            ok = false
+        }
+        if (g_last_relro_pte & u64(VMM_PAGE_WRITABLE)) != u64(0) || (g_last_relro_pte & nx) != nx {
+            ok = false
+        }
+        if arch.rdmsr(u32(arch.MSR_IA32_FS_BASE)) != u64(0) || arch.rdmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE)) != (cl as u64) {
+            ok = false
+        }
+    }
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+
+    p_mac := "/bin/macos_app"
+    rc_mac := run_bin_path(&p_mac)
+    if rc_mac != u64(0) {
+        ok = false
+    }
+    unsafe {
+        if g_last_macho_ro_got != 1 {
+            ok = false
+        }
+        if (g_last_got_pte & u64(VMM_PAGE_WRITABLE)) != u64(0) || (g_last_got_pte & nx) != nx {
+            ok = false
+        }
+        if arch.rdmsr(u32(arch.MSR_IA32_GS_BASE)) != u64(0) {
+            ok = false
+        }
+    }
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+
+    if ok {
+        serial_puts("[HARDENING] Linux Static-PIE (W^X+RELRO) + macOS __DATA_CONST (SG_READ_ONLY) + User TLS OK\n")
+    } else {
+        unsafe {
+            serial_puts("[HARDENING] FAIL rc_lnx=")
+            serial_put_dec(int(rc_lnx))
+            serial_puts(" pie=")
+            serial_put_dec(g_last_elf_pie)
+            serial_puts(" relro=")
+            serial_put_dec(g_last_elf_relro)
+            serial_puts(" wx=")
+            serial_put_dec(g_last_elf_wx_ok)
+            serial_puts(" relro_pte=")
+            serial_put_hex(g_last_relro_pte)
+            serial_puts(" rc_mac=")
+            serial_put_dec(int(rc_mac))
+            serial_puts(" ro_got=")
+            serial_put_dec(g_last_macho_ro_got)
+            serial_puts(" got_pte=")
+            serial_put_hex(g_last_got_pte)
+            serial_puts(" fs=")
+            serial_put_hex(arch.rdmsr(u32(arch.MSR_IA32_FS_BASE)))
+            serial_puts(" gs=")
+            serial_put_hex(arch.rdmsr(u32(arch.MSR_IA32_GS_BASE)))
+            serial_puts("\n")
+        }
     }
     << ok
 }

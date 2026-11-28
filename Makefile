@@ -1,7 +1,4 @@
-XU ?= $(if $(wildcard ../xu-dev/bin/xu),../xu-dev/bin/xu,xu)
-ifneq ($(wildcard ../xu-dev/src/core/elf/mod.xu),)
-export XU_STDLIB_ROOT := $(abspath ../xu-dev/src)
-endif
+XU ?= xu
 CROSS_AS ?= x86_64-elf-as
 CROSS_LD ?= x86_64-elf-ld
 CROSS_OBJCOPY ?= x86_64-elf-objcopy

@@ -160,10 +160,11 @@ def main() -> int:
         must_contain(out_help, "mactest", "help")
         must_contain(out_help, "uitest", "help")
         must_contain(out_help, "hpettest", "help")
+        must_contain(out_help, "pietest", "help")
 
         out_self = sess.send_cmd("selftest")
-        must_contain(out_self, "[PASS] 20/20", "selftest")
-        must_contain(out_self, "[SELFTEST] ALL 20 CHECKS PASSED", "selftest")
+        must_contain(out_self, "[PASS] 21/21", "selftest")
+        must_contain(out_self, "[SELFTEST] ALL 21 CHECKS PASSED", "selftest")
 
         out_info = sess.send_cmd("info")
         must_contain(out_info, "CPU Vendor     :", "info")
@@ -257,6 +258,7 @@ def main() -> int:
 
         out_pci = sess.send_cmd("pcitest")
         must_contain(out_pci, "virtio_blk=0x1af4:0x1001", "pcitest")
+        must_contain(out_pci, "msix_entries=", "pcitest")
         must_contain(out_pci, "[PCI] PASS", "pcitest")
 
         out_tlb = sess.send_cmd("tlbtest")
@@ -268,6 +270,10 @@ def main() -> int:
         must_contain(out_hpet, "[SMP-HPET] period_fs=", "hpettest")
         must_contain(out_hpet, "ap_jobs=8 sum=3600 OK", "hpettest")
         must_contain(out_hpet, "[HPET-FPU] PASS", "hpettest")
+
+        out_pie = sess.send_cmd("pietest")
+        must_contain(out_pie, "[HARDENING] Linux Static-PIE (W^X+RELRO) + macOS __DATA_CONST (SG_READ_ONLY) + User TLS OK", "pietest")
+        must_contain(out_pie, "[PIE-HARDENING] PASS", "pietest")
 
         out_spawn = sess.send_cmd("spawn")
         must_contain(out_spawn, "[SCHED] Spawned dyn_worker tid=", "spawn")
@@ -299,7 +305,7 @@ def main() -> int:
             raise AssertionError(f"[xufs] Expected /tmp/persist.txt == b'XUFS-PERSIST-OK', got {persisted!r}")
 
         print(sess.full_log)
-        print("VERIFICATION PASSED: All 20 kernel subsystems (incl. VirtIO 1.0 Modern MMIO, HPET, FXSAVE, AP Job Queue, Dual-Core TLB Shootdown, and Dual-ABI) verified in QEMU!")
+        print("VERIFICATION PASSED: All 21 kernel subsystems (incl. Xu v0.14.4 Static-PIE RELRO, Mach-O __DATA_CONST, User TLS, VirtIO 1.0 Modern MMIO, and SMP) verified in QEMU!")
         return 0
     finally:
         sess.close()

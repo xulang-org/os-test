@@ -94,12 +94,24 @@ pub fn pci_self_test() bool {
         << false
     }
     msix_cap := pci.pci_find_capability(vdev.bus, vdev.dev, vdev.func, u8(pci.PCI_CAP_MSIX))
+    $msix_entries := u16(0)
+    $msix_bir := u8(0)
+    if msix_cap != u8(0) {
+        msg_ctrl := pci.pci_read16(vdev.bus, vdev.dev, vdev.func, u8(int(msix_cap) + 2))
+        tbl := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(msix_cap) + 4))
+        msix_entries = (msg_ctrl & u16(0x07FF)) + u16(1)
+        msix_bir = u8(tbl & u32(0x7))
+    }
     serial_puts("[PCI] devs=")
     serial_put_dec(count)
     serial_puts(" virtio_blk=0x1af4:0x1001 bar0=")
     serial_put_hex(bar0)
     serial_puts(" msix_cap=")
     serial_put_hex(u64(msix_cap))
+    serial_puts(" msix_entries=")
+    serial_put_dec(int(msix_entries))
+    serial_puts(" msix_bar=")
+    serial_put_dec(int(msix_bir))
     serial_puts(" OK\n")
     << true
 }
