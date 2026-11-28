@@ -7,7 +7,7 @@ $freestanding
 
 const SHELL_BUF_CAP = 120
 const SHELL_RING_CAP = 256
-const NUM_SHELL_CMDS = 47
+const NUM_SHELL_CMDS = 51
 
 @repr("C")
 pub struct ShellState {
@@ -532,17 +532,49 @@ fn cmd_selftest(coop_ok bool) {
 
     // 38. CMOS RTC UTC Wall-Clock + CLOCK_REALTIME Calibration
     if rtc_self_test() {
-        serial_puts("[PASS] 38/38 CMOS RTC UTC Wall-Clock & CLOCK_REALTIME\n")
+        serial_puts("[PASS] 38/42 CMOS RTC UTC Wall-Clock & CLOCK_REALTIME\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 38/38 CMOS RTC UTC Wall-Clock & CLOCK_REALTIME\n")
+        serial_puts("[FAIL] 38/42 CMOS RTC UTC Wall-Clock & CLOCK_REALTIME\n")
     }
 
-    if passed == 38 {
-        serial_puts("[SELFTEST] ALL 38 CHECKS PASSED\n")
+    // 39. Ring 3 POSIX Signal Delivery (rt_sigaction + sigframe + rt_sigreturn)
+    if user_sig_self_test() {
+        serial_puts("[PASS] 39/42 Ring 3 POSIX Signals (rt_sigaction + rt_sigreturn)\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 39/42 Ring 3 POSIX Signals (rt_sigaction + rt_sigreturn)\n")
+    }
+
+    // 40. PIE (ET_DYN) ASLR Randomization & R_X86_64_RELATIVE Relocations
+    if user_pie_aslr_self_test() {
+        serial_puts("[PASS] 40/42 PIE (ET_DYN) ASLR + R_X86_64_RELATIVE Relocs\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 40/42 PIE (ET_DYN) ASLR + R_X86_64_RELATIVE Relocs\n")
+    }
+
+    // 41. PCIe VirtIO-GPU 2D Controlq & Scanout Flush
+    if vgpu_self_test() {
+        serial_puts("[PASS] 41/42 PCIe VirtIO-GPU 2D Display & Scanout Flush\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 41/42 PCIe VirtIO-GPU 2D Display & Scanout Flush\n")
+    }
+
+    // 42. PCIe USB xHCI Controller + Command/Event Ring + Root Port Scan
+    if xhci_self_test() {
+        serial_puts("[PASS] 42/42 PCIe USB xHCI Controller & Root Port Scan\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 42/42 PCIe USB xHCI Controller & Root Port Scan\n")
+    }
+
+    if passed == 42 {
+        serial_puts("[SELFTEST] ALL 42 CHECKS PASSED\n")
     } else {
         serial_puts("[SELFTEST] FAILED: ")
-        serial_put_dec(38 - passed)
+        serial_put_dec(42 - passed)
         serial_puts(" checks failed\n")
     }
     gui_force_redraw()
@@ -899,6 +931,38 @@ fn cmd_rtctest_h(coop_ok bool) {
     }
 }
 
+fn cmd_sigtest_h(coop_ok bool) {
+    if user_sig_self_test() {
+        serial_puts("[USIG] PASS\n")
+    } else {
+        serial_puts("[USIG] FAIL\n")
+    }
+}
+
+fn cmd_aslrtest_h(coop_ok bool) {
+    if user_pie_aslr_self_test() {
+        serial_puts("[ASLR] PASS\n")
+    } else {
+        serial_puts("[ASLR] FAIL\n")
+    }
+}
+
+fn cmd_vgputest_h(coop_ok bool) {
+    if vgpu_self_test() {
+        serial_puts("[VGPU] PASS\n")
+    } else {
+        serial_puts("[VGPU] FAIL\n")
+    }
+}
+
+fn cmd_xhcitest_h(coop_ok bool) {
+    if xhci_self_test() {
+        serial_puts("[XHCI] PASS\n")
+    } else {
+        serial_puts("[XHCI] FAIL\n")
+    }
+}
+
 fn cmd_poweroff_h(coop_ok bool) {
     serial_puts("[KERNEL] Powering off QEMU...\n")
     unsafe {
@@ -951,11 +1015,15 @@ static shell_cmds [NUM_SHELL_CMDS]ShellCmd = [
     ShellCmd{name: "ahcitest",    desc: "Run PCIe SATA AHCI DMA + ext2 filesystem reader", handler: (cmd_ahcitest_h) as *raw u8},
     ShellCmd{name: "rngtest",     desc: "Run virtio-rng-pci hardware entropy & CSPRNG seed",handler: (cmd_rngtest_h) as *raw u8},
     ShellCmd{name: "rtctest",     desc: "Read CMOS RTC UTC wall-clock & CLOCK_REALTIME",   handler: (cmd_rtctest_h) as *raw u8},
+    ShellCmd{name: "sigtest",     desc: "Verify Ring 3 rt_sigaction, sigframe & sigreturn",handler: (cmd_sigtest_h) as *raw u8},
+    ShellCmd{name: "aslrtest",    desc: "Verify PIE (ET_DYN) ASLR & R_X86_64_RELATIVE",   handler: (cmd_aslrtest_h) as *raw u8},
+    ShellCmd{name: "vgputest",    desc: "Run PCIe VirtIO-GPU 2D display & scanout flush",  handler: (cmd_vgputest_h) as *raw u8},
+    ShellCmd{name: "xhcitest",    desc: "Run PCIe USB xHCI Command/Event Ring & USB port", handler: (cmd_xhcitest_h) as *raw u8},
     ShellCmd{name: "ui",          desc: "Launch #ui/widgets Ring 3 desktop (Linux ELF64)",   handler: (cmd_ui_h) as *raw u8},
     ShellCmd{name: "uimac",       desc: "Launch #ui/widgets Ring 3 desktop (macOS Mach-O)",  handler: (cmd_uimac_h) as *raw u8},
     ShellCmd{name: "clear",       desc: "Clear GUI terminal screen",                         handler: (cmd_clear_h) as *raw u8},
     ShellCmd{name: "spawn",       desc: "Spawn dynamic kernel worker task",                  handler: (cmd_spawn_h) as *raw u8},
-    ShellCmd{name: "selftest",    desc: "Run full 38-part OS verification suite",            handler: (cmd_selftest_h) as *raw u8},
+    ShellCmd{name: "selftest",    desc: "Run full 42-part OS verification suite",            handler: (cmd_selftest_h) as *raw u8},
     ShellCmd{name: "poweroff",  desc: "Cleanly shut down QEMU",                            handler: (cmd_poweroff_h) as *raw u8}
 ]
 

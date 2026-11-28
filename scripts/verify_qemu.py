@@ -39,6 +39,12 @@ class QemuSession:
                 "ide-hd,drive=sata0,bus=ahci.0",
                 "-device",
                 "virtio-rng-pci",
+                "-device",
+                "virtio-gpu-pci",
+                "-device",
+                "qemu-xhci,id=xhci",
+                "-device",
+                "usb-kbd,bus=xhci.0",
                 "-netdev",
                 "user,id=n0,guestfwd=tcp:10.0.2.100:8080-cmd:/bin/cat",
                 "-device",
@@ -200,10 +206,14 @@ def main() -> int:
         must_contain(out_help, "ahcitest", "help")
         must_contain(out_help, "rngtest", "help")
         must_contain(out_help, "rtctest", "help")
+        must_contain(out_help, "sigtest", "help")
+        must_contain(out_help, "aslrtest", "help")
+        must_contain(out_help, "vgputest", "help")
+        must_contain(out_help, "xhcitest", "help")
 
         out_self = sess.send_cmd("selftest")
-        must_contain(out_self, "[PASS] 38/38", "selftest")
-        must_contain(out_self, "[SELFTEST] ALL 38 CHECKS PASSED", "selftest")
+        must_contain(out_self, "[PASS] 42/42", "selftest")
+        must_contain(out_self, "[SELFTEST] ALL 42 CHECKS PASSED", "selftest")
 
         out_info = sess.send_cmd("info")
         must_contain(out_info, "CPU Vendor     :", "info")
@@ -389,6 +399,25 @@ def main() -> int:
         must_contain(out_rtc, "clock_realtime=OK", "rtctest")
         must_contain(out_rtc, "[RTC] PASS", "rtctest")
 
+        out_sig = sess.send_cmd("sigtest")
+        must_contain(out_sig, "[USIG] rt_sigaction=OK deliver=2 sigreturn=OK regs_preserved=OK", "sigtest")
+        must_contain(out_sig, "[USIG] PASS", "sigtest")
+
+        out_aslr = sess.send_cmd("aslrtest")
+        must_contain(out_aslr, "[PIE-ASLR] bias1=0x", "aslrtest")
+        must_contain(out_aslr, "relro=OK wx=OK", "aslrtest")
+        must_contain(out_aslr, "[ASLR] PASS", "aslrtest")
+
+        out_vgpu = sess.send_cmd("vgputest")
+        must_contain(out_vgpu, "[VGPU] virtio-gpu-pci display=", "vgputest")
+        must_contain(out_vgpu, "res2d=64x64 flush=OK", "vgputest")
+        must_contain(out_vgpu, "[VGPU] PASS", "vgputest")
+
+        out_xhci = sess.send_cmd("xhcitest")
+        must_contain(out_xhci, "[XHCI] ver=0x0100 ports=", "xhcitest")
+        must_contain(out_xhci, "noop=OK slot=", "xhcitest")
+        must_contain(out_xhci, "[XHCI] PASS", "xhcitest")
+
         out_spawn = sess.send_cmd("spawn")
         must_contain(out_spawn, "[SCHED] Spawned dyn_worker tid=", "spawn")
 
@@ -419,7 +448,7 @@ def main() -> int:
             raise AssertionError(f"[xufs] Expected /tmp/persist.txt == b'XUFS-PERSIST-OK', got {persisted!r}")
 
         print(sess.full_log)
-        print("VERIFICATION PASSED: All 38 kernel subsystems (incl. Kernel W^X+SMEP+SMAP, User mprotect+CoW #PF, TSS IST1+Guard Page, Dual-Core SMP Scheduler & Pipe IPC, Real MSI-X IRQ, VirtIO-Net ARP/ICMP/DHCPv4/TCP, PCIe NVMe+GPT+FAT32, PCIe SATA AHCI+ext2, VirtIO-PCI RNG, CMOS RTC, XuFS CRC32C/Unlink, Static-PIE RELRO, Mach-O __DATA_CONST, and User TLS) verified in QEMU!")
+        print("VERIFICATION PASSED: All 42 kernel subsystems (incl. Kernel W^X+SMEP+SMAP, User mprotect+CoW #PF, Ring 3 POSIX Signals, PIE ASLR+Reloc, TSS IST1+Guard Page, Dual-Core SMP Scheduler & Pipe IPC, Real MSI-X IRQ, VirtIO-Net ARP/ICMP/DHCPv4/TCP, VirtIO-GPU 2D, PCIe USB xHCI, PCIe NVMe+GPT+FAT32, PCIe SATA AHCI+ext2, VirtIO-PCI RNG, CMOS RTC, XuFS CRC32C/Unlink, Static-PIE RELRO, Mach-O __DATA_CONST, and User TLS) verified in QEMU!")
         return 0
     finally:
         sess.close()

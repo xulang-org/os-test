@@ -1,0 +1,772 @@
+@main
+$freestanding
+
+#core/arch
+#core/mem
+#core/pci
+
+const VGPU_PCI_VENDOR = 0x1AF4
+const VGPU_PCI_DEVICE = 0x1050
+
+const VGPU_PCI_CAP_COMMON_CFG = 1
+const VGPU_PCI_CAP_NOTIFY_CFG = 2
+const VGPU_PCI_CAP_ISR_CFG = 3
+const VGPU_PCI_CAP_DEVICE_CFG = 4
+
+const VGPU_COMMON_DEV_FEAT_SEL = 0x00
+const VGPU_COMMON_DEV_FEAT = 0x04
+const VGPU_COMMON_DRV_FEAT_SEL = 0x08
+const VGPU_COMMON_DRV_FEAT = 0x0C
+const VGPU_COMMON_MSIX_VEC = 0x10
+const VGPU_COMMON_NUM_QUEUES = 0x12
+const VGPU_COMMON_STATUS = 0x14
+const VGPU_COMMON_Q_SELECT = 0x16
+const VGPU_COMMON_Q_SIZE = 0x18
+const VGPU_COMMON_Q_MSIX = 0x1A
+const VGPU_COMMON_Q_ENABLE = 0x1C
+const VGPU_COMMON_Q_NOTIFY_OFF = 0x1E
+const VGPU_COMMON_Q_DESC_LO = 0x20
+const VGPU_COMMON_Q_DESC_HI = 0x24
+const VGPU_COMMON_Q_AVAIL_LO = 0x28
+const VGPU_COMMON_Q_AVAIL_HI = 0x2C
+const VGPU_COMMON_Q_USED_LO = 0x30
+const VGPU_COMMON_Q_USED_HI = 0x34
+
+const VGPU_STATUS_RESET = 0
+const VGPU_STATUS_ACKNOWLEDGE = 1
+const VGPU_STATUS_DRIVER = 2
+const VGPU_STATUS_DRIVER_OK = 4
+const VGPU_STATUS_FEATURES_OK = 8
+const VGPU_STATUS_FAILED = 128
+
+const VGPU_VIRTQ_DESC_F_NEXT = 1
+const VGPU_VIRTQ_DESC_F_WRITE = 2
+
+const VGPU_MAX_QUEUE_SIZE = 16
+const VGPU_DMA_DESC_OFF = 0x000
+const VGPU_DMA_AVAIL_OFF = 0x100
+const VGPU_DMA_USED_OFF = 0x200
+const VGPU_DMA_REQ_OFF = 0x400
+const VGPU_DMA_RESP_OFF = 0x800
+const VGPU_DMA_REQ_CAP = 1024
+const VGPU_DMA_RESP_CAP = 2048
+
+const VGPU_CMD_GET_DISPLAY_INFO = 0x0100
+const VGPU_CMD_RESOURCE_CREATE_2D = 0x0101
+const VGPU_CMD_SET_SCANOUT = 0x0103
+const VGPU_CMD_RESOURCE_FLUSH = 0x0104
+const VGPU_CMD_TRANSFER_TO_HOST_2D = 0x0105
+const VGPU_CMD_RESOURCE_ATTACH_BACKING = 0x0106
+
+const VGPU_RESP_OK_NODATA = 0x1100
+const VGPU_RESP_OK_DISPLAY_INFO = 0x1101
+
+const VGPU_FORMAT_B8G8R8X8_UNORM = 2
+const VGPU_RES_ID = 1
+const VGPU_FB_WIDTH = 64
+const VGPU_FB_HEIGHT = 64
+const VGPU_FB_BYTES = 16384
+const VGPU_FB_FILL_PATTERN = 0xFF336699
+const VGPU_MMIO_MIN_PA = 0x08000000
+const VGPU_POLL_MAX = 10000000
+
+@repr("C")
+struct VgpuVirtqDesc {
+    addr u64
+    len u32
+    flags u16
+    next u16
+}
+
+@repr("C")
+struct VgpuVirtqUsedElem {
+    id u32
+    len u32
+}
+
+@repr("C")
+struct VgpuModernCaps {
+    common_cfg u64
+    common_len u64
+    notify_base u64
+    notify_len u64
+    isr_cfg u64
+    isr_len u64
+    device_cfg u64
+    device_len u64
+    notify_off_multiplier u32
+    pad0 u32
+}
+
+@repr("C")
+struct VgpuCtrlHdr {
+    req_type u32
+    flags u32
+    fence_id u64
+    ctx_id u32
+    padding u32
+}
+
+@repr("C")
+struct VgpuRect {
+    x u32
+    y u32
+    width u32
+    height u32
+}
+
+@repr("C")
+struct VgpuDisplayOne {
+    rect VgpuRect
+    enabled u32
+    flags u32
+}
+
+@repr("C")
+struct VgpuResourceCreate2d {
+    hdr VgpuCtrlHdr
+    resource_id u32
+    format u32
+    width u32
+    height u32
+}
+
+@repr("C")
+struct VgpuMemEntry {
+    addr u64
+    length u32
+    padding u32
+}
+
+@repr("C")
+struct VgpuResourceAttachBacking {
+    hdr VgpuCtrlHdr
+    resource_id u32
+    nr_entries u32
+    entry VgpuMemEntry
+}
+
+@repr("C")
+struct VgpuSetScanout {
+    hdr VgpuCtrlHdr
+    rect VgpuRect
+    scanout_id u32
+    resource_id u32
+}
+
+@repr("C")
+struct VgpuTransferToHost2d {
+    hdr VgpuCtrlHdr
+    rect VgpuRect
+    offset u64
+    resource_id u32
+    padding u32
+}
+
+@repr("C")
+struct VgpuResourceFlush {
+    hdr VgpuCtrlHdr
+    rect VgpuRect
+    resource_id u32
+    padding u32
+}
+
+@repr("C")
+struct VgpuState {
+    ready u32
+    q_size u32
+    avail_idx u16
+    last_used u16
+    pad0 u32
+    common_cfg u64
+    notify_addr u64
+    isr_cfg u64
+    device_cfg u64
+    dma_pa u64
+    fb_pa u64
+    display_w u32
+    display_h u32
+}
+
+@align(4096)
+static $vgpu_dma [4096]u8
+
+@align(4096)
+static $vgpu_fb [16384]u8
+
+@align(64)
+static $g_vgpu_state VgpuState
+
+fn vgpu_empty_pci_dev() pci.PciDevice {
+    << pci.PciDevice{
+        bus: u8(0), dev: u8(0), func: u8(0), header_type: u8(0),
+        vendor_id: u16(0), device_id: u16(0), class_code: u8(0),
+        subclass: u8(0), prog_if: u8(0), irq_line: u8(0), bar0: u32(0), bar1: u32(0)
+    }
+}
+
+fn vgpu_ctrl_hdr(cmd_type u32) VgpuCtrlHdr {
+    << VgpuCtrlHdr{
+        req_type: cmd_type,
+        flags: u32(0),
+        fence_id: u64(0),
+        ctx_id: u32(0),
+        padding: u32(0)
+    }
+}
+
+fn vgpu_rect(x u32, y u32, w u32, h u32) VgpuRect {
+    << VgpuRect{x: x, y: y, width: w, height: h}
+}
+
+fn vgpu_find_device(out *raw pci.PciDevice) bool {
+    if (out as usize) == usize(0) {
+        << false
+    }
+    $devs := [64]pci.PciDevice{}
+    $count := 0
+    unsafe {
+        count = pci.pci_scan_all(($&devs[0]) as *raw pci.PciDevice, 64)
+    }
+    $limit := count
+    if limit > 64 {
+        limit = 64
+    }
+    for i in 0:limit {
+        d := devs[i]
+        if d.vendor_id == u16(VGPU_PCI_VENDOR) && d.device_id == u16(VGPU_PCI_DEVICE) {
+            unsafe {
+                *out = d
+            }
+            << true
+        }
+    }
+    << false
+}
+
+fn vgpu_read_mmio_bar(bus u8, dev u8, func u8, bar_idx u8) u64 {
+    if bar_idx >= u8(6) {
+        << u64(0)
+    }
+    reg := u8(0x10 + int(bar_idx) * 4)
+    lo := pci.pci_read32(bus, dev, func, reg)
+    if lo == u32(0xFFFFFFFF) || (lo & u32(1)) != u32(0) {
+        << u64(0)
+    }
+    $base := u64(lo & u32(0xFFFFFFF0))
+    if (lo & u32(6)) == u32(4) && bar_idx < u8(5) {
+        hi := pci.pci_read32(bus, dev, func, u8(0x10 + (int(bar_idx) + 1) * 4))
+        base = base | (u64(hi) << u64(32))
+    }
+    << base
+}
+
+fn vgpu_probe_modern_caps(vdev &pci.PciDevice, out *raw VgpuModernCaps) bool {
+    if (out as usize) == usize(0) {
+        << false
+    }
+    status := pci.pci_read16(vdev.bus, vdev.dev, vdev.func, u8(0x06))
+    if (status & u16(0x0010)) == u16(0) {
+        << false
+    }
+
+    $caps := VgpuModernCaps{
+        common_cfg: u64(0), common_len: u64(0),
+        notify_base: u64(0), notify_len: u64(0),
+        isr_cfg: u64(0), isr_len: u64(0),
+        device_cfg: u64(0), device_len: u64(0),
+        notify_off_multiplier: u32(0), pad0: u32(0)
+    }
+
+    $cap_off := pci.pci_read8(vdev.bus, vdev.dev, vdev.func, u8(0x34)) & u8(0xFC)
+    $steps := 0
+    while cap_off >= u8(0x40) && steps < 48 {
+        d0 := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, cap_off)
+        cap_id := d0 & u32(0xFF)
+        next_off := u8((d0 >> u32(8)) & u32(0xFC))
+        if cap_id == u32(pci.PCI_CAP_VENDOR) {
+            cfg_type := (d0 >> u32(24)) & u32(0xFF)
+            d1 := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 4))
+            bar_idx := u8(d1 & u32(0xFF))
+            off := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 8))
+            $length := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 12))
+            if length == u32(0) || length > u32(0x10000) {
+                length = u32(4096)
+            }
+            bar_base := vgpu_read_mmio_bar(vdev.bus, vdev.dev, vdev.func, bar_idx)
+            if bar_base != u64(0) {
+                pa := bar_base + u64(off)
+                if cfg_type == u32(VGPU_PCI_CAP_COMMON_CFG) && caps.common_cfg == u64(0) {
+                    caps.common_cfg = pa
+                    caps.common_len = u64(length)
+                } else if cfg_type == u32(VGPU_PCI_CAP_NOTIFY_CFG) && caps.notify_base == u64(0) {
+                    caps.notify_base = pa
+                    caps.notify_len = u64(length)
+                    caps.notify_off_multiplier = pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 16))
+                } else if cfg_type == u32(VGPU_PCI_CAP_ISR_CFG) && caps.isr_cfg == u64(0) {
+                    caps.isr_cfg = pa
+                    caps.isr_len = u64(length)
+                } else if cfg_type == u32(VGPU_PCI_CAP_DEVICE_CFG) && caps.device_cfg == u64(0) {
+                    caps.device_cfg = pa
+                    caps.device_len = u64(length)
+                }
+            }
+        }
+        if next_off == cap_off {
+            <-
+        }
+        cap_off = next_off
+        steps += 1
+    }
+
+    if caps.common_cfg == u64(0) || caps.notify_base == u64(0) {
+        << false
+    }
+    unsafe {
+        *out = caps
+    }
+    << true
+}
+
+fn vgpu_map_mmio_range(pa_start u64, byte_len u64) bool {
+    if pa_start < u64(VGPU_MMIO_MIN_PA) || byte_len == u64(0) {
+        << false
+    }
+    pml4 := vmm_kernel_pml4()
+    if pml4 == u64(0) {
+        << false
+    }
+    mmio_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_PCD | VMM_PAGE_PWT) | vmm_nx_bit()
+    aligned_start := pa_start - (pa_start & u64(0xFFF))
+    raw_end := pa_start + byte_len
+    aligned_end := ((raw_end + u64(4095)) / u64(4096)) * u64(4096)
+    $cur := aligned_start
+    while cur < aligned_end {
+        if !vmm_map_page(pml4, cur, cur, mmio_flags) {
+            << false
+        }
+        cur += u64(4096)
+    }
+    << true
+}
+
+fn vgpu_map_caps(caps &VgpuModernCaps) bool {
+    if !vgpu_map_mmio_range(caps.common_cfg, caps.common_len) {
+        << false
+    }
+    if !vgpu_map_mmio_range(caps.notify_base, caps.notify_len) {
+        << false
+    }
+    if caps.isr_cfg != u64(0) && !vgpu_map_mmio_range(caps.isr_cfg, caps.isr_len) {
+        << false
+    }
+    if caps.device_cfg != u64(0) && !vgpu_map_mmio_range(caps.device_cfg, caps.device_len) {
+        << false
+    }
+    << true
+}
+
+fn vgpu_init_modern(vdev &pci.PciDevice, caps &VgpuModernCaps) bool {
+    if !vgpu_map_caps(caps) {
+        << false
+    }
+
+    cmd := pci.pci_read16(vdev.bus, vdev.dev, vdev.func, u8(pci.PCI_CMD_OFFSET))
+    pci.pci_write16(
+        vdev.bus, vdev.dev, vdev.func, u8(pci.PCI_CMD_OFFSET),
+        cmd | u16(pci.PCI_CMD_MEM_SPACE | pci.PCI_CMD_BUS_MASTER)
+    )
+
+    unsafe {
+        dma_pa := u64((($&vgpu_dma[0]) as *raw u8) as usize)
+        fb_pa := u64((($&vgpu_fb[0]) as *raw u8) as usize)
+
+        st_p := usize(caps.common_cfg + u64(VGPU_COMMON_STATUS)) as *raw u8
+        volatile_write(st_p, u8(VGPU_STATUS_RESET))
+        arch.fence()
+        $rst_wait := 0
+        while rst_wait < 10000 {
+            if volatile_read(st_p) == u8(0) {
+                <-
+            }
+            arch.pause()
+            rst_wait += 1
+        }
+
+        volatile_write(st_p, u8(VGPU_STATUS_ACKNOWLEDGE))
+        volatile_write(st_p, u8(VGPU_STATUS_ACKNOWLEDGE | VGPU_STATUS_DRIVER))
+
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(0))
+        _feat_lo := volatile_read(usize(caps.common_cfg + u64(VGPU_COMMON_DEV_FEAT)) as *raw u32)
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(0))
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_DRV_FEAT)) as *raw u32, u32(0))
+
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(1))
+        feat_hi := volatile_read(usize(caps.common_cfg + u64(VGPU_COMMON_DEV_FEAT)) as *raw u32)
+        if (feat_hi & u32(1)) == u32(0) {
+            volatile_write(st_p, u8(VGPU_STATUS_FAILED))
+            << false
+        }
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(1))
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_DRV_FEAT)) as *raw u32, u32(1))
+
+        st_fok := u8(VGPU_STATUS_ACKNOWLEDGE | VGPU_STATUS_DRIVER | VGPU_STATUS_FEATURES_OK)
+        volatile_write(st_p, st_fok)
+        if (volatile_read(st_p) & u8(VGPU_STATUS_FEATURES_OK)) == u8(0) {
+            volatile_write(st_p, u8(VGPU_STATUS_FAILED))
+            << false
+        }
+
+        mem.memset(usize(dma_pa) as *raw u8, u8(0), 4096)
+        arch.fence()
+
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_MSIX_VEC)) as *raw u16, u16(0xFFFF))
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_Q_SELECT)) as *raw u16, u16(0))
+        qmax := volatile_read(usize(caps.common_cfg + u64(VGPU_COMMON_Q_SIZE)) as *raw u16)
+        if qmax < u16(2) {
+            volatile_write(st_p, u8(VGPU_STATUS_FAILED))
+            << false
+        }
+        $q_sz := qmax
+        if q_sz > u16(VGPU_MAX_QUEUE_SIZE) {
+            q_sz = u16(VGPU_MAX_QUEUE_SIZE)
+        }
+        if (u32(q_sz) & (u32(q_sz) - u32(1))) != u32(0) {
+            volatile_write(st_p, u8(VGPU_STATUS_FAILED))
+            << false
+        }
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_Q_SIZE)) as *raw u16, q_sz)
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_Q_MSIX)) as *raw u16, u16(0xFFFF))
+
+        desc_pa := dma_pa + u64(VGPU_DMA_DESC_OFF)
+        avail_pa := dma_pa + u64(VGPU_DMA_AVAIL_OFF)
+        used_pa := dma_pa + u64(VGPU_DMA_USED_OFF)
+
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_Q_DESC_LO)) as *raw u32, u32(desc_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_Q_DESC_HI)) as *raw u32, u32(desc_pa >> u64(32)))
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_Q_AVAIL_LO)) as *raw u32, u32(avail_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_Q_AVAIL_HI)) as *raw u32, u32(avail_pa >> u64(32)))
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_Q_USED_LO)) as *raw u32, u32(used_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_Q_USED_HI)) as *raw u32, u32(used_pa >> u64(32)))
+
+        q_notify_off := volatile_read(usize(caps.common_cfg + u64(VGPU_COMMON_Q_NOTIFY_OFF)) as *raw u16)
+        notify_addr := caps.notify_base + u64(q_notify_off) * u64(caps.notify_off_multiplier)
+        if !vgpu_map_mmio_range(notify_addr, u64(4)) {
+            volatile_write(st_p, u8(VGPU_STATUS_FAILED))
+            << false
+        }
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_Q_ENABLE)) as *raw u16, u16(1))
+
+        volatile_write(st_p, st_fok | u8(VGPU_STATUS_DRIVER_OK))
+        arch.mb()
+
+        g_vgpu_state = VgpuState{
+            ready: u32(1),
+            q_size: u32(q_sz),
+            avail_idx: u16(0),
+            last_used: u16(0),
+            pad0: u32(0),
+            common_cfg: caps.common_cfg,
+            notify_addr: notify_addr,
+            isr_cfg: caps.isr_cfg,
+            device_cfg: caps.device_cfg,
+            dma_pa: dma_pa,
+            fb_pa: fb_pa,
+            display_w: u32(0),
+            display_h: u32(0)
+        }
+    }
+    << true
+}
+
+fn vgpu_submit_cmd(req_len u32, resp_len u32) bool {
+    if req_len == u32(0) || req_len > u32(VGPU_DMA_REQ_CAP) || resp_len < u32(24) || resp_len > u32(VGPU_DMA_RESP_CAP) {
+        << false
+    }
+    unsafe {
+        if g_vgpu_state.ready == u32(0) {
+            << false
+        }
+        desc_pa := g_vgpu_state.dma_pa + u64(VGPU_DMA_DESC_OFF)
+        avail_pa := g_vgpu_state.dma_pa + u64(VGPU_DMA_AVAIL_OFF)
+        used_pa := g_vgpu_state.dma_pa + u64(VGPU_DMA_USED_OFF)
+        req_pa := g_vgpu_state.dma_pa + u64(VGPU_DMA_REQ_OFF)
+        resp_pa := g_vgpu_state.dma_pa + u64(VGPU_DMA_RESP_OFF)
+
+        mem.memset(usize(resp_pa) as *raw u8, u8(0), int(resp_len))
+
+        d0 := usize(desc_pa) as *raw VgpuVirtqDesc
+        *d0 = VgpuVirtqDesc{
+            addr: req_pa,
+            len: req_len,
+            flags: u16(VGPU_VIRTQ_DESC_F_NEXT),
+            next: u16(1)
+        }
+        d1 := usize(desc_pa + u64(16)) as *raw VgpuVirtqDesc
+        *d1 = VgpuVirtqDesc{
+            addr: resp_pa,
+            len: resp_len,
+            flags: u16(VGPU_VIRTQ_DESC_F_WRITE),
+            next: u16(0)
+        }
+
+        avail_slot := u64(g_vgpu_state.avail_idx) & u64(g_vgpu_state.q_size - u32(1))
+        ring_p := usize(avail_pa + u64(4) + avail_slot * u64(2)) as *raw u16
+        volatile_write(ring_p, u16(0))
+        arch.wmb()
+
+        next_avail := u16((u32(g_vgpu_state.avail_idx) + u32(1)) & u32(0xFFFF))
+        g_vgpu_state.avail_idx = next_avail
+        volatile_write(usize(avail_pa + u64(2)) as *raw u16, next_avail)
+        arch.mb()
+
+        volatile_write(usize(g_vgpu_state.notify_addr) as *raw u16, u16(0))
+
+        used_idx_p := usize(used_pa + u64(2)) as *raw u16
+        $spins := 0
+        $cur_used := g_vgpu_state.last_used
+        while spins < VGPU_POLL_MAX {
+            arch.rmb()
+            cur_used = volatile_read(used_idx_p)
+            if cur_used != g_vgpu_state.last_used {
+                <-
+            }
+            arch.pause()
+            spins += 1
+        }
+        if cur_used == g_vgpu_state.last_used {
+            << false
+        }
+        arch.rmb()
+        g_vgpu_state.last_used = cur_used
+
+        if g_vgpu_state.isr_cfg != u64(0) {
+            _isr := volatile_read(usize(g_vgpu_state.isr_cfg) as *raw u8)
+        }
+    }
+    << true
+}
+
+fn vgpu_resp_type() u32 {
+    unsafe {
+        resp_p := usize(g_vgpu_state.dma_pa + u64(VGPU_DMA_RESP_OFF)) as *raw VgpuCtrlHdr
+        << (*resp_p).req_type
+    }
+}
+
+fn vgpu_cmd_get_display_info(out_w *raw u32, out_h *raw u32) bool {
+    unsafe {
+        req_p := usize(g_vgpu_state.dma_pa + u64(VGPU_DMA_REQ_OFF)) as *raw VgpuCtrlHdr
+        *req_p = vgpu_ctrl_hdr(u32(VGPU_CMD_GET_DISPLAY_INFO))
+        if !vgpu_submit_cmd(u32(sizeof(VgpuCtrlHdr)), u32(24 + 16 * 24)) {
+            << false
+        }
+        if vgpu_resp_type() != u32(VGPU_RESP_OK_DISPLAY_INFO) {
+            << false
+        }
+
+        $w := u32(0)
+        $h := u32(0)
+        resp_base := g_vgpu_state.dma_pa + u64(VGPU_DMA_RESP_OFF) + u64(24)
+        for i in 0:16 {
+            disp := *(usize(resp_base + u64(i * 24)) as *raw VgpuDisplayOne)
+            if disp.enabled != u32(0) && disp.rect.width > u32(0) && disp.rect.height > u32(0) {
+                w = disp.rect.width
+                h = disp.rect.height
+                <-
+            }
+        }
+        if w == u32(0) || h == u32(0) {
+            disp0 := *(usize(resp_base) as *raw VgpuDisplayOne)
+            if disp0.rect.width > u32(0) && disp0.rect.height > u32(0) {
+                w = disp0.rect.width
+                h = disp0.rect.height
+            }
+        }
+        if w == u32(0) || h == u32(0) {
+            << false
+        }
+        *out_w = w
+        *out_h = h
+    }
+    << true
+}
+
+fn vgpu_cmd_resource_create_2d(res_id u32, fmt u32, w u32, h u32) bool {
+    unsafe {
+        req_p := usize(g_vgpu_state.dma_pa + u64(VGPU_DMA_REQ_OFF)) as *raw VgpuResourceCreate2d
+        *req_p = VgpuResourceCreate2d{
+            hdr: vgpu_ctrl_hdr(u32(VGPU_CMD_RESOURCE_CREATE_2D)),
+            resource_id: res_id,
+            format: fmt,
+            width: w,
+            height: h
+        }
+        if !vgpu_submit_cmd(u32(sizeof(VgpuResourceCreate2d)), u32(24)) {
+            << false
+        }
+        << vgpu_resp_type() == u32(VGPU_RESP_OK_NODATA)
+    }
+}
+
+fn vgpu_cmd_resource_attach_backing(res_id u32, backing_pa u64, byte_len u32) bool {
+    unsafe {
+        req_p := usize(g_vgpu_state.dma_pa + u64(VGPU_DMA_REQ_OFF)) as *raw VgpuResourceAttachBacking
+        *req_p = VgpuResourceAttachBacking{
+            hdr: vgpu_ctrl_hdr(u32(VGPU_CMD_RESOURCE_ATTACH_BACKING)),
+            resource_id: res_id,
+            nr_entries: u32(1),
+            entry: VgpuMemEntry{
+                addr: backing_pa,
+                length: byte_len,
+                padding: u32(0)
+            }
+        }
+        if !vgpu_submit_cmd(u32(sizeof(VgpuResourceAttachBacking)), u32(24)) {
+            << false
+        }
+        << vgpu_resp_type() == u32(VGPU_RESP_OK_NODATA)
+    }
+}
+
+fn vgpu_cmd_set_scanout(scanout_id u32, res_id u32, w u32, h u32) bool {
+    unsafe {
+        req_p := usize(g_vgpu_state.dma_pa + u64(VGPU_DMA_REQ_OFF)) as *raw VgpuSetScanout
+        *req_p = VgpuSetScanout{
+            hdr: vgpu_ctrl_hdr(u32(VGPU_CMD_SET_SCANOUT)),
+            rect: vgpu_rect(u32(0), u32(0), w, h),
+            scanout_id: scanout_id,
+            resource_id: res_id
+        }
+        if !vgpu_submit_cmd(u32(sizeof(VgpuSetScanout)), u32(24)) {
+            << false
+        }
+        << vgpu_resp_type() == u32(VGPU_RESP_OK_NODATA)
+    }
+}
+
+fn vgpu_cmd_transfer_to_host_2d(res_id u32, w u32, h u32) bool {
+    unsafe {
+        req_p := usize(g_vgpu_state.dma_pa + u64(VGPU_DMA_REQ_OFF)) as *raw VgpuTransferToHost2d
+        *req_p = VgpuTransferToHost2d{
+            hdr: vgpu_ctrl_hdr(u32(VGPU_CMD_TRANSFER_TO_HOST_2D)),
+            rect: vgpu_rect(u32(0), u32(0), w, h),
+            offset: u64(0),
+            resource_id: res_id,
+            padding: u32(0)
+        }
+        if !vgpu_submit_cmd(u32(sizeof(VgpuTransferToHost2d)), u32(24)) {
+            << false
+        }
+        << vgpu_resp_type() == u32(VGPU_RESP_OK_NODATA)
+    }
+}
+
+fn vgpu_cmd_resource_flush(res_id u32, w u32, h u32) bool {
+    unsafe {
+        req_p := usize(g_vgpu_state.dma_pa + u64(VGPU_DMA_REQ_OFF)) as *raw VgpuResourceFlush
+        *req_p = VgpuResourceFlush{
+            hdr: vgpu_ctrl_hdr(u32(VGPU_CMD_RESOURCE_FLUSH)),
+            rect: vgpu_rect(u32(0), u32(0), w, h),
+            resource_id: res_id,
+            padding: u32(0)
+        }
+        if !vgpu_submit_cmd(u32(sizeof(VgpuResourceFlush)), u32(24)) {
+            << false
+        }
+        << vgpu_resp_type() == u32(VGPU_RESP_OK_NODATA)
+    }
+}
+
+fn vgpu_fill_fb_pattern() {
+    unsafe {
+        fb_pa := u64((($&vgpu_fb[0]) as *raw u8) as usize)
+        $i := 0
+        while i < VGPU_FB_WIDTH * VGPU_FB_HEIGHT {
+            *(usize(fb_pa + u64(i * 4)) as *raw u32) = u32(VGPU_FB_FILL_PATTERN)
+            i += 1
+        }
+    }
+    arch.wmb()
+}
+
+pub fn vgpu_self_test() bool {
+    $vdev := vgpu_empty_pci_dev()
+    $found := false
+    unsafe {
+        found = vgpu_find_device(($&vdev) as *raw pci.PciDevice)
+    }
+    if !found {
+        serial_puts("[VGPU] FAIL: virtio-gpu-pci (0x1af4:0x1050) not found\n")
+        << false
+    }
+
+    $caps := VgpuModernCaps{
+        common_cfg: u64(0), common_len: u64(0),
+        notify_base: u64(0), notify_len: u64(0),
+        isr_cfg: u64(0), isr_len: u64(0),
+        device_cfg: u64(0), device_len: u64(0),
+        notify_off_multiplier: u32(0), pad0: u32(0)
+    }
+    $caps_ok := false
+    unsafe {
+        caps_ok = vgpu_probe_modern_caps(&vdev, ($&caps) as *raw VgpuModernCaps)
+    }
+    if !caps_ok {
+        serial_puts("[VGPU] FAIL: VirtIO-GPU Modern caps unavailable\n")
+        << false
+    }
+
+    if !vgpu_init_modern(&vdev, &caps) {
+        serial_puts("[VGPU] FAIL: VirtIO-GPU Modern init failed\n")
+        << false
+    }
+
+    $disp_w := u32(0)
+    $disp_h := u32(0)
+    unsafe {
+        if !vgpu_cmd_get_display_info(($&disp_w) as *raw u32, ($&disp_h) as *raw u32) {
+            serial_puts("[VGPU] FAIL: GET_DISPLAY_INFO failed\n")
+            << false
+        }
+        g_vgpu_state.display_w = disp_w
+        g_vgpu_state.display_h = disp_h
+    }
+
+    if !vgpu_cmd_resource_create_2d(u32(VGPU_RES_ID), u32(VGPU_FORMAT_B8G8R8X8_UNORM), u32(VGPU_FB_WIDTH), u32(VGPU_FB_HEIGHT)) {
+        serial_puts("[VGPU] FAIL: RESOURCE_CREATE_2D failed\n")
+        << false
+    }
+
+    vgpu_fill_fb_pattern()
+    $fb_pa := u64(0)
+    unsafe {
+        fb_pa = g_vgpu_state.fb_pa
+    }
+    if !vgpu_cmd_resource_attach_backing(u32(VGPU_RES_ID), fb_pa, u32(VGPU_FB_BYTES)) {
+        serial_puts("[VGPU] FAIL: RESOURCE_ATTACH_BACKING failed\n")
+        << false
+    }
+
+    if !vgpu_cmd_set_scanout(u32(0), u32(VGPU_RES_ID), u32(VGPU_FB_WIDTH), u32(VGPU_FB_HEIGHT)) {
+        serial_puts("[VGPU] FAIL: SET_SCANOUT failed\n")
+        << false
+    }
+
+    if !vgpu_cmd_transfer_to_host_2d(u32(VGPU_RES_ID), u32(VGPU_FB_WIDTH), u32(VGPU_FB_HEIGHT)) {
+        serial_puts("[VGPU] FAIL: TRANSFER_TO_HOST_2D failed\n")
+        << false
+    }
+
+    if !vgpu_cmd_resource_flush(u32(VGPU_RES_ID), u32(VGPU_FB_WIDTH), u32(VGPU_FB_HEIGHT)) {
+        serial_puts("[VGPU] FAIL: RESOURCE_FLUSH failed\n")
+        << false
+    }
+
+    serial_puts("[VGPU] virtio-gpu-pci display=")
+    serial_put_dec(int(disp_w))
+    serial_puts("x")
+    serial_put_dec(int(disp_h))
+    serial_puts(" res2d=64x64 flush=OK\n")
+    << true
+}

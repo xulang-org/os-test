@@ -339,6 +339,7 @@ syscall_entry_asm:
     pushq %r14
     pushq %r15
     pushq %rax          /* saved syscall nr */
+    movq %rsp, %gs:200  /* CpuLocal.active_syscall_frame */
 
     /* SysV C ABI: xu_syscall_dispatch(nr=rdi, a0=rsi, a1=rdx, a2=rcx, a3=r8, a4=r9) */
     movq %r8,  %r9
@@ -368,6 +369,9 @@ syscall_entry_asm:
 .Ldarwin_ok:
     xorq %rdx, %rdx
 .Lsys_ret_linux:
+    movq $0, %gs:200
+    movq %gs:208, %rdi
+    movq $0, %gs:208
 
     addq $8, %rsp
     popq %r15
@@ -383,6 +387,8 @@ syscall_entry_asm:
     sysretq
 
 .Lsys_exit:
+    movq $0, %gs:200
+    movq $0, %gs:208
     movq %gs:96, %rdx
     movq %rdx, %cr3
     movq %gs:24, %rbp

@@ -5,7 +5,7 @@ CROSS_OBJCOPY ?= x86_64-elf-objcopy
 QEMU ?= qemu-system-x86_64
 PYTHON ?= python3
 
-XU_SRCS := main.xu serial.xu idt.xu pmm.xu vmm.xu heap.xu sched.xu user.xu blk.xu fs.xu font.xu fb.xu input.xu gui.xu shell.xu substrate.xu smp.xu pci.xu net.xu ipc.xu nvme.xu ahci.xu rng.xu rtc.xu kmeta/mod.xu
+XU_SRCS := main.xu serial.xu idt.xu pmm.xu vmm.xu heap.xu sched.xu user.xu blk.xu fs.xu font.xu fb.xu input.xu gui.xu shell.xu substrate.xu smp.xu pci.xu net.xu ipc.xu nvme.xu ahci.xu rng.xu rtc.xu vgpu.xu xhci.xu kmeta/mod.xu
 DESKTOP_SRCS := userprog/desktop/main.xu userprog/desktop/xdf_sw.xu userprog/desktop/xu.xun
 
 .PHONY: all qemu gui verify clean check debug
@@ -80,7 +80,7 @@ check:
 	$(XU) check userprog/desktop
 
 qemu: build/os.elf build/disk.img build/nvme.img build/sata.img
-	$(QEMU) -m 128M -cpu qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+bmi1,+bmi2,+smep,+smap -smp 2 -kernel build/os.elf -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -netdev user,id=n0,guestfwd=tcp:10.0.2.100:8080-cmd:/bin/cat -device virtio-net-pci,netdev=n0 -serial stdio -display none -no-reboot
+	$(QEMU) -m 128M -cpu qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+bmi1,+bmi2,+smep,+smap -smp 2 -kernel build/os.elf -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -device virtio-gpu-pci -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -netdev user,id=n0,guestfwd=tcp:10.0.2.100:8080-cmd:/bin/cat -device virtio-net-pci,netdev=n0 -serial stdio -display none -no-reboot
 
 gui: build/os.elf build/disk.img build/nvme.img build/sata.img
 	$(QEMU) -M pc,vmport=on -m 128M -cpu qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+bmi1,+bmi2,+smep,+smap -smp 2 -vga std -display cocoa -kernel build/os.elf -append ui -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -netdev user,id=n0,guestfwd=tcp:10.0.2.100:8080-cmd:/bin/cat -device virtio-net-pci,netdev=n0 -serial stdio -no-reboot
