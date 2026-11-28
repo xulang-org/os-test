@@ -9,6 +9,8 @@ $freestanding
 
 const USER_LINUX_BASE = 0x0000000000400000u64
 const USER_LINUX_LIMIT = 0x0000000001000000u64
+const USER_PIE_BASE = 0x0000555500000000u64
+const USER_PIE_LIMIT = 0x0000555600000000u64
 const USER_MACHO_BASE = 0x0000000100000000u64
 const USER_MACHO_LIMIT = 0x0000000104000000u64
 
@@ -70,7 +72,15 @@ const LNX_TGKILL = 234
 const LNX_OPENAT = 257
 const LNX_GETRANDOM = 318
 
+const SIGKILL = 9
 const SIGUSR1 = 10
+const SIGSTOP = 19
+const SA_SIGINFO = 0x00000004u64
+const SA_RESTORER = 0x04000000u64
+const SA_NODEFER = 0x40000000u64
+const SIG_BLOCK = 0
+const SIG_UNBLOCK = 1
+const SIG_SETMASK = 2
 const SIGFRAME_MAGIC = 0x5349474652414D45u64
 
 const LNX_ARCH_SET_FS = 0x1002
@@ -170,12 +180,13 @@ pub struct CpuLocal {
     pub rng_state u64           // 192
     pub active_syscall_frame u64 // 200
     pub sig_deliver_rdi u64      // 208
+    pub sig_deliver_rsi u64      // 216
 }
 
 static_assert(sizeof(Tss64) == 104 && offsetof(Tss64, ist1) == 36 && sizeof(arch.GdtPointer) == 10, "TSS64/GDTR size ABI mismatch")
 static_assert(offsetof(CpuLocal, kernel_rsp) == 0 && offsetof(CpuLocal, user_rsp_scratch) == 8 && offsetof(CpuLocal, saved_rsp) == 16 && offsetof(CpuLocal, user_exit_code) == 72 && offsetof(CpuLocal, saved_cr3) == 96, "CpuLocal asm ABI mismatch")
 static_assert(offsetof(CpuLocal, init_rdi) == 128 && offsetof(CpuLocal, init_rsi) == 136 && offsetof(CpuLocal, init_rdx) == 144, "CpuLocal init reg ABI mismatch")
-static_assert(offsetof(CpuLocal, active_syscall_frame) == 200 && offsetof(CpuLocal, sig_deliver_rdi) == 208, "CpuLocal sig ABI mismatch")
+static_assert(offsetof(CpuLocal, active_syscall_frame) == 200 && offsetof(CpuLocal, sig_deliver_rdi) == 208 && offsetof(CpuLocal, sig_deliver_rsi) == 216, "CpuLocal sig ABI mismatch")
 
 @repr("C")
 struct SyscallFrame {
@@ -252,59 +263,41 @@ static $g_last_elf_reloc_count u64
 static $user_sig_handlers [32]u64
 @align(16)
 static $user_sig_restorers [32]u64
+@align(16)
+static $user_sig_flags [32]u64
+static $user_sig_mask u64
+static $user_sig_pending u64
+@align(16)
+static $sig_fpu_scratch [512]u8
 
-static sig_test_main [165]u8 = [
-    0xB8, 0x0D, 0x00, 0x00, 0x00,
-    0xBF, 0x0A, 0x00, 0x00, 0x00,
-    0x48, 0xBE, 0x00, 0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
-    0x48, 0xBA, 0x20, 0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
-    0x41, 0xBA, 0x08, 0x00, 0x00, 0x00,
-    0x0F, 0x05,
-    0x48, 0x85, 0xC0,
-    0x75, 0x6E,
-    0xBB, 0x34, 0x12, 0xFE, 0xCA,
-    0x41, 0xBC, 0xEF, 0xBE, 0x78, 0x56,
-    0xB8, 0x3E, 0x00, 0x00, 0x00,
-    0xBF, 0x01, 0x00, 0x00, 0x00,
-    0xBE, 0x0A, 0x00, 0x00, 0x00,
-    0x0F, 0x05,
-    0x48, 0x85, 0xC0,
-    0x75, 0x4D,
-    0xB8, 0x3E, 0x00, 0x00, 0x00,
-    0xBF, 0x01, 0x00, 0x00, 0x00,
-    0xBE, 0x0A, 0x00, 0x00, 0x00,
-    0x0F, 0x05,
-    0x48, 0x85, 0xC0,
-    0x75, 0x37,
-    0xB8, 0x34, 0x12, 0xFE, 0xCA,
-    0x48, 0x39, 0xC3,
-    0x75, 0x2D,
-    0xB8, 0xEF, 0xBE, 0x78, 0x56,
-    0x49, 0x39, 0xC4,
-    0x75, 0x23,
-    0x48, 0xB8, 0x40, 0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
-    0x48, 0x83, 0x38, 0x02,
-    0x75, 0x13,
-    0x48, 0x83, 0x78, 0x08, 0x01,
-    0x75, 0x0C,
-    0xB8, 0x3C, 0x00, 0x00, 0x00,
-    0xBF, 0x51, 0x00, 0x00, 0x00,
-    0x0F, 0x05,
-    0xB8, 0x3C, 0x00, 0x00, 0x00,
-    0xBF, 0xFF, 0x00, 0x00, 0x00,
-    0x0F, 0x05
+static sig_test_main [275]u8 = [
+    0xB8, 0x0D, 0x00, 0x00, 0x00, 0xBF, 0x0A, 0x00, 0x00, 0x00, 0x49, 0xBD, 0x00, 0x10, 0x00, 0x00,
+    0x80, 0x00, 0x00, 0x00, 0x4C, 0x89, 0xEE, 0x49, 0x8D, 0x55, 0x20, 0x41, 0xBA, 0x08, 0x00, 0x00,
+    0x00, 0x0F, 0x05, 0x48, 0x85, 0xC0, 0x0F, 0x85, 0xDB, 0x00, 0x00, 0x00, 0x41, 0x0F, 0xAE, 0x55,
+    0x60, 0xBB, 0x34, 0x12, 0xFE, 0xCA, 0x41, 0xBC, 0xEF, 0xBE, 0x78, 0x56, 0xB8, 0x3E, 0x00, 0x00,
+    0x00, 0xBF, 0x01, 0x00, 0x00, 0x00, 0xBE, 0x0A, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x48, 0x85, 0xC0,
+    0x0F, 0x85, 0xB1, 0x00, 0x00, 0x00, 0x49, 0x83, 0x7D, 0x40, 0x01, 0x0F, 0x85, 0xA6, 0x00, 0x00,
+    0x00, 0x41, 0x0F, 0xAE, 0x5D, 0x68, 0x41, 0x81, 0x7D, 0x68, 0x80, 0x1F, 0x00, 0x00, 0x0F, 0x85,
+    0x93, 0x00, 0x00, 0x00, 0xB8, 0x0E, 0x00, 0x00, 0x00, 0x31, 0xFF, 0x49, 0x8D, 0x75, 0x50, 0x49,
+    0x8D, 0x55, 0x58, 0x41, 0xBA, 0x08, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x48, 0x85, 0xC0, 0x75, 0x77,
+    0xB8, 0x3E, 0x00, 0x00, 0x00, 0xBF, 0x01, 0x00, 0x00, 0x00, 0xBE, 0x0A, 0x00, 0x00, 0x00, 0x0F,
+    0x05, 0x48, 0x85, 0xC0, 0x75, 0x61, 0x49, 0x83, 0x7D, 0x40, 0x01, 0x75, 0x5A, 0xB8, 0x0E, 0x00,
+    0x00, 0x00, 0xBF, 0x01, 0x00, 0x00, 0x00, 0x49, 0x8D, 0x75, 0x50, 0x31, 0xD2, 0x41, 0xBA, 0x08,
+    0x00, 0x00, 0x00, 0x0F, 0x05, 0x48, 0x85, 0xC0, 0x75, 0x3D, 0x49, 0x83, 0x7D, 0x40, 0x02, 0x75,
+    0x36, 0x49, 0x83, 0x7D, 0x48, 0x01, 0x75, 0x2F, 0xB8, 0x34, 0x12, 0xFE, 0xCA, 0x48, 0x39, 0xC3,
+    0x75, 0x25, 0xB8, 0xEF, 0xBE, 0x78, 0x56, 0x49, 0x39, 0xC4, 0x75, 0x1B, 0x41, 0x0F, 0xAE, 0x5D,
+    0x68, 0x41, 0x81, 0x7D, 0x68, 0x80, 0x1F, 0x00, 0x00, 0x75, 0x0C, 0xB8, 0x3C, 0x00, 0x00, 0x00,
+    0xBF, 0x51, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xB8, 0x3C, 0x00, 0x00, 0x00, 0xBF, 0xFF, 0x00, 0x00,
+    0x00, 0x0F, 0x05
 ]
 
-static sig_test_handler [48]u8 = [
-    0x48, 0x83, 0xFF, 0x0A,
-    0x74, 0x11,
-    0x48, 0xB8, 0x48, 0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
-    0x48, 0xC7, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0xB8, 0x40, 0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
-    0x48, 0xFF, 0x00,
-    0xBB, 0x11, 0x11, 0x11, 0x11,
-    0x41, 0xBC, 0x22, 0x22, 0x22, 0x22,
-    0xC3
+static sig_test_handler [82]u8 = [
+    0x48, 0x83, 0xFF, 0x0A, 0x75, 0x15, 0x48, 0x85, 0xF6, 0x74, 0x10, 0x83, 0x3E, 0x0A, 0x75, 0x0B,
+    0x48, 0x89, 0xE0, 0x83, 0xE0, 0x0F, 0x83, 0xF8, 0x08, 0x74, 0x11, 0x48, 0xB8, 0x48, 0x10, 0x00,
+    0x00, 0x80, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0xB8, 0x40, 0x10,
+    0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x48, 0xFF, 0x00, 0xBB, 0x11, 0x11, 0x11, 0x11, 0x41, 0xBC,
+    0x22, 0x22, 0x22, 0x22, 0x48, 0xB8, 0x64, 0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x0F, 0xAE,
+    0x10, 0xC3
 ]
 
 static sig_test_restorer [9]u8 = [
@@ -432,6 +425,9 @@ fn user_ptr_ok(ptr u64, len u64) bool {
         << false
     }
     if user_range_in(ptr, len, USER_VA_BASE, USER_VA_LIMIT) {
+        << true
+    }
+    if user_range_in(ptr, len, USER_PIE_BASE, USER_PIE_LIMIT) {
         << true
     }
     if user_range_in(ptr, len, USER_LINUX_BASE, USER_LINUX_LIMIT) {
@@ -1197,8 +1193,20 @@ fn sys_getrandom(buf u64, len u64) u64 {
     << len
 }
 
+fn sig_bit(sig_u u64) u64 {
+    << u64(1) << (sig_u - u64(1))
+}
+
+fn sig_bitnot(x u64) u64 {
+    << x ^ 0xFFFFFFFFFFFFFFFFu64
+}
+
+fn sig_unmaskable_bits() u64 {
+    << sig_bit(u64(SIGKILL)) | sig_bit(u64(SIGSTOP))
+}
+
 fn sys_rt_sigaction(sig_u u64, act_ptr u64, oldact_ptr u64) u64 {
-    if sig_u < u64(1) || sig_u >= u64(32) {
+    if sig_u < u64(1) || sig_u >= u64(32) || sig_u == u64(SIGKILL) || sig_u == u64(SIGSTOP) {
         << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
     }
     sig := int(sig_u)
@@ -1206,9 +1214,9 @@ fn sys_rt_sigaction(sig_u u64, act_ptr u64, oldact_ptr u64) u64 {
         if oldact_ptr != u64(0) {
             old_h := user_sig_handlers[sig]
             old_r := user_sig_restorers[sig]
-            $old_f := u64(0)
+            $old_f := user_sig_flags[sig]
             if old_r != u64(0) {
-                old_f = u64(0x04000000)
+                old_f = old_f | SA_RESTORER
             }
             $old_act := [4]u64{}
             old_act[0] = old_h
@@ -1225,6 +1233,7 @@ fn sys_rt_sigaction(sig_u u64, act_ptr u64, oldact_ptr u64) u64 {
                 << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
             }
             handler := new_act[0]
+            flags := new_act[1]
             restorer := new_act[2]
             if handler > u64(1) && !user_ptr_ok(handler, u64(1)) {
                 << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
@@ -1233,15 +1242,16 @@ fn sys_rt_sigaction(sig_u u64, act_ptr u64, oldact_ptr u64) u64 {
                 << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
             }
             user_sig_handlers[sig] = handler
+            user_sig_flags[sig] = flags
             user_sig_restorers[sig] = restorer
         }
     }
     << u64(0)
 }
 
-fn sys_deliver_signal(sig_u u64) u64 {
+fn sys_deliver_signal_now(sig_u u64, saved_rax u64) u64 {
     if sig_u == u64(0) {
-        << u64(0)
+        << saved_rax
     }
     if sig_u >= u64(32) {
         << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
@@ -1252,36 +1262,124 @@ fn sys_deliver_signal(sig_u u64) u64 {
         restorer := user_sig_restorers[sig]
         cl := cpu_local()
         if handler <= u64(1) || restorer <= u64(1) || (*cl).active_syscall_frame == u64(0) {
-            << u64(0)
+            << saved_rax
         }
         frame := (*cl).active_syscall_frame as *raw SyscallFrame
         orig_rsp := (*frame).rsp
-        if orig_rsp < u64(256) {
+        if orig_rsp < u64(832) {
             << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
         }
-        sig_rsp := (orig_rsp - u64(128)) & 0xFFFFFFFFFFFFFFF0u64
-        if !user_ptr_ok(sig_rsp, u64(96)) {
+        // Maintain SysV 16n+8 stack alignment at handler entry so sig_rsp+120 is 16-byte aligned for FXSAVE.
+        sig_rsp := ((orig_rsp - u64(128) - u64(680)) & 0xFFFFFFFFFFFFFFF0u64) + u64(8)
+        if !user_ptr_ok(sig_rsp, u64(664)) {
             << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
         }
-        $sframe := [12]u64{}
+        $sframe := [15]u64{}
         sframe[0] = restorer
         sframe[1] = SIGFRAME_MAGIC
         sframe[2] = (*frame).rip
         sframe[3] = (*frame).rflags
         sframe[4] = orig_rsp
-        sframe[5] = u64(0)
+        sframe[5] = saved_rax
         sframe[6] = (*frame).rbp
         sframe[7] = (*frame).rbx
         sframe[8] = (*frame).r12
         sframe[9] = (*frame).r13
         sframe[10] = (*frame).r14
         sframe[11] = (*frame).r15
-        if !user_copy_to_user(sig_rsp, ($&sframe[0]) as *raw u8, usize(96)) {
+        sframe[12] = user_sig_mask
+        sframe[13] = sig_u
+        sframe[14] = u64(0)
+
+        fpu_ptr := ($&sig_fpu_scratch[0]) as *raw u8
+        mem.memset(fpu_ptr, u8(0), 512)
+        arch.fxsave(fpu_ptr)
+
+        $siginfo := [8]u32{}
+        siginfo[0] = u32(sig)
+
+        if !user_copy_to_user(sig_rsp, ($&sframe[0]) as *raw u8, usize(120)) {
+            << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+        }
+        if !user_copy_to_user(sig_rsp + u64(120), fpu_ptr, usize(512)) {
+            << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+        }
+        if !user_copy_to_user(sig_rsp + u64(632), ($&siginfo[0]) as *raw u8, usize(32)) {
             << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
         }
         (*frame).rip = handler
         (*frame).rsp = sig_rsp
         (*cl).sig_deliver_rdi = sig_u
+        if (user_sig_flags[sig] & SA_SIGINFO) != u64(0) {
+            (*cl).sig_deliver_rsi = sig_rsp + u64(632)
+        } else {
+            (*cl).sig_deliver_rsi = u64(0)
+        }
+        if (user_sig_flags[sig] & SA_NODEFER) == u64(0) {
+            user_sig_mask = (user_sig_mask | sig_bit(sig_u)) & sig_bitnot(sig_unmaskable_bits())
+        }
+    }
+    << saved_rax
+}
+
+fn sys_deliver_signal(sig_u u64) u64 {
+    if sig_u == u64(0) {
+        << u64(0)
+    }
+    if sig_u >= u64(32) {
+        << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
+    }
+    unsafe {
+        bit := sig_bit(sig_u)
+        if (user_sig_mask & bit) != u64(0) {
+            user_sig_pending = user_sig_pending | bit
+            << u64(0)
+        }
+    }
+    << sys_deliver_signal_now(sig_u, u64(0))
+}
+
+fn sys_rt_sigprocmask(how u64, set_ptr u64, oldset_ptr u64, sigsetsize u64) u64 {
+    if sigsetsize != u64(8) {
+        << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
+    }
+    unsafe {
+        if oldset_ptr != u64(0) {
+            $old_m := user_sig_mask
+            if !user_copy_to_user(oldset_ptr, ($&old_m) as *raw u8, usize(8)) {
+                << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+            }
+        }
+        if set_ptr != u64(0) {
+            $new_set := u64(0)
+            if !user_copy_from_user(($&new_set) as *raw u8, set_ptr, usize(8)) {
+                << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+            }
+            if how == u64(SIG_BLOCK) {
+                user_sig_mask = user_sig_mask | new_set
+            } else if how == u64(SIG_UNBLOCK) {
+                user_sig_mask = user_sig_mask & sig_bitnot(new_set)
+            } else if how == u64(SIG_SETMASK) {
+                user_sig_mask = new_set
+            } else {
+                << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
+            }
+            user_sig_mask = user_sig_mask & sig_bitnot(sig_unmaskable_bits())
+            deliverable := user_sig_pending & sig_bitnot(user_sig_mask)
+            if deliverable != u64(0) {
+                $s := 1
+                while s < 32 {
+                    bit := sig_bit(u64(s))
+                    if (deliverable & bit) != u64(0) {
+                        user_sig_pending = user_sig_pending & sig_bitnot(bit)
+                        if user_sig_handlers[s] > u64(1) && user_sig_restorers[s] > u64(1) {
+                            << sys_deliver_signal_now(u64(s), u64(0))
+                        }
+                    }
+                    s += 1
+                }
+            }
+        }
     }
     << u64(0)
 }
@@ -1298,13 +1396,21 @@ fn sys_rt_sigreturn() u64 {
             << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
         }
         sig_frame_va := cur_rsp - u64(8)
-        $sframe := [12]u64{}
-        if !user_copy_from_user(($&sframe[0]) as *raw u8, sig_frame_va, usize(96)) {
+        $sframe := [15]u64{}
+        if !user_copy_from_user(($&sframe[0]) as *raw u8, sig_frame_va, usize(120)) {
             << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
         }
         if sframe[1] != SIGFRAME_MAGIC || !user_ptr_ok(sframe[2], u64(1)) || !user_ptr_ok(sframe[4], u64(8)) {
             << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
         }
+        fpu_ptr := ($&sig_fpu_scratch[0]) as *raw u8
+        if !user_copy_from_user(fpu_ptr, sig_frame_va + u64(120), usize(512)) {
+            << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+        }
+        mxcsr_ptr := ((fpu_ptr as usize) + usize(24)) as *raw u32
+        *mxcsr_ptr = *mxcsr_ptr & u32(0x0000FFBF)
+        arch.fxrstor(fpu_ptr)
+
         (*frame).rip = sframe[2]
         (*frame).rflags = (sframe[3] & 0x00000000003F7FD5u64) | u64(0x202)
         (*frame).rsp = sframe[4]
@@ -1314,7 +1420,23 @@ fn sys_rt_sigreturn() u64 {
         (*frame).r13 = sframe[9]
         (*frame).r14 = sframe[10]
         (*frame).r15 = sframe[11]
-        << sframe[5]
+        user_sig_mask = sframe[12] & sig_bitnot(sig_unmaskable_bits())
+        ret_val := sframe[5]
+        deliverable := user_sig_pending & sig_bitnot(user_sig_mask)
+        if deliverable != u64(0) {
+            $s := 1
+            while s < 32 {
+                bit := sig_bit(u64(s))
+                if (deliverable & bit) != u64(0) {
+                    user_sig_pending = user_sig_pending & sig_bitnot(bit)
+                    if user_sig_handlers[s] > u64(1) && user_sig_restorers[s] > u64(1) {
+                        << sys_deliver_signal_now(u64(s), ret_val)
+                    }
+                }
+                s += 1
+            }
+        }
+        << ret_val
     }
 }
 
@@ -1450,6 +1572,9 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             _ := a3
             << sys_rt_sigaction(a0, a1, a2)
         }
+        if nr == u64(LNX_RT_SIGPROCMASK) {
+            << sys_rt_sigprocmask(a0, a1, a2, a3)
+        }
         if nr == u64(LNX_RT_SIGRETURN) {
             << sys_rt_sigreturn()
         }
@@ -1459,8 +1584,7 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
         if nr == u64(LNX_TGKILL) {
             << sys_deliver_signal(a2)
         }
-        if nr == u64(LNX_FCNTL) || nr == u64(LNX_SCHED_YIELD) ||
-           nr == u64(LNX_RT_SIGPROCMASK) || nr == u64(LNX_FUTEX) {
+        if nr == u64(LNX_FCNTL) || nr == u64(LNX_SCHED_YIELD) || nr == u64(LNX_FUTEX) {
             << u64(0)
         }
         if nr == u64(LNX_GETPID) || nr == u64(LNX_GETTID) || nr == u64(LNX_SET_TID_ADDRESS) {
@@ -1732,6 +1856,7 @@ fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw 
     }
     if is_pie {
         $max_vaddr_end := u64(0)
+        window := USER_PIE_LIMIT - USER_PIE_BASE
         ph_cnt_scan := img.phdr_count()
         $psi := 0
         while psi < ph_cnt_scan {
@@ -1740,7 +1865,7 @@ fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw 
                 if (*ph_s).p_type == u32(elf.PT_LOAD) && (*ph_s).p_memsz > u64(0) {
                     pv := (*ph_s).p_vaddr
                     pm := (*ph_s).p_memsz
-                    if pv >= USER_LINUX_LIMIT || pm > USER_LINUX_LIMIT - pv {
+                    if pv >= window || pm > window - pv {
                         << false
                     }
                     if pv + pm > max_vaddr_end {
@@ -1751,7 +1876,6 @@ fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw 
             psi += 1
         }
         max_vaddr_end = ((max_vaddr_end + u64(4095)) / u64(4096)) * u64(4096)
-        window := USER_LINUX_LIMIT - USER_LINUX_BASE
         if max_vaddr_end > window {
             << false
         }
@@ -1769,7 +1893,7 @@ fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw 
                 x = x ^ (x >> u64(27))
                 (*cl).rng_state = x
                 r := x * u64(0x2545F4914F6CDD1D)
-                $pages := (r >> u64(16)) & u64(0xFF)
+                $pages := (r >> u64(16)) & u64(0xFFFFF)
                 if pages == u64(0) {
                     pages = u64(1)
                 }
@@ -1782,9 +1906,9 @@ fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw 
                 slide = pages * u64(4096)
             }
         }
-        load_bias = USER_LINUX_BASE + slide
+        load_bias = USER_PIE_BASE + slide
         entry = load_bias + entry
-        if entry < USER_LINUX_BASE || entry >= USER_LINUX_LIMIT {
+        if entry < USER_PIE_BASE || entry >= USER_PIE_LIMIT {
             << false
         }
         unsafe {
@@ -1831,13 +1955,17 @@ fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw 
                         g_last_elf_wx_ok = 0
                         << false
                     }
-                } else {
-                    if seg_start < USER_LINUX_BASE || seg_start >= USER_LINUX_LIMIT || seg_memsz > (USER_LINUX_LIMIT - seg_start) {
+                } else if is_pie {
+                    if seg_start < USER_PIE_BASE || seg_start >= USER_PIE_LIMIT || seg_memsz > (USER_PIE_LIMIT - seg_start) {
                         << false
                     }
                     // Strict W^X enforced for Xu Static-PIE ET_DYN binaries
-                    if is_pie && is_w && is_x {
+                    if is_w && is_x {
                         g_last_elf_wx_ok = 0
+                        << false
+                    }
+                } else {
+                    if seg_start < USER_LINUX_BASE || seg_start >= USER_LINUX_LIMIT || seg_memsz > (USER_LINUX_LIMIT - seg_start) {
                         << false
                     }
                 }
@@ -1877,17 +2005,20 @@ fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw 
             else if dtag == i64(ELF_DT_RELAENT) && dval > u64(0) { rela_ent = dval }
             di += u64(16)
         }
-        if rela_va >= USER_LINUX_BASE && rela_sz >= rela_ent {
+        if rela_va >= USER_PIE_BASE && rela_va < USER_PIE_LIMIT && rela_sz >= rela_ent {
             $ri := u64(0)
             while ri + u64(24) <= rela_sz {
                 r_va := rela_va + ri
+                if r_va < USER_PIE_BASE || r_va > USER_PIE_LIMIT - u64(24) {
+                    <-
+                }
                 r_pa := vmm_translate(user_pml4, r_va)
                 if r_pa != u64(0) {
                     rp := r_pa as *raw u8
                     r_off := load_bias + rd_u64(rp, usize(0))
                     r_info := rd_u64(rp, usize(8))
                     r_addend := rd_i64(rp, usize(16))
-                    if (r_info & u64(0xFFFFFFFF)) == u64(ELF_R_X86_64_RELATIVE) && r_off >= USER_LINUX_BASE && r_off < USER_LINUX_LIMIT {
+                    if (r_info & u64(0xFFFFFFFF)) == u64(ELF_R_X86_64_RELATIVE) && r_off >= USER_PIE_BASE && r_off < USER_PIE_LIMIT {
                         t_pa := vmm_translate(user_pml4, r_off)
                         if t_pa != u64(0) {
                             unsafe {
@@ -2195,10 +2326,14 @@ fn init_cl_for_abi(cl *raw CpuLocal, user_pml4 u64, abi u64, user_rsp u64) {
         while si < 32 {
             user_sig_handlers[si] = u64(0)
             user_sig_restorers[si] = u64(0)
+            user_sig_flags[si] = u64(0)
             si += 1
         }
+        user_sig_mask = u64(0)
+        user_sig_pending = u64(0)
         (*cl).active_syscall_frame = u64(0)
         (*cl).sig_deliver_rdi = u64(0)
+        (*cl).sig_deliver_rsi = u64(0)
         (*cl).user_exit_code = u64(0)
         (*cl).syscall_count = u64(0)
         (*cl).rejected_ptrs = u64(0)
@@ -2259,6 +2394,9 @@ pub fn user_run_binary(path *raw u8, path_len int) u64 {
         (*cl).mmap_cursor = u64(0)
         (*cl).active_syscall_frame = u64(0)
         (*cl).sig_deliver_rdi = u64(0)
+        (*cl).sig_deliver_rsi = u64(0)
+        user_sig_mask = u64(0)
+        user_sig_pending = u64(0)
         mmap_free_count = 0
     }
 
@@ -2932,21 +3070,26 @@ pub fn user_sig_self_test() bool {
     }
 
     unsafe {
-        for i in 0:sizeof([165]u8) {
+        for i in 0:sizeof([275]u8) {
             *((code_pa + u64(i)) as *raw u8) = sig_test_main[i]
         }
-        for i in 0:sizeof([48]u8) {
-            *((code_pa + u64(0x100 + i)) as *raw u8) = sig_test_handler[i]
+        for i in 0:sizeof([82]u8) {
+            *((code_pa + u64(0x200 + i)) as *raw u8) = sig_test_handler[i]
         }
         for i in 0:sizeof([9]u8) {
-            *((code_pa + u64(0x180 + i)) as *raw u8) = sig_test_restorer[i]
+            *((code_pa + u64(0x280 + i)) as *raw u8) = sig_test_restorer[i]
         }
-        *(data_pa as *raw u64) = code_va + u64(0x100)
-        *((data_pa + u64(8)) as *raw u64) = u64(0x04000000)
-        *((data_pa + u64(16)) as *raw u64) = code_va + u64(0x180)
+        *(data_pa as *raw u64) = code_va + u64(0x200)
+        *((data_pa + u64(8)) as *raw u64) = SA_RESTORER | SA_SIGINFO
+        *((data_pa + u64(16)) as *raw u64) = code_va + u64(0x280)
         *((data_pa + u64(24)) as *raw u64) = u64(0)
         *((data_pa + u64(0x40)) as *raw u64) = u64(0)
         *((data_pa + u64(0x48)) as *raw u64) = u64(1)
+        *((data_pa + u64(0x50)) as *raw u64) = sig_bit(u64(SIGUSR1))
+        *((data_pa + u64(0x58)) as *raw u64) = u64(0)
+        *((data_pa + u64(0x60)) as *raw u32) = u32(0x1F80)
+        *((data_pa + u64(0x64)) as *raw u32) = u32(0x3F80)
+        *((data_pa + u64(0x68)) as *raw u32) = u32(0)
     }
 
     $ok := true
@@ -2966,14 +3109,18 @@ pub fn user_sig_self_test() bool {
         (*cl).mmap_cursor = u64(0)
         (*cl).active_syscall_frame = u64(0)
         (*cl).sig_deliver_rdi = u64(0)
+        (*cl).sig_deliver_rsi = u64(0)
+        user_sig_mask = u64(0)
+        user_sig_pending = u64(0)
         mmap_free_count = 0
 
         deliver_cnt := *((data_pa + u64(0x40)) as *raw u64)
         arg_ok := *((data_pa + u64(0x48)) as *raw u64)
+        mxcsr_after := *((data_pa + u64(0x68)) as *raw u32)
         if rc != u64(0x51) || (*cl).user_exit_code != u64(0x51) || (*cl).fault_vec != u64(0) {
             ok = false
         }
-        if deliver_cnt != u64(2) || arg_ok != u64(1) {
+        if deliver_cnt != u64(2) || arg_ok != u64(1) || mxcsr_after != u32(0x1F80) {
             ok = false
         }
     }
@@ -2983,7 +3130,7 @@ pub fn user_sig_self_test() bool {
         ok = false
     }
     if ok {
-        serial_puts("[USIG] rt_sigaction=OK deliver=2 sigreturn=OK regs_preserved=OK\n")
+        serial_puts("[USIG] rt_sigaction=OK mask=OK siginfo=OK fpu=OK deliver=2 sigreturn=OK regs_preserved=OK\n")
     }
     << ok
 }
@@ -2999,7 +3146,7 @@ pub fn user_pie_aslr_self_test() bool {
         if g_last_elf_pie != 1 || g_last_elf_wx_ok != 1 || g_last_elf_relro != 1 {
             ok = false
         }
-        if bias1 <= USER_LINUX_BASE || bias1 >= USER_LINUX_LIMIT || (bias1 & u64(0xFFF)) != u64(0) {
+        if bias1 <= USER_PIE_BASE || bias1 >= USER_PIE_LIMIT || (bias1 & u64(0xFFF)) != u64(0) {
             ok = false
         }
     }
@@ -3018,7 +3165,7 @@ pub fn user_pie_aslr_self_test() bool {
         if rc2 != u64(0) || g_last_elf_pie != 1 || g_last_elf_wx_ok != 1 || g_last_elf_relro != 1 {
             ok = false
         }
-        if bias2 <= USER_LINUX_BASE || bias2 >= USER_LINUX_LIMIT || (bias2 & u64(0xFFF)) != u64(0) {
+        if bias2 <= USER_PIE_BASE || bias2 >= USER_PIE_LIMIT || (bias2 & u64(0xFFF)) != u64(0) {
             ok = false
         }
         if bias2 == bias1 {
@@ -3126,7 +3273,7 @@ pub fn user_pie_aslr_self_test() bool {
         if !load_ok || g_last_elf_pie != 1 || g_last_elf_wx_ok != 1 || reloc_cnt < u64(1) {
             ok = false
         }
-        if g_last_elf_load_bias <= USER_LINUX_BASE || g_last_elf_load_bias >= USER_LINUX_LIMIT {
+        if g_last_elf_load_bias <= USER_PIE_BASE || g_last_elf_load_bias >= USER_PIE_LIMIT {
             ok = false
         }
     }
@@ -3163,6 +3310,9 @@ pub fn user_pie_aslr_self_test() bool {
         (*cl).mmap_cursor = u64(0)
         (*cl).active_syscall_frame = u64(0)
         (*cl).sig_deliver_rdi = u64(0)
+        (*cl).sig_deliver_rsi = u64(0)
+        user_sig_mask = u64(0)
+        user_sig_pending = u64(0)
         mmap_free_count = 0
 
         if rc_mem != 0xA55A1234FEDCBA98u64 || (*cl).user_exit_code != 0xA55A1234FEDCBA98u64 || (*cl).fault_vec != u64(0) {
@@ -3176,7 +3326,7 @@ pub fn user_pie_aslr_self_test() bool {
     }
 
     if ok {
-        serial_puts("[PIE-ASLR] bias1=")
+        serial_puts("[PIE-ASLR] bits=20 bias1=")
         serial_put_hex(bias1)
         serial_puts(" bias2=")
         serial_put_hex(bias2)

@@ -400,11 +400,12 @@ def main() -> int:
         must_contain(out_rtc, "[RTC] PASS", "rtctest")
 
         out_sig = sess.send_cmd("sigtest")
-        must_contain(out_sig, "[USIG] rt_sigaction=OK deliver=2 sigreturn=OK regs_preserved=OK", "sigtest")
+        must_contain(out_sig, "[USIG] rt_sigaction=OK mask=OK siginfo=OK fpu=OK deliver=2 sigreturn=OK regs_preserved=OK", "sigtest")
         must_contain(out_sig, "[USIG] PASS", "sigtest")
 
         out_aslr = sess.send_cmd("aslrtest")
-        must_contain(out_aslr, "[PIE-ASLR] bias1=0x", "aslrtest")
+        must_contain(out_aslr, "[PIE-ASLR] bits=20 bias1=0x5555", "aslrtest")
+        must_contain(out_aslr, "bias2=0x5555", "aslrtest")
         must_contain(out_aslr, "relro=OK wx=OK", "aslrtest")
         must_contain(out_aslr, "[ASLR] PASS", "aslrtest")
 

@@ -372,6 +372,8 @@ syscall_entry_asm:
     movq $0, %gs:200
     movq %gs:208, %rdi
     movq $0, %gs:208
+    movq %gs:216, %rsi
+    movq $0, %gs:216
 
     addq $8, %rsp
     popq %r15
@@ -389,6 +391,7 @@ syscall_entry_asm:
 .Lsys_exit:
     movq $0, %gs:200
     movq $0, %gs:208
+    movq $0, %gs:216
     movq %gs:96, %rdx
     movq %rdx, %cr3
     movq %gs:24, %rbp
