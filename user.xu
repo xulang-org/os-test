@@ -287,7 +287,7 @@ pub fn user_init() {
 
         lstar := ((&syscall_entry_asm) as *raw u8) as u64
         arch.wrmsr(u32(arch.MSR_IA32_LSTAR), lstar)
-        arch.wrmsr(u32(arch.MSR_IA32_FMASK), u64(0x600)) // Mask IF and DF on syscall
+        arch.wrmsr(u32(arch.MSR_IA32_FMASK), u64(0x40600)) // Mask AC, IF, and DF on syscall
         arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
         arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl_ptr as u64)
     }
@@ -300,8 +300,24 @@ fn user_range_in(ptr u64, len u64, lo u64, hi u64) bool {
     << len <= (hi - ptr)
 }
 
-fn user_range_ok(ptr u64, len u64, max_len u64) bool {
-    if len == u64(0) || len > max_len {
+fn smap_stac() {
+    if vmm_smap_enabled() {
+        unsafe {
+            arch.stac()
+        }
+    }
+}
+
+fn smap_clac() {
+    if vmm_smap_enabled() {
+        unsafe {
+            arch.clac()
+        }
+    }
+}
+
+fn user_ptr_ok(ptr u64, len u64) bool {
+    if len == u64(0) {
         << false
     }
     if user_range_in(ptr, len, USER_VA_BASE, USER_VA_LIMIT) {
@@ -313,32 +329,76 @@ fn user_range_ok(ptr u64, len u64, max_len u64) bool {
     << user_range_in(ptr, len, USER_MACHO_BASE, USER_MACHO_LIMIT)
 }
 
+fn user_range_ok(ptr u64, len u64, max_len u64) bool {
+    if len == u64(0) || len > max_len {
+        << false
+    }
+    << user_ptr_ok(ptr, len)
+}
+
+fn user_copy_from_user(dst *raw u8, user_src u64, len usize) bool {
+    if len == usize(0) {
+        << true
+    }
+    if (dst as usize) == usize(0) || !user_ptr_ok(user_src, u64(len)) {
+        << false
+    }
+    unsafe {
+        smap_stac()
+        mem.memcpy(dst, user_src as *raw u8, int(len))
+        smap_clac()
+    }
+    << true
+}
+
+fn user_copy_to_user(user_dst u64, src *raw u8, len usize) bool {
+    if len == usize(0) {
+        << true
+    }
+    if (src as usize) == usize(0) || !user_ptr_ok(user_dst, u64(len)) {
+        << false
+    }
+    unsafe {
+        smap_stac()
+        mem.memcpy(user_dst as *raw u8, src, int(len))
+        smap_clac()
+    }
+    << true
+}
+
 fn user_cstr_eq(user_ptr u64, lit &string) bool {
     if !user_range_ok(user_ptr, u64(lit.len + 1), u64(128)) {
         << false
     }
+    $ok := true
     unsafe {
+        smap_stac()
         $i := 0
         while i < lit.len {
             b := *((user_ptr + u64(i)) as *raw u8)
             if int(b) != (lit[i] & 255) {
-                << false
+                ok = false
+                <-
             }
             i += 1
         }
-        tail := *((user_ptr + u64(lit.len)) as *raw u8)
-        << tail == u8(0)
+        if ok {
+            tail := *((user_ptr + u64(lit.len)) as *raw u8)
+            ok = tail == u8(0)
+        }
+        smap_clac()
     }
+    << ok
 }
 
-fn user_bytes_eq(user_ptr u64, n int, lit &string) bool {
+fn kbytes_eq(buf *raw u8, n int, lit &string) bool {
     if n != lit.len {
         << false
     }
     unsafe {
         $i := 0
         while i < n {
-            b := *((user_ptr + u64(i)) as *raw u8)
+            b := *(((buf as usize) + usize(i)) as *raw u8)
             if int(b) != (lit[i] & 255) {
                 << false
             }
@@ -346,6 +406,33 @@ fn user_bytes_eq(user_ptr u64, n int, lit &string) bool {
         }
     }
     << true
+}
+
+fn user_bytes_eq(user_ptr u64, n int, lit &string) bool {
+    if n != lit.len {
+        << false
+    }
+    if n == 0 {
+        << true
+    }
+    if !user_range_ok(user_ptr, u64(n), u64(128)) {
+        << false
+    }
+    $ok := true
+    unsafe {
+        smap_stac()
+        $i := 0
+        while i < n {
+            b := *((user_ptr + u64(i)) as *raw u8)
+            if int(b) != (lit[i] & 255) {
+                ok = false
+                <-
+            }
+            i += 1
+        }
+        smap_clac()
+    }
+    << ok
 }
 
 pub fn user_handle_demand_pf(cr2 u64, err u64) bool {
@@ -431,8 +518,25 @@ fn sys_read_fd(fd u64, buf u64, len u64) u64 {
                 fb_sync_hw_cursor(mouse_get_x(), mouse_get_y())
             }
         }
-        n := input_read_events(buf as *raw u8, int(len))
-        << u64(n)
+        $ev_buf := [512]u8{}
+        $done := 0
+        $req := int(len)
+        unsafe {
+            evp := ($&ev_buf[0]) as *raw u8
+            while done < req {
+                $chunk := req - done
+                if chunk > 512 { chunk = 512 }
+                if chunk < 16 { <- }
+                n := input_read_events(evp, chunk)
+                if n <= 0 { <- }
+                if !user_copy_to_user(buf + u64(done), evp, usize(n)) {
+                    << 0xFFFFFFFFFFFFFFF2u64
+                }
+                done += n
+                if n < chunk { <- }
+            }
+        }
+        << u64(done)
     }
     if fd == u64(VFD_FONT) {
         font_p := "/etc/font.ttf"
@@ -462,7 +566,9 @@ fn sys_read_fd(fd u64, buf u64, len u64) u64 {
                     }
                     pva += u64(4096)
                 }
-                mem.memcpy(dst_va as *raw u8, pbuf, n)
+                if !user_copy_to_user(dst_va, pbuf, usize(n)) {
+                    << 0xFFFFFFFFFFFFFFF2u64
+                }
                 vfd_off[VFD_FONT] += n
                 done += n
             }
@@ -565,14 +671,16 @@ fn sys_read_fd(fd u64, buf u64, len u64) u64 {
             }
             plen = int(fb.len)
         }
-        vfd_eof[fdi] = u8(1)
         $to_copy := plen
         if u64(to_copy) > len {
             to_copy = int(len)
         }
         if to_copy > 0 {
-            mem.memcpy(buf as *raw u8, pbuf, to_copy)
+            if !user_copy_to_user(buf, pbuf, usize(to_copy)) {
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
         }
+        vfd_eof[fdi] = u8(1)
         << u64(to_copy)
     }
 }
@@ -589,18 +697,29 @@ fn sys_write_fd(fd u64, buf u64, len u64) u64 {
             }
             << 0xFFFFFFFFFFFFFFFFu64
         }
+        $kbuf := [256]u8{}
+        $done := u64(0)
         unsafe {
-            if app_cap_active != 0 {
-                $ci := 0
-                max_c := int(len)
-                while ci < max_c && app_cap_len < 1023 {
-                    app_cap_buf[app_cap_len] = *((buf + u64(ci)) as *raw u8)
-                    app_cap_len += 1
-                    ci += 1
+            kp := ($&kbuf[0]) as *raw u8
+            while done < len {
+                $chunk := len - done
+                if chunk > u64(256) { chunk = u64(256) }
+                if !user_copy_from_user(kp, buf + done, usize(chunk)) {
+                    << 0xFFFFFFFFFFFFFFF2u64
                 }
+                if app_cap_active != 0 {
+                    $ci := 0
+                    max_c := int(chunk)
+                    while ci < max_c && app_cap_len < 1023 {
+                        app_cap_buf[app_cap_len] = kbuf[ci]
+                        app_cap_len += 1
+                        ci += 1
+                    }
+                }
+                serial_put_buf(kp, int(chunk))
+                done += chunk
             }
         }
-        serial_put_buf(buf as *raw u8, int(len))
         << len
     }
     if fd == u64(VFD_FB0) {
@@ -614,7 +733,10 @@ fn sys_write_fd(fd u64, buf u64, len u64) u64 {
         unsafe {
             cl := cpu_local()
             if (*cl).ui_smoke_mode == u64(0) && fb_is_ready() {
-                _ := fb_present_raw(buf as *raw u8, int(len))
+                smap_stac()
+                fb_ok := fb_present_raw(buf as *raw u8, int(len))
+                smap_clac()
+                _ := fb_ok
             }
             (*cl).fb_presents += u64(1)
         }
@@ -624,6 +746,14 @@ fn sys_write_fd(fd u64, buf u64, len u64) u64 {
         if !user_range_ok(buf, len, u64(128)) {
             << 0xFFFFFFFFFFFFFFF2u64
         }
+        $cmd_buf := [128]u8{}
+        $cmd_ptr := 0 as *raw u8
+        unsafe {
+            cmd_ptr = ($&cmd_buf[0]) as *raw u8
+            if !user_copy_from_user(cmd_ptr, buf, usize(len)) {
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
+        }
         c_spawn := "spawn"
         c_persist := "persist"
         c_power := "poweroff"
@@ -632,9 +762,9 @@ fn sys_write_fd(fd u64, buf u64, len u64) u64 {
         c_run_hello := "run_hello"
         c_run_fault := "run_fault"
         n := int(len)
-        if user_bytes_eq(buf, n, &c_spawn) {
+        if kbytes_eq(cmd_ptr, n, &c_spawn) {
             _ := sched_spawn("dyn_worker", dyn_worker_entry as u64)
-        } else if user_bytes_eq(buf, n, &c_persist) {
+        } else if kbytes_eq(cmd_ptr, n, &c_persist) {
             note_p := "/tmp/ui_note.txt"
             note_d := "XU-UI-SAVED"
             unsafe {
@@ -644,19 +774,19 @@ fn sys_write_fd(fd u64, buf u64, len u64) u64 {
                 for i in 0:note_d.len { *(((pb as usize) + usize(i)) as *raw u8) = u8(note_d[i]) }
                 _ := fs_write(nb, note_p.len, pb, note_d.len)
             }
-        } else if user_bytes_eq(buf, n, &c_run_lnx) {
+        } else if kbytes_eq(cmd_ptr, n, &c_run_lnx) {
             p := "/bin/linux_app"
             _ := user_exec_subapp(&p)
-        } else if user_bytes_eq(buf, n, &c_run_mac) {
+        } else if kbytes_eq(cmd_ptr, n, &c_run_mac) {
             p := "/bin/macos_app"
             _ := user_exec_subapp(&p)
-        } else if user_bytes_eq(buf, n, &c_run_hello) {
+        } else if kbytes_eq(cmd_ptr, n, &c_run_hello) {
             p := "/bin/hello.elf"
             _ := user_exec_subapp(&p)
-        } else if user_bytes_eq(buf, n, &c_run_fault) {
+        } else if kbytes_eq(cmd_ptr, n, &c_run_fault) {
             p := "/bin/fault.elf"
             _ := user_exec_subapp(&p)
-        } else if user_bytes_eq(buf, n, &c_power) {
+        } else if kbytes_eq(cmd_ptr, n, &c_power) {
             unsafe {
                 arch.out16(u16(0x604), u16(0x2000))
             }
@@ -785,9 +915,12 @@ fn sys_clock_gettime(ts_ptr u64) u64 {
     sec := ticks / u64(100)
     nsec := (ticks % u64(100)) * u64(10000000)
     unsafe {
-        p := ts_ptr as *raw u64
-        *p = sec
-        *((ts_ptr + u64(8)) as *raw u64) = nsec
+        $ts := [2]u64{}
+        ts[0] = sec
+        ts[1] = nsec
+        if !user_copy_to_user(ts_ptr, ($&ts[0]) as *raw u8, usize(16)) {
+            << 0xFFFFFFFFFFFFFFF2u64
+        }
     }
     << u64(0)
 }
@@ -803,9 +936,12 @@ fn sys_gettimeofday(tv_ptr u64) u64 {
     sec := ticks / u64(100)
     usec := (ticks % u64(100)) * u64(10000)
     unsafe {
-        p := tv_ptr as *raw u64
-        *p = sec
-        *((tv_ptr + u64(8)) as *raw u64) = usec
+        $tv := [2]u64{}
+        tv[0] = sec
+        tv[1] = usec
+        if !user_copy_to_user(tv_ptr, ($&tv[0]) as *raw u8, usize(16)) {
+            << 0xFFFFFFFFFFFFFFF2u64
+        }
     }
     << u64(0)
 }
@@ -832,16 +968,27 @@ fn sys_getrandom(buf u64, len u64) u64 {
     if !user_range_ok(buf, len, u64(65536)) {
         << 0xFFFFFFFFFFFFFFF2u64
     }
+    $kbuf := [256]u8{}
     unsafe {
         cl := cpu_local()
         $x := (*cl).rng_state ^ trap_ticks() ^ (*cl).syscall_count
-        $i := u64(0)
-        while i < len {
-            x = x ^ (x << u64(13))
-            x = x ^ (x >> u64(7))
-            x = x ^ (x << u64(17))
-            *((buf + i) as *raw u8) = u8(x & u64(0xFF))
-            i += u64(1)
+        kp := ($&kbuf[0]) as *raw u8
+        $done := u64(0)
+        while done < len {
+            $chunk := len - done
+            if chunk > u64(256) { chunk = u64(256) }
+            $ci := u64(0)
+            while ci < chunk {
+                x = x ^ (x << u64(13))
+                x = x ^ (x >> u64(7))
+                x = x ^ (x << u64(17))
+                kbuf[int(ci)] = u8(x & u64(0xFF))
+                ci += u64(1)
+            }
+            if !user_copy_to_user(buf + done, kp, usize(chunk)) {
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
+            done += chunk
         }
         (*cl).rng_state = x
     }
@@ -921,8 +1068,20 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
                 (*cl).rejected_ptrs += u64(1)
                 << 0xFFFFFFFFFFFFFFFFu64
             }
-            n := fs_read(a0 as *raw u8, int(a1), a2 as *raw u8, int(a3))
+            $pbuf := [64]u8{}
+            $dbuf := [512]u8{}
+            pp := ($&pbuf[0]) as *raw u8
+            dp := ($&dbuf[0]) as *raw u8
+            if !user_copy_from_user(pp, a0, usize(a1)) {
+                (*cl).rejected_ptrs += u64(1)
+                << 0xFFFFFFFFFFFFFFFFu64
+            }
+            n := fs_read(pp, int(a1), dp, int(a3))
             if n < 0 {
+                << 0xFFFFFFFFFFFFFFFFu64
+            }
+            if n > 0 && !user_copy_to_user(a2, dp, usize(n)) {
+                (*cl).rejected_ptrs += u64(1)
                 << 0xFFFFFFFFFFFFFFFFu64
             }
             << u64(n)
@@ -977,7 +1136,10 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
                 if !user_range_ok(a1, u64(8), u64(8)) {
                     << 0xFFFFFFFFFFFFFFF2u64
                 }
-                *(a1 as *raw u64) = arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
+                $fs_val := arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
+                if !user_copy_to_user(a1, ($&fs_val) as *raw u8, usize(8)) {
+                    << 0xFFFFFFFFFFFFFFF2u64
+                }
                 << u64(0)
             }
             << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
@@ -986,7 +1148,10 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             if a1 < u64(8) || !user_range_ok(a2, u64(8), u64(1024)) {
                 << 0xFFFFFFFFFFFFFFEAu64
             }
-            *(a2 as *raw u64) = u64(1)
+            $mask_val := u64(1)
+            if !user_copy_to_user(a2, ($&mask_val) as *raw u8, usize(8)) {
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
             << u64(8)
         }
         if nr == u64(LNX_NANOSLEEP) {
@@ -2033,4 +2198,97 @@ pub fn user_run_desktop_session(start_macos bool) {
     }
     // Redraw kernel desktop compositor when returning to shell
     gui_force_redraw()
+}
+
+pub fn user_smap_self_test() bool {
+    if !vmm_smap_enabled() {
+        serial_puts("[SMAP] FAIL: SMAP not enabled\n")
+        << false
+    }
+    unsafe {
+        if (arch.read_cr4() & u64(1 << 21)) == u64(0) {
+            serial_puts("[SMAP] FAIL: CR4.SMAP=0\n")
+            << false
+        }
+        if (arch.rdmsr(u32(arch.MSR_IA32_FMASK)) & u64(0x40000)) == u64(0) {
+            serial_puts("[SMAP] FAIL: FMASK.AC=0\n")
+            << false
+        }
+    }
+
+    free_before := pmm_free_frames()
+    tpml4 := vmm_create_user_pml4()
+    if tpml4 == u64(0) {
+        << false
+    }
+    tframe := pmm_alloc_frame()
+    if tframe == u64(0) {
+        vmm_destroy_user_pml4(tpml4)
+        << false
+    }
+    unsafe {
+        mem.memset(tframe as *raw u8, u8(0), 4096)
+    }
+    flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_USER) | vmm_nx_bit()
+    if !vmm_map_page(tpml4, u64(0x600000), tframe, flags) {
+        pmm_free_frame(tframe)
+        vmm_destroy_user_pml4(tpml4)
+        << false
+    }
+
+    $src := [32]u8{}
+    $dst := [32]u8{}
+    $kdst := [8]u8{}
+    $i := 0
+    while i < 32 {
+        src[i] = u8(0xA0 + i)
+        i += 1
+    }
+
+    $ok := true
+    unsafe {
+        sp := ($&src[0]) as *raw u8
+        dp := ($&dst[0]) as *raw u8
+        kp := ($&kdst[0]) as *raw u8
+
+        irq_flags := arch.irq_save()
+        orig_cr3 := arch.read_cr3()
+        arch.write_cr3(tpml4)
+
+        if !user_copy_to_user(u64(0x600000), sp, usize(32)) {
+            ok = false
+        }
+        if !user_copy_from_user(dp, u64(0x600000), usize(32)) {
+            ok = false
+        }
+        $j := 0
+        while j < 32 {
+            if dst[j] != src[j] {
+                ok = false
+                <-
+            }
+            j += 1
+        }
+        if user_copy_from_user(kp, u64(0x100000), usize(8)) {
+            ok = false
+        }
+        if (arch.read_rflags() & u64(0x40000)) != u64(0) {
+            ok = false
+        }
+
+        arch.write_cr3(orig_cr3)
+        arch.irq_restore(irq_flags)
+    }
+
+    vmm_destroy_user_pml4(tpml4)
+    unsafe {
+        arch.clac()
+    }
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+    if ok {
+        serial_puts("[SMAP] cr4_smap=1 fmask_ac=1 copy_user=OK kptr_reject=1 OK\n")
+    }
+    << ok
 }

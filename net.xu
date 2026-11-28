@@ -28,9 +28,20 @@ const NET_ETHERTYPE_ARP = 0x0806
 const NET_ARP_OP_REQ = 1
 const NET_ARP_OP_REPLY = 2
 const NET_IP_PROTO_ICMP = 1
+const NET_IP_PROTO_UDP = 17
 const NET_ICMP_ECHO_REPLY = 0
 const NET_ICMP_ECHO_REQ = 8
 const NET_ICMP_ID = 0x5855
+
+const NET_DHCP_CLIENT_PORT = 68
+const NET_DHCP_SERVER_PORT = 67
+const NET_DHCP_XID = 0x58554448
+const NET_DHCP_MAGIC_COOKIE = 0x63825363
+const NET_DHCP_PAYLOAD_LEN = 300
+const NET_DHCP_DISCOVER = 1
+const NET_DHCP_OFFER = 2
+const NET_DHCP_REQUEST = 3
+const NET_DHCP_ACK = 5
 
 @repr("C")
 struct NetState {
@@ -938,6 +949,335 @@ pub fn net_self_test() bool {
         serial_puts(" arp=10.0.2.2->")
         net_put_mac(gw_ptr)
         serial_puts(" icmp_echo=OK\n")
+    }
+    << true
+}
+
+struct DhcpReply {
+    pub msg_type u8
+    pub pad0 u8
+    pub pad1 u16
+    pub yiaddr u32
+    pub server_ip u32
+    pub gw u32
+    pub dns u32
+}
+
+fn net_udp_checksum(src_ip u32, dst_ip u32, udp_buf *raw u8, udp_len int) u16 {
+    if (udp_buf as usize) == usize(0) || udp_len < 8 {
+        << u16(0)
+    }
+    $sum := ((src_ip >> u32(16)) & u32(0xFFFF)) + (src_ip & u32(0xFFFF))
+    sum += ((dst_ip >> u32(16)) & u32(0xFFFF)) + (dst_ip & u32(0xFFFF))
+    sum += u32(NET_IP_PROTO_UDP) + u32(udp_len)
+    $i := 0
+    unsafe {
+        while i + 1 < udp_len {
+            hi := u32(*(((udp_buf as usize) + usize(i)) as *raw u8))
+            lo := u32(*(((udp_buf as usize) + usize(i + 1)) as *raw u8))
+            sum += (hi << u32(8)) | lo
+            i += 2
+        }
+        if i < udp_len {
+            hi := u32(*(((udp_buf as usize) + usize(i)) as *raw u8))
+            sum += hi << u32(8)
+        }
+    }
+    while (sum >> u32(16)) != u32(0) {
+        sum = (sum & u32(0xFFFF)) + (sum >> u32(16))
+    }
+    $csum := u16(u32(0xFFFF) ^ sum)
+    if csum == u16(0) {
+        csum = u16(0xFFFF)
+    }
+    << csum
+}
+
+fn net_put_ipv4(ip u32) {
+    serial_put_dec(int((ip >> u32(24)) & u32(0xFF)))
+    serial_putc(u8(46))
+    serial_put_dec(int((ip >> u32(16)) & u32(0xFF)))
+    serial_putc(u8(46))
+    serial_put_dec(int((ip >> u32(8)) & u32(0xFF)))
+    serial_putc(u8(46))
+    serial_put_dec(int(ip & u32(0xFF)))
+}
+
+fn net_build_dhcp_packet(pkt *raw u8, msg_type u8, req_ip u32, server_ip u32, ip_id u16) int {
+    if (pkt as usize) == usize(0) {
+        << 0
+    }
+    udp_len := 8 + NET_DHCP_PAYLOAD_LEN
+    ip_len := 20 + udp_len
+    total_len := 14 + ip_len
+    unsafe {
+        mem.memset(pkt, u8(0), total_len)
+        for i in 0:6 {
+            *(((pkt as usize) + usize(i)) as *raw u8) = u8(0xFF)
+            *(((pkt as usize) + usize(6 + i)) as *raw u8) = g_net_state.mac[i]
+        }
+        net_put_be16(pkt, 12, u16(NET_ETHERTYPE_IPV4))
+
+        *(((pkt as usize) + usize(14)) as *raw u8) = u8(0x45)
+        *(((pkt as usize) + usize(15)) as *raw u8) = u8(0x00)
+        net_put_be16(pkt, 16, u16(ip_len))
+        net_put_be16(pkt, 18, ip_id)
+        net_put_be16(pkt, 20, u16(0x4000))
+        *(((pkt as usize) + usize(22)) as *raw u8) = u8(64)
+        *(((pkt as usize) + usize(23)) as *raw u8) = u8(NET_IP_PROTO_UDP)
+        net_put_be16(pkt, 24, u16(0))
+        net_put_be32(pkt, 26, u32(0))
+        net_put_be32(pkt, 30, u32(0xFFFFFFFF))
+        ip_csum := net_checksum(((pkt as usize) + usize(14)) as *raw u8, 20)
+        net_put_be16(pkt, 24, ip_csum)
+
+        net_put_be16(pkt, 34, u16(NET_DHCP_CLIENT_PORT))
+        net_put_be16(pkt, 36, u16(NET_DHCP_SERVER_PORT))
+        net_put_be16(pkt, 38, u16(udp_len))
+        net_put_be16(pkt, 40, u16(0))
+
+        d := 42
+        *(((pkt as usize) + usize(d)) as *raw u8) = u8(1)
+        *(((pkt as usize) + usize(d + 1)) as *raw u8) = u8(1)
+        *(((pkt as usize) + usize(d + 2)) as *raw u8) = u8(6)
+        *(((pkt as usize) + usize(d + 3)) as *raw u8) = u8(0)
+        net_put_be32(pkt, d + 4, u32(NET_DHCP_XID))
+        net_put_be16(pkt, d + 10, u16(0x8000))
+        for i in 0:6 {
+            *(((pkt as usize) + usize(d + 28 + i)) as *raw u8) = g_net_state.mac[i]
+        }
+        net_put_be32(pkt, d + 236, u32(NET_DHCP_MAGIC_COOKIE))
+
+        $o := d + 240
+        *(((pkt as usize) + usize(o)) as *raw u8) = u8(53)
+        *(((pkt as usize) + usize(o + 1)) as *raw u8) = u8(1)
+        *(((pkt as usize) + usize(o + 2)) as *raw u8) = msg_type
+        o += 3
+
+        if msg_type == u8(NET_DHCP_REQUEST) {
+            *(((pkt as usize) + usize(o)) as *raw u8) = u8(50)
+            *(((pkt as usize) + usize(o + 1)) as *raw u8) = u8(4)
+            net_put_be32(pkt, o + 2, req_ip)
+            o += 6
+
+            if server_ip != u32(0) {
+                *(((pkt as usize) + usize(o)) as *raw u8) = u8(54)
+                *(((pkt as usize) + usize(o + 1)) as *raw u8) = u8(4)
+                net_put_be32(pkt, o + 2, server_ip)
+                o += 6
+            }
+        }
+
+        *(((pkt as usize) + usize(o)) as *raw u8) = u8(55)
+        *(((pkt as usize) + usize(o + 1)) as *raw u8) = u8(3)
+        *(((pkt as usize) + usize(o + 2)) as *raw u8) = u8(1)
+        *(((pkt as usize) + usize(o + 3)) as *raw u8) = u8(3)
+        *(((pkt as usize) + usize(o + 4)) as *raw u8) = u8(6)
+        o += 5
+
+        *(((pkt as usize) + usize(o)) as *raw u8) = u8(255)
+
+        udp_csum := net_udp_checksum(u32(0), u32(0xFFFFFFFF), ((pkt as usize) + usize(34)) as *raw u8, udp_len)
+        net_put_be16(pkt, 40, udp_csum)
+    }
+    << total_len
+}
+
+fn net_check_dhcp_reply(pkt *raw u8, pkt_len int, expected_type u8, out *raw DhcpReply) bool {
+    if (pkt as usize) == usize(0) || (out as usize) == usize(0) || pkt_len < 14 + 20 + 8 + 240 {
+        << false
+    }
+    if net_get_be16(pkt, 12) != u16(NET_ETHERTYPE_IPV4) {
+        << false
+    }
+    unsafe {
+        ver_ihl := *(((pkt as usize) + usize(14)) as *raw u8)
+        if (ver_ihl >> u8(4)) != u8(4) {
+            << false
+        }
+        ihl := int(ver_ihl & u8(0x0F)) * 4
+        ip_total_len := int(net_get_be16(pkt, 16))
+        if ihl < 20 || ip_total_len < ihl + 8 + 240 || pkt_len < 14 + ihl + 8 + 240 {
+            << false
+        }
+        if *(((pkt as usize) + usize(23)) as *raw u8) != u8(NET_IP_PROTO_UDP) {
+            << false
+        }
+
+        udp_off := 14 + ihl
+        if net_get_be16(pkt, udp_off) != u16(NET_DHCP_SERVER_PORT) ||
+           net_get_be16(pkt, udp_off + 2) != u16(NET_DHCP_CLIENT_PORT) {
+            << false
+        }
+        udp_len := int(net_get_be16(pkt, udp_off + 4))
+        if udp_len < 8 + 240 {
+            << false
+        }
+
+        $ip_end := 14 + ip_total_len
+        if ip_end > pkt_len {
+            ip_end = pkt_len
+        }
+        $dhcp_end := udp_off + udp_len
+        if dhcp_end > ip_end {
+            dhcp_end = ip_end
+        }
+        dhcp_off := udp_off + 8
+        if dhcp_end - dhcp_off < 240 {
+            << false
+        }
+
+        if *(((pkt as usize) + usize(dhcp_off)) as *raw u8) != u8(2) ||
+           *(((pkt as usize) + usize(dhcp_off + 1)) as *raw u8) != u8(1) ||
+           *(((pkt as usize) + usize(dhcp_off + 2)) as *raw u8) != u8(6) {
+            << false
+        }
+        if net_get_be32(pkt, dhcp_off + 4) != u32(NET_DHCP_XID) {
+            << false
+        }
+        for i in 0:6 {
+            if *(((pkt as usize) + usize(dhcp_off + 28 + i)) as *raw u8) != g_net_state.mac[i] {
+                << false
+            }
+        }
+        if net_get_be32(pkt, dhcp_off + 236) != u32(NET_DHCP_MAGIC_COOKIE) {
+            << false
+        }
+
+        yiaddr := net_get_be32(pkt, dhcp_off + 16)
+        siaddr := net_get_be32(pkt, dhcp_off + 20)
+        $msg_type := u8(0)
+        $server_ip := u32(0)
+        $gw := u32(0)
+        $dns := u32(0)
+
+        $opt_off := dhcp_off + 240
+        while opt_off < dhcp_end {
+            code := *(((pkt as usize) + usize(opt_off)) as *raw u8)
+            if code == u8(0) {
+                opt_off += 1
+            } else if code == u8(255) {
+                <-
+            } else {
+                if opt_off + 1 >= dhcp_end {
+                    <-
+                }
+                olen := int(*(((pkt as usize) + usize(opt_off + 1)) as *raw u8))
+                val_off := opt_off + 2
+                if val_off + olen > dhcp_end {
+                    <-
+                }
+                if code == u8(53) && olen >= 1 {
+                    msg_type = *(((pkt as usize) + usize(val_off)) as *raw u8)
+                } else if code == u8(54) && olen >= 4 {
+                    server_ip = net_get_be32(pkt, val_off)
+                } else if code == u8(3) && olen >= 4 {
+                    gw = net_get_be32(pkt, val_off)
+                } else if code == u8(6) && olen >= 4 {
+                    dns = net_get_be32(pkt, val_off)
+                }
+                opt_off = val_off + olen
+            }
+        }
+
+        if server_ip == u32(0) {
+            server_ip = siaddr
+        }
+        if msg_type != expected_type || yiaddr == u32(0) {
+            << false
+        }
+
+        *out = DhcpReply{
+            msg_type: msg_type,
+            pad0: u8(0),
+            pad1: u16(0),
+            yiaddr: yiaddr,
+            server_ip: server_ip,
+            gw: gw,
+            dns: dns
+        }
+    }
+    << true
+}
+
+pub fn net_dhcp_self_test() bool {
+    if !net_init() {
+        serial_puts("[DHCP] FAIL: VirtIO-Net initialization failed\n")
+        << false
+    }
+
+    $tx_pkt := [512]u8{}
+    $rx_pkt := [1600]u8{}
+    $offer := DhcpReply{ msg_type: u8(0), pad0: u8(0), pad1: u16(0), yiaddr: u32(0), server_ip: u32(0), gw: u32(0), dns: u32(0) }
+    $ack := DhcpReply{ msg_type: u8(0), pad0: u8(0), pad1: u16(0), yiaddr: u32(0), server_ip: u32(0), gw: u32(0), dns: u32(0) }
+    $offer_ok := false
+    $ack_ok := false
+
+    unsafe {
+        tx_ptr := ($&tx_pkt[0]) as *raw u8
+        rx_ptr := ($&rx_pkt[0]) as *raw u8
+        offer_ptr := ($&offer) as *raw DhcpReply
+        ack_ptr := ($&ack) as *raw DhcpReply
+
+        disc_len := net_build_dhcp_packet(tx_ptr, u8(NET_DHCP_DISCOVER), u32(0), u32(0), u16(1))
+        if disc_len <= 0 || !net_send_frame(tx_ptr, disc_len) {
+            serial_puts("[DHCP] FAIL: DISCOVER TX failed\n")
+            << false
+        }
+
+        for _ in 0:500000 {
+            n := net_poll_rx_frame(rx_ptr, 1600)
+            if n > 0 && net_check_dhcp_reply(rx_ptr, n, u8(NET_DHCP_OFFER), offer_ptr) {
+                offer_ok = true
+                <-
+            }
+            arch.pause()
+        }
+        if !offer_ok {
+            serial_puts("[DHCP] FAIL: OFFER timeout\n")
+            << false
+        }
+
+        req_len := net_build_dhcp_packet(tx_ptr, u8(NET_DHCP_REQUEST), offer.yiaddr, offer.server_ip, u16(2))
+        if req_len <= 0 || !net_send_frame(tx_ptr, req_len) {
+            serial_puts("[DHCP] FAIL: REQUEST TX failed\n")
+            << false
+        }
+
+        for _ in 0:500000 {
+            n := net_poll_rx_frame(rx_ptr, 1600)
+            if n > 0 && net_check_dhcp_reply(rx_ptr, n, u8(NET_DHCP_ACK), ack_ptr) {
+                ack_ok = true
+                <-
+            }
+            arch.pause()
+        }
+        if !ack_ok {
+            serial_puts("[DHCP] FAIL: ACK timeout\n")
+            << false
+        }
+
+        ack_ip := ack.yiaddr
+        $gw := ack.gw
+        if gw == u32(0) {
+            gw = offer.gw
+        }
+        $dns := ack.dns
+        if dns == u32(0) {
+            dns = offer.dns
+        }
+        if ack_ip == u32(0) || gw == u32(0) || dns == u32(0) {
+            serial_puts("[DHCP] FAIL: incomplete lease parameters\n")
+            << false
+        }
+
+        serial_puts("[DHCP] lease=")
+        net_put_ipv4(ack_ip)
+        serial_puts(" gw=")
+        net_put_ipv4(gw)
+        serial_puts(" dns=")
+        net_put_ipv4(dns)
+        serial_puts(" OK\n")
     }
     << true
 }

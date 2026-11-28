@@ -38,6 +38,7 @@ pub struct VmmState {
 static $g_vmm_state VmmState
 static $g_vmm_wp_enabled int
 static $g_vmm_smep_enabled int
+static $g_vmm_smap_enabled int
 static $g_bt_chain [3]u64
 static $g_bt_barrier u64
 
@@ -75,6 +76,7 @@ pub fn vmm_init() bool {
         mem.memset((($&g_vmm_state) as *raw VmmState) as *raw u8, u8(0), sizeof(VmmState))
         g_vmm_wp_enabled = 0
         g_vmm_smep_enabled = 0
+        g_vmm_smap_enabled = 0
     }
 
     pml4 := pmm_alloc_frame()
@@ -172,10 +174,21 @@ pub fn vmm_init() bool {
                 arch.write_cr4(arch.read_cr4() | u64(1 << 20))
                 g_vmm_smep_enabled = 1
             }
+            if (cp7.ebx & u32(1 << 20)) != u32(0) {
+                arch.write_cr4(arch.read_cr4() | u64(1 << 21))
+                g_vmm_smap_enabled = 1
+                arch.clac()
+            }
         }
 
         cr3_now := arch.read_cr3()
         << cr3_now == pml4
+    }
+}
+
+pub fn vmm_smap_enabled() bool {
+    unsafe {
+        << g_vmm_smap_enabled != 0
     }
 }
 

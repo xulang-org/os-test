@@ -150,6 +150,10 @@ pub fn smp_ap_main() {
             if (ap_cp.ebx & u32(1 << 7)) != u32(0) {
                 arch.write_cr4(arch.read_cr4() | u64(1 << 20))
             }
+            if (ap_cp.ebx & u32(1 << 20)) != u32(0) {
+                arch.write_cr4(arch.read_cr4() | u64(1 << 21))
+                arch.clac()
+            }
         }
         g_smp_ap_online.store(u64(1))
         arch.sti()
@@ -204,6 +208,10 @@ pub fn smp_ap_main() {
                 } else if cmd == u64(4) {
                     g_smp_sched_ap_entered.store(u64(1))
                     smp_sched_worker_loop(1)
+                    g_smp_cmd.store(u64(0))
+                    g_smp_ack.fetch_add(u64(1))
+                } else if cmd == u64(5) {
+                    ipc_ap_producer_run()
                     g_smp_cmd.store(u64(0))
                     g_smp_ack.fetch_add(u64(1))
                 } else {
@@ -973,4 +981,35 @@ pub fn smp_sched_self_test() bool {
         serial_puts(" OK\n")
     }
     << true
+}
+
+/// Ensures the secondary AP core is online, booting it via `smp_self_test()` if needed.
+pub fn smp_ensure_online() bool {
+    unsafe {
+        if g_smp_ap_online.load() != u64(0) {
+            << true
+        }
+    }
+    << smp_self_test()
+}
+
+/// Captures the current SMP ack counter and dispatches command 5 (IPC pipe producer) to the AP.
+pub fn smp_dispatch_cmd5() u64 {
+    unsafe {
+        ack0 := g_smp_ack.load()
+        g_smp_cmd.store(u64(5))
+        << ack0
+    }
+}
+
+/// Spins until `g_smp_ack` advances past `ack_before` or the bounded timeout expires.
+pub fn smp_wait_ack(ack_before u64) bool {
+    $wait_ack := 0
+    unsafe {
+        while g_smp_ack.load() <= ack_before && wait_ack < 10000000 {
+            arch.pause()
+            wait_ack += 1
+        }
+        << g_smp_ack.load() > ack_before
+    }
 }

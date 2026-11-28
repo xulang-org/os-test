@@ -1,0 +1,152 @@
+@main
+$freestanding
+
+#core/arch
+#core/mem
+#core/sync
+
+pub const IPC_PIPE_SLOTS = 32
+pub const IPC_PIPE_MSGS = 256
+
+@repr("C")
+pub struct KernelSem {
+    pub count sync.AtomicU64
+}
+
+@repr("C")
+pub struct KernelPipe {
+    pub buf [IPC_PIPE_SLOTS]u64
+    pub head u64
+    pub tail u64
+    pub lock sync.IrqSpinlock
+    pub space_sem KernelSem
+    pub data_sem KernelSem
+}
+
+@align(64)
+static $g_ipc_pipe KernelPipe
+
+/// Initializes counting semaphore `s` with `initial` permits.
+pub fn sem_init(s *raw KernelSem, initial u64) {
+    unsafe {
+        if s as usize == usize(0) {
+            <<
+        }
+        (*s).count = sync.atomic_u64_new(initial)
+    }
+}
+
+/// Acquires one permit from counting semaphore `s` using a lock-free CAS loop.
+pub fn sem_acquire(s *raw KernelSem) {
+    unsafe {
+        if s as usize == usize(0) {
+            <<
+        }
+        while true {
+            cur := (*s).count.load()
+            if cur > u64(0) {
+                if (*s).count.compare_exchange(cur, cur - u64(1)) == cur {
+                    <-
+                }
+            }
+            arch.pause()
+        }
+    }
+}
+
+/// Releases one permit back to counting semaphore `s`.
+pub fn sem_release(s *raw KernelSem) {
+    unsafe {
+        if s as usize == usize(0) {
+            <<
+        }
+        (*s).count.fetch_add(u64(1))
+    }
+}
+
+/// Resets the zero-heap bounded ring pipe and its semaphores.
+pub fn pipe_reset() {
+    unsafe {
+        p := ($&g_ipc_pipe) as *raw KernelPipe
+        mem.memset(p as *raw u8, u8(0), sizeof(KernelPipe))
+        (*p).lock = sync.irq_spinlock_new()
+        sem_init(($&g_ipc_pipe.space_sem) as *raw KernelSem, u64(IPC_PIPE_SLOTS))
+        sem_init(($&g_ipc_pipe.data_sem) as *raw KernelSem, u64(0))
+    }
+}
+
+/// Writes one `u64` item into the bounded ring pipe, waiting on `space_sem` without holding `lock`.
+pub fn pipe_write_u64(v u64) {
+    unsafe {
+        sem_acquire(($&g_ipc_pipe.space_sem) as *raw KernelSem)
+        if true {
+            _g := g_ipc_pipe.lock.acquire()
+            slot := int(g_ipc_pipe.tail & u64(IPC_PIPE_SLOTS - 1))
+            g_ipc_pipe.buf[slot] = v
+            g_ipc_pipe.tail += u64(1)
+        }
+        sem_release(($&g_ipc_pipe.data_sem) as *raw KernelSem)
+    }
+}
+
+/// Reads one `u64` item from the bounded ring pipe, waiting on `data_sem` without holding `lock`.
+pub fn pipe_read_u64() u64 {
+    $v := u64(0)
+    unsafe {
+        sem_acquire(($&g_ipc_pipe.data_sem) as *raw KernelSem)
+        if true {
+            _g := g_ipc_pipe.lock.acquire()
+            slot := int(g_ipc_pipe.head & u64(IPC_PIPE_SLOTS - 1))
+            v = g_ipc_pipe.buf[slot]
+            g_ipc_pipe.head += u64(1)
+        }
+        sem_release(($&g_ipc_pipe.space_sem) as *raw KernelSem)
+    }
+    << v
+}
+
+/// AP-side producer loop triggered by SMP command 5.
+pub fn ipc_ap_producer_run() {
+    for i in 0:IPC_PIPE_MSGS {
+        val := u64(i) * u64(0x10001) + u64(0x5855)
+        pipe_write_u64(val)
+    }
+}
+
+/// Subsystem 30 self-test: cross-core blocking semaphore pipe between AP (producer) and BSP (consumer).
+pub fn ipc_pipe_self_test() bool {
+    if !smp_ensure_online() {
+        serial_puts("[IPC] FAIL: AP not online\n")
+        << false
+    }
+
+    pipe_reset()
+    $actual_sum := u64(0)
+    $expected_sum := u64(0)
+    $mismatch := false
+
+    ack0 := smp_dispatch_cmd5()
+
+    for i in 0:IPC_PIPE_MSGS {
+        got := pipe_read_u64()
+        expected := u64(i) * u64(0x10001) + u64(0x5855)
+        if got != expected {
+            mismatch = true
+        }
+        actual_sum += got
+        expected_sum += expected
+    }
+
+    if !smp_wait_ack(ack0) {
+        serial_puts("[IPC] FAIL: AP ack timeout\n")
+        << false
+    }
+
+    if mismatch || actual_sum != expected_sum {
+        serial_puts("[IPC] FAIL: pipe data/checksum mismatch\n")
+        << false
+    }
+
+    serial_puts("[IPC] cpus=2 pipe_bytes=2048 msgs=256 sem_ops=256 checksum=OK\n")
+    << true
+}

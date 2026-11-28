@@ -18,7 +18,7 @@ class QemuSession:
                 "-m",
                 "128M",
                 "-cpu",
-                "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+bmi1,+bmi2,+smep",
+                "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+bmi1,+bmi2,+smep,+smap",
                 "-smp",
                 "2",
                 "-kernel",
@@ -170,10 +170,14 @@ def main() -> int:
         must_contain(out_help, "smpschedtest", "help")
         must_contain(out_help, "msixtest", "help")
         must_contain(out_help, "nettest", "help")
+        must_contain(out_help, "smaptest", "help")
+        must_contain(out_help, "dhcptest", "help")
+        must_contain(out_help, "fscrctest", "help")
+        must_contain(out_help, "ipctest", "help")
 
         out_self = sess.send_cmd("selftest")
-        must_contain(out_self, "[PASS] 26/26", "selftest")
-        must_contain(out_self, "[SELFTEST] ALL 26 CHECKS PASSED", "selftest")
+        must_contain(out_self, "[PASS] 30/30", "selftest")
+        must_contain(out_self, "[SELFTEST] ALL 30 CHECKS PASSED", "selftest")
 
         out_info = sess.send_cmd("info")
         must_contain(out_info, "CPU Vendor     :", "info")
@@ -306,6 +310,24 @@ def main() -> int:
         must_contain(out_net, "icmp_echo=OK", "nettest")
         must_contain(out_net, "[NET] PASS", "nettest")
 
+        out_smap = sess.send_cmd("smaptest")
+        must_contain(out_smap, "[SMAP] cr4_smap=1 fmask_ac=1 copy_user=OK kptr_reject=1 OK", "smaptest")
+        must_contain(out_smap, "[SMAP] PASS", "smaptest")
+
+        out_dhcp = sess.send_cmd("dhcptest")
+        must_contain(out_dhcp, "[DHCP] lease=", "dhcptest")
+        must_contain(out_dhcp, "gw=10.0.2.2", "dhcptest")
+        must_contain(out_dhcp, "[DHCP] PASS", "dhcptest")
+
+        out_fscrc = sess.send_cmd("fscrctest")
+        must_contain(out_fscrc, "[FS-CRC] crc32c=0x", "fscrctest")
+        must_contain(out_fscrc, "unlink=OK remount=OK", "fscrctest")
+        must_contain(out_fscrc, "[FS-CRC] PASS", "fscrctest")
+
+        out_ipc = sess.send_cmd("ipctest")
+        must_contain(out_ipc, "[IPC] cpus=2 pipe_bytes=2048 msgs=256 sem_ops=256 checksum=OK", "ipctest")
+        must_contain(out_ipc, "[IPC] PASS", "ipctest")
+
         out_spawn = sess.send_cmd("spawn")
         must_contain(out_spawn, "[SCHED] Spawned dyn_worker tid=", "spawn")
 
@@ -336,7 +358,7 @@ def main() -> int:
             raise AssertionError(f"[xufs] Expected /tmp/persist.txt == b'XUFS-PERSIST-OK', got {persisted!r}")
 
         print(sess.full_log)
-        print("VERIFICATION PASSED: All 26 kernel subsystems (incl. Kernel W^X+SMEP, Dual-Core SMP Scheduler, Real MSI-X IRQ, VirtIO-Net ARP/ICMP, Static-PIE RELRO, Mach-O __DATA_CONST, and User TLS) verified in QEMU!")
+        print("VERIFICATION PASSED: All 30 kernel subsystems (incl. Kernel W^X+SMEP+SMAP, Dual-Core SMP Scheduler & Pipe IPC, Real MSI-X IRQ, VirtIO-Net ARP/ICMP/DHCPv4, XuFS CRC32C/Unlink, Static-PIE RELRO, Mach-O __DATA_CONST, and User TLS) verified in QEMU!")
         return 0
     finally:
         sess.close()
