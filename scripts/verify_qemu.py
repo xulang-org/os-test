@@ -18,7 +18,7 @@ class QemuSession:
                 "-m",
                 "128M",
                 "-cpu",
-                "qemu64",
+                "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+bmi1,+bmi2",
                 "-smp",
                 "2",
                 "-kernel",
@@ -161,10 +161,11 @@ def main() -> int:
         must_contain(out_help, "uitest", "help")
         must_contain(out_help, "hpettest", "help")
         must_contain(out_help, "pietest", "help")
+        must_contain(out_help, "barriertest", "help")
 
         out_self = sess.send_cmd("selftest")
-        must_contain(out_self, "[PASS] 21/21", "selftest")
-        must_contain(out_self, "[SELFTEST] ALL 21 CHECKS PASSED", "selftest")
+        must_contain(out_self, "[PASS] 22/22", "selftest")
+        must_contain(out_self, "[SELFTEST] ALL 22 CHECKS PASSED", "selftest")
 
         out_info = sess.send_cmd("info")
         must_contain(out_info, "CPU Vendor     :", "info")
@@ -275,6 +276,11 @@ def main() -> int:
         must_contain(out_pie, "[HARDENING] Linux Static-PIE (W^X+RELRO) + macOS __DATA_CONST (SG_READ_ONLY) + User TLS OK", "pietest")
         must_contain(out_pie, "[PIE-HARDENING] PASS", "pietest")
 
+        out_bar = sess.send_cmd("barriertest")
+        must_contain(out_bar, "[SMP-BARRIER] tsc_khz=", "barriertest")
+        must_contain(out_bar, "rounds=1000 total_hits=2000 OK", "barriertest")
+        must_contain(out_bar, "[BARRIER-TSC] PASS", "barriertest")
+
         out_spawn = sess.send_cmd("spawn")
         must_contain(out_spawn, "[SCHED] Spawned dyn_worker tid=", "spawn")
 
@@ -305,7 +311,7 @@ def main() -> int:
             raise AssertionError(f"[xufs] Expected /tmp/persist.txt == b'XUFS-PERSIST-OK', got {persisted!r}")
 
         print(sess.full_log)
-        print("VERIFICATION PASSED: All 21 kernel subsystems (incl. Xu v0.14.4 Static-PIE RELRO, Mach-O __DATA_CONST, User TLS, VirtIO 1.0 Modern MMIO, and SMP) verified in QEMU!")
+        print("VERIFICATION PASSED: All 22 kernel subsystems (incl. Xu v0.14.4 Static-PIE RELRO, Mach-O __DATA_CONST, User TLS, VirtIO 1.0 Modern MMIO, and SMP) verified in QEMU!")
         return 0
     finally:
         sess.close()

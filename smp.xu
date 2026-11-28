@@ -45,6 +45,9 @@ static $g_job_head u64
 static $g_job_tail u64
 static $g_job_sum sync.AtomicU64
 static $g_job_done sync.AtomicU64
+static $g_bar_arrived sync.AtomicU32
+static $g_bar_sense sync.AtomicU32
+static $g_bar_rounds sync.AtomicU64
 @align(16)
 static $g_fxsave_orig [512]u8
 @align(16)
@@ -148,6 +151,16 @@ pub fn smp_ap_main() {
                     g_ap_peek_val.store(val)
                     g_smp_cmd.store(u64(0))
                     g_ap_peek_done.fetch_add(u64(1))
+                } else if cmd == u64(3) {
+                    $bi := 0
+                    while bi < 1000 {
+                        smp_barrier2_wait()
+                        g_bar_rounds.fetch_add(u64(1))
+                        smp_barrier2_wait()
+                        bi += 1
+                    }
+                    g_smp_cmd.store(u64(0))
+                    g_smp_ack.fetch_add(u64(1))
                 } else {
                     arch.pause()
                 }
@@ -625,6 +638,134 @@ pub fn smp_hpet_and_fpu_self_test() bool {
         serial_puts(" ap_jobs=8 sum=")
         serial_put_dec(int(g_job_sum.load()))
         serial_puts(" OK\n")
+    }
+    << true
+}
+
+fn smp_udiv64(num u64, den u64) u64 {
+    if den == u64(0) {
+        << u64(0)
+    }
+    $q := u64(0)
+    $r := u64(0)
+    $i := 63
+    while i >= 0 {
+        carry := (r >> u64(63)) & u64(1)
+        r = (r << u64(1)) | ((num >> u64(i)) & u64(1))
+        if carry != u64(0) || r >= den {
+            r = r - den
+            q = q | (u64(1) << u64(i))
+        }
+        i -= 1
+    }
+    << q
+}
+
+fn smp_barrier2_wait() {
+    unsafe {
+        local_sense := g_bar_sense.load()
+        arr := g_bar_arrived.fetch_add(u32(1)) + u32(1)
+        if arr == u32(2) {
+            g_bar_arrived.store(u32(0))
+            g_bar_sense.store(local_sense ^ u32(1))
+        } else {
+            while g_bar_sense.load() == local_sense {
+                arch.pause()
+            }
+        }
+    }
+}
+
+pub fn smp_barrier_and_tsc_self_test() bool {
+    unsafe {
+        if g_smp_ap_online.load() == u64(0) {
+            if !smp_self_test() {
+                << false
+            }
+        }
+        rsdp := acpi.find_rsdp()
+        hpet_addr := acpi.find_hpet(rsdp)
+        if hpet_addr == u64(0) {
+            serial_puts("[SMP-BARRIER] FAIL: ACPI HPET table not found\n")
+            << false
+        }
+        $hpet := acpi.HpetInfo{
+            base_addr: u64(0), min_tick: u16(0), comparator_count: u8(0),
+            counter_64bit: false, vendor_id: u16(0)
+        }
+        if !acpi.parse_hpet(hpet_addr, ($&hpet) as *raw acpi.HpetInfo) || hpet.base_addr == u64(0) {
+            serial_puts("[SMP-BARRIER] FAIL: parse_hpet failed\n")
+            << false
+        }
+        mmio_flags := u64(VMM_PAGE_WRITABLE | VMM_PAGE_PCD | VMM_PAGE_PWT) | vmm_nx_bit()
+        if !vmm_map_page(vmm_kernel_pml4(), hpet.base_addr, hpet.base_addr, mmio_flags) {
+            serial_puts("[SMP-BARRIER] FAIL: map HPET MMIO page failed\n")
+            << false
+        }
+        smp_tlb_shootdown(hpet.base_addr)
+
+        period_fs := arch.hpet_period_fs(hpet.base_addr)
+        if period_fs == u64(0) || period_fs > u64(100000000) {
+            serial_puts("[SMP-BARRIER] FAIL: invalid HPET period_fs\n")
+            << false
+        }
+        arch.hpet_enable(hpet.base_addr)
+        tsc0 := arch.rdtsc()
+        c0 := arch.hpet_counter(hpet.base_addr)
+        $delta_ns := u64(0)
+        $spins := 0
+        while delta_ns < u64(2000000) && spins < 30000000 {
+            arch.pause()
+            c1 := arch.hpet_counter(hpet.base_addr)
+            if c1 > c0 {
+                delta_ns = arch.hpet_ticks_to_ns(c1 - c0, period_fs)
+            }
+            spins += 1
+        }
+        tsc1 := arch.rdtsc()
+        if delta_ns < u64(2000000) || tsc1 <= tsc0 {
+            serial_puts("[SMP-BARRIER] FAIL: HPET calibration timeout\n")
+            << false
+        }
+        elapsed_us := smp_udiv64(delta_ns, u64(1000))
+        if elapsed_us == u64(0) {
+            serial_puts("[SMP-BARRIER] FAIL: elapsed_us == 0\n")
+            << false
+        }
+        tsc_khz := smp_udiv64((tsc1 - tsc0) * u64(1000), elapsed_us)
+        if tsc_khz <= u64(100000) {
+            serial_puts("[SMP-BARRIER] FAIL: tsc_khz too low\n")
+            << false
+        }
+
+        // 1000-round Dual-Core SMP Barrier
+        g_bar_arrived.store(u32(0))
+        g_bar_sense.store(u32(0))
+        g_bar_rounds.store(u64(0))
+        ack_before := g_smp_ack.load()
+        g_smp_cmd.store(u64(3))
+
+        $ri := 0
+        while ri < 1000 {
+            smp_barrier2_wait()
+            g_bar_rounds.fetch_add(u64(1))
+            smp_barrier2_wait()
+            ri += 1
+        }
+
+        $wait_ack := 0
+        while g_smp_ack.load() <= ack_before && wait_ack < 20000000 {
+            arch.pause()
+            wait_ack += 1
+        }
+        if g_smp_ack.load() <= ack_before || g_bar_rounds.load() != u64(2000) {
+            serial_puts("[SMP-BARRIER] FAIL: barrier rounds mismatch\n")
+            << false
+        }
+
+        serial_puts("[SMP-BARRIER] tsc_khz=")
+        serial_put_dec(int(tsc_khz))
+        serial_puts(" rounds=1000 total_hits=2000 OK\n")
     }
     << true
 }
