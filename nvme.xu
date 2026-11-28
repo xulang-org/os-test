@@ -1,0 +1,857 @@
+@main
+$freestanding
+
+#core/arch
+#core/mem
+#core/mmio
+#core/pci
+#core/sync
+
+const NVME_PCI_CLASS = 0x01
+const NVME_PCI_SUBCLASS = 0x08
+const NVME_PCI_PROG_IF = 0x02
+
+const NVME_REG_CAP = 0x00
+const NVME_REG_VS = 0x08
+const NVME_REG_INTMS = 0x0C
+const NVME_REG_INTMC = 0x10
+const NVME_REG_CC = 0x14
+const NVME_REG_CSTS = 0x1C
+const NVME_REG_AQA = 0x24
+const NVME_REG_ASQ = 0x28
+const NVME_REG_ACQ = 0x30
+const NVME_DB_BASE = 0x1000
+
+const NVME_Q_DEPTH = 16
+const NVME_DMA_PAGES = 5
+const NVME_SQE_SIZE = 64
+const NVME_CQE_SIZE = 16
+const NVME_POLL_MAX = 5000000
+
+const NVME_ADMIN_CREATE_IOSQ = 0x01
+const NVME_ADMIN_CREATE_IOCQ = 0x05
+const NVME_ADMIN_IDENTIFY = 0x06
+
+const NVME_IO_WRITE = 0x01
+const NVME_IO_READ = 0x02
+
+const MBR_SIG = 0xAA55
+const MBR_TYPE_GPT = 0xEE
+const GPT_REV_1_0 = 0x00010000
+const GPT_HDR_SIZE = 92
+const GPT_ENTRY_SIZE = 128
+const GPT_NUM_ENTRIES = 128
+const FAT32_EOC_MIN = 0x0FFFFFF8
+
+@repr("C")
+pub struct NvmeSqe {
+    pub cdw0 u32
+    pub nsid u32
+    pub rsvd2 u32
+    pub rsvd3 u32
+    pub mptr u64
+    pub prp1 u64
+    pub prp2 u64
+    pub cdw10 u32
+    pub cdw11 u32
+    pub cdw12 u32
+    pub cdw13 u32
+    pub cdw14 u32
+    pub cdw15 u32
+}
+
+@repr("C")
+pub struct NvmeCqe {
+    pub dw0 u32
+    pub rsvd u32
+    pub sq_hd_id u32
+    pub cid_status u32
+}
+
+@repr("C")
+pub struct NvmeQueue {
+    pub sq_base u64
+    pub cq_base u64
+    pub sq_tail u16
+    pub cq_head u16
+    pub depth u16
+    pub cq_phase u16
+    pub qid u16
+    pub next_cid u16
+    pub sq_db_off u64
+    pub cq_db_off u64
+}
+
+@repr("C")
+pub struct NvmeState {
+    pub ready u64
+    pub bar0 u64
+    pub dma_base u64
+    pub bounce_buf u64
+    pub dstrd u32
+    pub block_size u32
+    pub nsze u64
+    pub admin_q NvmeQueue
+    pub io_q NvmeQueue
+    pub lock sync.IrqSpinlock
+}
+
+@align(64)
+static $nvme_state NvmeState
+
+fn nvme_read64(base u64, off u64) u64 {
+    lo := mmio.read32(base, off)
+    hi := mmio.read32(base, off + u64(4))
+    << u64(lo) | (u64(hi) << u64(32))
+}
+
+fn nvme_write64(base u64, off u64, val u64) {
+    mmio.write32(base, off, u32(val & u64(0xFFFFFFFF)))
+    mmio.write32(base, off + u64(4), u32(val >> u64(32)))
+}
+
+fn nvme_empty_pci_dev() pci.PciDevice {
+    << pci.PciDevice{
+        bus: u8(0), dev: u8(0), func: u8(0), header_type: u8(0),
+        vendor_id: u16(0), device_id: u16(0), class_code: u8(0),
+        subclass: u8(0), prog_if: u8(0), irq_line: u8(0), bar0: u32(0), bar1: u32(0)
+    }
+}
+
+fn nvme_empty_sqe() NvmeSqe {
+    << NvmeSqe{
+        cdw0: u32(0), nsid: u32(0), rsvd2: u32(0), rsvd3: u32(0),
+        mptr: u64(0), prp1: u64(0), prp2: u64(0),
+        cdw10: u32(0), cdw11: u32(0), cdw12: u32(0),
+        cdw13: u32(0), cdw14: u32(0), cdw15: u32(0)
+    }
+}
+
+fn nvme_queue_init(sq_base u64, cq_base u64, qid u16, depth u16, dstrd u32) NvmeQueue {
+    stride := u64(4) << u64(dstrd)
+    sq_db := u64(NVME_DB_BASE) + u64(2 * int(qid)) * stride
+    cq_db := u64(NVME_DB_BASE) + u64(2 * int(qid) + 1) * stride
+    << NvmeQueue{
+        sq_base: sq_base,
+        cq_base: cq_base,
+        sq_tail: u16(0),
+        cq_head: u16(0),
+        depth: depth,
+        cq_phase: u16(1),
+        qid: qid,
+        next_cid: u16(1),
+        sq_db_off: sq_db,
+        cq_db_off: cq_db
+    }
+}
+
+fn nvme_wait_ready(bar0 u64, want_ready bool) bool {
+    $steps := 0
+    while steps < NVME_POLL_MAX {
+        csts := mmio.read32(bar0, u64(NVME_REG_CSTS))
+        if want_ready && (csts & u32(2)) != u32(0) {
+            << false
+        }
+        rdy := (csts & u32(1)) != u32(0)
+        if rdy == want_ready {
+            << true
+        }
+        arch.pause()
+        steps += 1
+    }
+    << false
+}
+
+fn nvme_submit_and_wait(bar0 u64, q *raw NvmeQueue, cmd *raw NvmeSqe) bool {
+    unsafe {
+        cid := (*q).next_cid
+        $next := cid + u16(1)
+        if next == u16(0) {
+            next = u16(1)
+        }
+        (*q).next_cid = next
+        (*cmd).cdw0 = ((*cmd).cdw0 & u32(0xFFFF)) | (u32(cid) << u32(16))
+
+        sq_slot := ((*q).sq_base + u64((*q).sq_tail) * u64(NVME_SQE_SIZE)) as *raw u8
+        mem.memcpy(sq_slot, cmd as *raw u8, NVME_SQE_SIZE)
+
+        $new_tail := (*q).sq_tail + u16(1)
+        if new_tail >= (*q).depth {
+            new_tail = u16(0)
+        }
+        (*q).sq_tail = new_tail
+
+        arch.wmb()
+        mmio.write32(bar0, (*q).sq_db_off, u32(new_tail))
+
+        cqe_addr := (*q).cq_base + u64((*q).cq_head) * u64(NVME_CQE_SIZE)
+        want_phase := u32((*q).cq_phase)
+        $steps := 0
+        $matched := false
+        $cid_status := u32(0)
+        while steps < NVME_POLL_MAX {
+            arch.rmb()
+            v := volatile_read((cqe_addr + u64(12)) as *raw u32)
+            phase := (v >> u32(16)) & u32(1)
+            if phase == want_phase {
+                arch.rmb()
+                cid_status = volatile_read((cqe_addr + u64(12)) as *raw u32)
+                matched = true
+                <-
+            }
+            arch.pause()
+            steps += 1
+        }
+        if !matched {
+            << false
+        }
+
+        $new_head := (*q).cq_head + u16(1)
+        if new_head >= (*q).depth {
+            new_head = u16(0)
+            (*q).cq_phase = (*q).cq_phase ^ u16(1)
+        }
+        (*q).cq_head = new_head
+        mmio.write32(bar0, (*q).cq_db_off, u32(new_head))
+
+        got_cid := u16(cid_status & u32(0xFFFF))
+        status_code := (cid_status >> u32(17)) & u32(0x7FF)
+        << got_cid == cid && status_code == u32(0)
+    }
+}
+
+fn nvme_find_controller(out *raw pci.PciDevice) bool {
+    $devs := [64]pci.PciDevice{}
+    $count := 0
+    unsafe {
+        count = pci.pci_scan_all(($&devs[0]) as *raw pci.PciDevice, 64)
+    }
+    $limit := count
+    if limit > 64 {
+        limit = 64
+    }
+    for i in 0:limit {
+        d := devs[i]
+        if d.class_code == u8(NVME_PCI_CLASS) && d.subclass == u8(NVME_PCI_SUBCLASS) && d.prog_if == u8(NVME_PCI_PROG_IF) {
+            unsafe {
+                *out = d
+            }
+            << true
+        }
+    }
+    << false
+}
+
+fn nvme_map_mmio(bar0_phys u64, span u64) bool {
+    pml4 := vmm_kernel_pml4()
+    if pml4 == u64(0) {
+        << false
+    }
+    flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_PCD | VMM_PAGE_PWT) | vmm_nx_bit()
+    base := bar0_phys - (bar0_phys & u64(0xFFF))
+    $off := u64(0)
+    while off < span {
+        pa := base + off
+        if !vmm_map_page(pml4, pa, pa, flags) {
+            << false
+        }
+        off += u64(4096)
+    }
+    << true
+}
+
+pub fn nvme_init() bool {
+    unsafe {
+        if nvme_state.ready != u64(0) {
+            << true
+        }
+    }
+
+    $pdev := nvme_empty_pci_dev()
+    $found := false
+    unsafe {
+        found = nvme_find_controller(($&pdev) as *raw pci.PciDevice)
+    }
+    if !found {
+        serial_puts("[NVME] FAIL: PCIe NVMe controller (01:08:02) not found\n")
+        << false
+    }
+
+    if (pdev.bar0 & u32(1)) != u32(0) {
+        serial_puts("[NVME] FAIL: BAR0 is I/O space\n")
+        << false
+    }
+
+    bar0_phys := pci.pci_bar_addr64(pdev.bar0, pdev.bar1)
+    if bar0_phys == u64(0) || (bar0_phys & u64(0xFFF)) != u64(0) {
+        serial_puts("[NVME] FAIL: invalid BAR0 address\n")
+        << false
+    }
+
+    if !nvme_map_mmio(bar0_phys, u64(16384)) {
+        serial_puts("[NVME] FAIL: BAR0 MMIO map failed\n")
+        << false
+    }
+
+    // Enable Memory Space + Bus Master and set Interrupt Disable (bit 10) for polled CQs
+    cmd := pci.pci_read16(pdev.bus, pdev.dev, pdev.func, u8(pci.PCI_CMD_OFFSET))
+    pci.pci_write16(
+        pdev.bus, pdev.dev, pdev.func, u8(pci.PCI_CMD_OFFSET),
+        cmd | u16(pci.PCI_CMD_MEM_SPACE | pci.PCI_CMD_BUS_MASTER | 0x0400)
+    )
+
+    cap := nvme_read64(bar0_phys, u64(NVME_REG_CAP))
+    mqes := int(cap & u64(0xFFFF)) + 1
+    dstrd := u32((cap >> u64(32)) & u64(0xF))
+    mpsmin := int((cap >> u64(48)) & u64(0xF))
+    if mpsmin > 0 {
+        serial_puts("[NVME] FAIL: controller MPSMIN > 0 unsupported\n")
+        << false
+    }
+
+    $q_depth := NVME_Q_DEPTH
+    if mqes < q_depth {
+        q_depth = mqes
+    }
+    if q_depth < 2 {
+        serial_puts("[NVME] FAIL: MQES too small\n")
+        << false
+    }
+
+    // Ensure doorbell pages for QID 0 and QID 1 are mapped if dstrd > 0
+    needed_span := u64(NVME_DB_BASE) + u64(4) * (u64(4) << u64(dstrd))
+    if needed_span > u64(16384) {
+        aligned_span := ((needed_span + u64(4095)) / u64(4096)) * u64(4096)
+        if !nvme_map_mmio(bar0_phys, aligned_span) {
+            serial_puts("[NVME] FAIL: extended doorbell MMIO map failed\n")
+            << false
+        }
+    }
+
+    // Disable controller (CC.EN = 0) and wait for CSTS.RDY == 0
+    cc_cur := mmio.read32(bar0_phys, u64(NVME_REG_CC))
+    if (cc_cur & u32(1)) != u32(0) {
+        mmio.write32(bar0_phys, u64(NVME_REG_CC), cc_cur ^ u32(1))
+    }
+    if !nvme_wait_ready(bar0_phys, false) {
+        serial_puts("[NVME] FAIL: timeout waiting for CSTS.RDY == 0\n")
+        << false
+    }
+
+    $dma_phys := u64(0)
+    unsafe {
+        dma_phys = nvme_state.dma_base
+    }
+    if dma_phys == u64(0) {
+        dma_phys = pmm_alloc_contiguous(NVME_DMA_PAGES)
+        if dma_phys == u64(0) {
+            serial_puts("[NVME] FAIL: out of contiguous DMA pages\n")
+            << false
+        }
+    } else {
+        mem.memset(dma_phys as *raw u8, u8(0), NVME_DMA_PAGES * 4096)
+    }
+
+    asq_pa := dma_phys
+    acq_pa := dma_phys + u64(4096)
+    iosq_pa := dma_phys + u64(2 * 4096)
+    iocq_pa := dma_phys + u64(3 * 4096)
+    bounce_pa := dma_phys + u64(4 * 4096)
+
+    // Program Admin Queue Attributes and base addresses
+    aqa := (u32(q_depth - 1) << u32(16)) | u32(q_depth - 1)
+    mmio.write32(bar0_phys, u64(NVME_REG_AQA), aqa)
+    nvme_write64(bar0_phys, u64(NVME_REG_ASQ), asq_pa)
+    nvme_write64(bar0_phys, u64(NVME_REG_ACQ), acq_pa)
+    mmio.write32(bar0_phys, u64(NVME_REG_INTMS), u32(0xFFFFFFFF))
+
+    // Enable controller: IOSQES=6 (64B), IOCQES=4 (16B), MPS=0 (4K), CSS=0, EN=1
+    cc_enable := u32((6 << 16) | (4 << 20) | 1)
+    mmio.write32(bar0_phys, u64(NVME_REG_CC), cc_enable)
+    if !nvme_wait_ready(bar0_phys, true) {
+        if nvme_state_dma_unowned(dma_phys) {
+            pmm_free_contiguous(dma_phys, NVME_DMA_PAGES)
+        }
+        serial_puts("[NVME] FAIL: timeout waiting for CSTS.RDY == 1\n")
+        << false
+    }
+
+    $admin_q := nvme_queue_init(asq_pa, acq_pa, u16(0), u16(q_depth), dstrd)
+
+    // 1. Identify Controller (CNS=1)
+    mem.memset(bounce_pa as *raw u8, u8(0), 4096)
+    $id_ctrl := nvme_empty_sqe()
+    id_ctrl.cdw0 = u32(NVME_ADMIN_IDENTIFY)
+    id_ctrl.prp1 = bounce_pa
+    id_ctrl.cdw10 = u32(1)
+    $ok := false
+    unsafe {
+        ok = nvme_submit_and_wait(bar0_phys, (&admin_q) as *raw NvmeQueue, (&id_ctrl) as *raw NvmeSqe)
+    }
+    if !ok {
+        if nvme_state_dma_unowned(dma_phys) {
+            pmm_free_contiguous(dma_phys, NVME_DMA_PAGES)
+        }
+        serial_puts("[NVME] FAIL: Identify Controller failed\n")
+        << false
+    }
+
+    // 2. Identify Namespace 1 (CNS=0, NSID=1)
+    mem.memset(bounce_pa as *raw u8, u8(0), 4096)
+    $id_ns := nvme_empty_sqe()
+    id_ns.cdw0 = u32(NVME_ADMIN_IDENTIFY)
+    id_ns.nsid = u32(1)
+    id_ns.prp1 = bounce_pa
+    id_ns.cdw10 = u32(0)
+    unsafe {
+        ok = nvme_submit_and_wait(bar0_phys, (&admin_q) as *raw NvmeQueue, (&id_ns) as *raw NvmeSqe)
+    }
+    if !ok {
+        if nvme_state_dma_unowned(dma_phys) {
+            pmm_free_contiguous(dma_phys, NVME_DMA_PAGES)
+        }
+        serial_puts("[NVME] FAIL: Identify Namespace 1 failed\n")
+        << false
+    }
+
+    $nsze := u64(0)
+    $block_size := u32(0)
+    unsafe {
+        nsze = *(bounce_pa as *raw u64)
+        flbas := *((bounce_pa + u64(26)) as *raw u8)
+        lba_fmt_idx := int(flbas) & 0x0F
+        lbaf := *((bounce_pa + u64(128 + lba_fmt_idx * 4)) as *raw u32)
+        lbads := int((lbaf >> u32(16)) & u32(0xFF))
+        if lbads >= 9 && lbads <= 12 {
+            block_size = u32(1) << u32(lbads)
+        }
+    }
+    if nsze == u64(0) || block_size != u32(512) {
+        if nvme_state_dma_unowned(dma_phys) {
+            pmm_free_contiguous(dma_phys, NVME_DMA_PAGES)
+        }
+        serial_puts("[NVME] FAIL: unexpected NS1 geometry\n")
+        << false
+    }
+
+    // 3. Create I/O Completion Queue (QID=1, PC=1)
+    $create_cq := nvme_empty_sqe()
+    create_cq.cdw0 = u32(NVME_ADMIN_CREATE_IOCQ)
+    create_cq.prp1 = iocq_pa
+    create_cq.cdw10 = (u32(q_depth - 1) << u32(16)) | u32(1)
+    create_cq.cdw11 = u32(1)
+    unsafe {
+        ok = nvme_submit_and_wait(bar0_phys, (&admin_q) as *raw NvmeQueue, (&create_cq) as *raw NvmeSqe)
+    }
+    if !ok {
+        if nvme_state_dma_unowned(dma_phys) {
+            pmm_free_contiguous(dma_phys, NVME_DMA_PAGES)
+        }
+        serial_puts("[NVME] FAIL: Create IOCQ failed\n")
+        << false
+    }
+
+    // 4. Create I/O Submission Queue (QID=1, CQID=1, PC=1)
+    $create_sq := nvme_empty_sqe()
+    create_sq.cdw0 = u32(NVME_ADMIN_CREATE_IOSQ)
+    create_sq.prp1 = iosq_pa
+    create_sq.cdw10 = (u32(q_depth - 1) << u32(16)) | u32(1)
+    create_sq.cdw11 = (u32(1) << u32(16)) | u32(1)
+    unsafe {
+        ok = nvme_submit_and_wait(bar0_phys, (&admin_q) as *raw NvmeQueue, (&create_sq) as *raw NvmeSqe)
+    }
+    if !ok {
+        if nvme_state_dma_unowned(dma_phys) {
+            pmm_free_contiguous(dma_phys, NVME_DMA_PAGES)
+        }
+        serial_puts("[NVME] FAIL: Create IOSQ failed\n")
+        << false
+    }
+
+    io_q := nvme_queue_init(iosq_pa, iocq_pa, u16(1), u16(q_depth), dstrd)
+    unsafe {
+        nvme_state = NvmeState{
+            ready: u64(1),
+            bar0: bar0_phys,
+            dma_base: dma_phys,
+            bounce_buf: bounce_pa,
+            dstrd: dstrd,
+            block_size: block_size,
+            nsze: nsze,
+            admin_q: admin_q,
+            io_q: io_q,
+            lock: sync.irq_spinlock_new()
+        }
+    }
+    << true
+}
+
+fn nvme_state_dma_unowned(dma_phys u64) bool {
+    unsafe {
+        << nvme_state.dma_base != dma_phys
+    }
+}
+
+pub fn nvme_capacity_sectors() u64 {
+    unsafe {
+        if nvme_state.ready == u64(0) {
+            << u64(0)
+        }
+        << nvme_state.nsze
+    }
+}
+
+pub fn nvme_block_size() u32 {
+    unsafe {
+        if nvme_state.ready == u64(0) {
+            << u32(0)
+        }
+        << nvme_state.block_size
+    }
+}
+
+fn nvme_rw_sector(is_write bool, lba u64, buf *raw u8) bool {
+    if (buf as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        if nvme_state.ready == u64(0) || lba >= nvme_state.nsze {
+            << false
+        }
+        guard := nvme_state.lock.acquire()
+        bounce := nvme_state.bounce_buf as *raw u8
+        if is_write {
+            mem.memcpy(bounce, buf, 512)
+        }
+        $cmd := nvme_empty_sqe()
+        if is_write {
+            cmd.cdw0 = u32(NVME_IO_WRITE)
+        } else {
+            cmd.cdw0 = u32(NVME_IO_READ)
+        }
+        cmd.nsid = u32(1)
+        cmd.prp1 = nvme_state.bounce_buf
+        cmd.cdw10 = u32(lba & u64(0xFFFFFFFF))
+        cmd.cdw11 = u32(lba >> u64(32))
+        cmd.cdw12 = u32(0) // 1 logical block (NLB is 0-based)
+        ok := nvme_submit_and_wait(nvme_state.bar0, (&nvme_state.io_q) as *raw NvmeQueue, (&cmd) as *raw NvmeSqe)
+        if ok && !is_write {
+            arch.rmb()
+            mem.memcpy(buf, bounce, 512)
+        }
+        << ok
+    }
+}
+
+pub fn nvme_read_sector(lba u64, buf *raw u8) bool {
+    << nvme_rw_sector(false, lba, buf)
+}
+
+pub fn nvme_write_sector(lba u64, buf *raw u8) bool {
+    << nvme_rw_sector(true, lba, buf)
+}
+
+fn nvme_read_u8(buf *raw u8, off int) u8 {
+    unsafe {
+        << *(((buf as usize) + usize(off)) as *raw u8)
+    }
+}
+
+fn nvme_read_u16_le(buf *raw u8, off int) u16 {
+    b0 := u16(nvme_read_u8(buf, off))
+    b1 := u16(nvme_read_u8(buf, off + 1))
+    << b0 | (b1 << u16(8))
+}
+
+fn nvme_read_u32_le(buf *raw u8, off int) u32 {
+    b0 := u32(nvme_read_u8(buf, off))
+    b1 := u32(nvme_read_u8(buf, off + 1))
+    b2 := u32(nvme_read_u8(buf, off + 2))
+    b3 := u32(nvme_read_u8(buf, off + 3))
+    << b0 | (b1 << u32(8)) | (b2 << u32(16)) | (b3 << u32(24))
+}
+
+fn nvme_read_u64_le(buf *raw u8, off int) u64 {
+    lo := u64(nvme_read_u32_le(buf, off))
+    hi := u64(nvme_read_u32_le(buf, off + 4))
+    << lo | (hi << u64(32))
+}
+
+fn nvme_crc32_ieee_update(crc_init u32, ptr *raw u8, len usize) u32 {
+    $crc := crc_init ^ u32(0xFFFFFFFF)
+    $i := usize(0)
+    unsafe {
+        while i < len {
+            b := u32(*(((ptr as usize) + i) as *raw u8))
+            crc = crc ^ b
+            $bit := 0
+            while bit < 8 {
+                if (crc & u32(1)) != u32(0) {
+                    crc = (crc >> u32(1)) ^ u32(0xEDB88320)
+                } else {
+                    crc = crc >> u32(1)
+                }
+                bit += 1
+            }
+            i += usize(1)
+        }
+    }
+    << crc ^ u32(0xFFFFFFFF)
+}
+
+fn nvme_buf_matches_str(buf *raw u8, off int, s string) bool {
+    for i in 0:s.len {
+        if int(nvme_read_u8(buf, off + i)) != (s[i] & 255) {
+            << false
+        }
+    }
+    << true
+}
+
+fn nvme_check_basic_data_guid(buf *raw u8, off int) bool {
+    // Basic Data GUID: EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 (GPT mixed-endian)
+    << nvme_read_u32_le(buf, off) == u32(0xEBD0A0A2) &&
+       nvme_read_u16_le(buf, off + 4) == u16(0xB9E5) &&
+       nvme_read_u16_le(buf, off + 6) == u16(0x4433) &&
+       nvme_read_u8(buf, off + 8) == u8(0x87) &&
+       nvme_read_u8(buf, off + 9) == u8(0xC0) &&
+       nvme_read_u8(buf, off + 10) == u8(0x68) &&
+       nvme_read_u8(buf, off + 11) == u8(0xB6) &&
+       nvme_read_u8(buf, off + 12) == u8(0xB7) &&
+       nvme_read_u8(buf, off + 13) == u8(0x26) &&
+       nvme_read_u8(buf, off + 14) == u8(0x99) &&
+       nvme_read_u8(buf, off + 15) == u8(0xC7)
+}
+
+fn nvme_run_fat32_checks(page u64) bool {
+    sec_buf := page as *raw u8
+    scratch_buf := (page + u64(512)) as *raw u8
+    verify_buf := (page + u64(1024)) as *raw u8
+    orig_buf := (page + u64(1536)) as *raw u8
+
+    // 1. Verify controller geometry
+    if nvme_capacity_sectors() != u64(4096) || nvme_block_size() != u32(512) {
+        serial_puts("[NVME-FAT32] FAIL: unexpected capacity/block_size\n")
+        << false
+    }
+
+    // 2. Read LBA 0: Protective MBR
+    if !nvme_read_sector(u64(0), sec_buf) {
+        serial_puts("[NVME-FAT32] FAIL: read LBA 0\n")
+        << false
+    }
+    if nvme_read_u16_le(sec_buf, 510) != u16(MBR_SIG) || nvme_read_u8(sec_buf, 450) != u8(MBR_TYPE_GPT) {
+        serial_puts("[NVME-FAT32] FAIL: invalid Protective MBR\n")
+        << false
+    }
+
+    // 3. Read LBA 1: GPT Header & verify CRC32
+    if !nvme_read_sector(u64(1), sec_buf) {
+        serial_puts("[NVME-FAT32] FAIL: read LBA 1 (GPT header)\n")
+        << false
+    }
+    if !nvme_buf_matches_str(sec_buf, 0, "EFI PART") {
+        serial_puts("[NVME-FAT32] FAIL: missing EFI PART signature\n")
+        << false
+    }
+    rev := nvme_read_u32_le(sec_buf, 8)
+    hdr_size := nvme_read_u32_le(sec_buf, 12)
+    hdr_crc32 := nvme_read_u32_le(sec_buf, 16)
+    part_entry_lba := nvme_read_u64_le(sec_buf, 72)
+    num_entries := nvme_read_u32_le(sec_buf, 80)
+    entry_size := nvme_read_u32_le(sec_buf, 84)
+    entries_crc32 := nvme_read_u32_le(sec_buf, 88)
+    if rev != u32(GPT_REV_1_0) || hdr_size != u32(GPT_HDR_SIZE) ||
+       part_entry_lba != u64(2) || num_entries != u32(GPT_NUM_ENTRIES) || entry_size != u32(GPT_ENTRY_SIZE) {
+        serial_puts("[NVME-FAT32] FAIL: invalid GPT header fields\n")
+        << false
+    }
+    unsafe {
+        // Zero header CRC32 field [16..20) before computing CRC32 over 92 bytes
+        *(((sec_buf as usize) + usize(16)) as *raw u32) = u32(0)
+    }
+    computed_hdr_crc := nvme_crc32_ieee_update(u32(0), sec_buf, usize(GPT_HDR_SIZE))
+    if computed_hdr_crc != hdr_crc32 {
+        serial_puts("[NVME-FAT32] FAIL: GPT header CRC32 mismatch\n")
+        << false
+    }
+
+    // Read LBA 2..33: verify partition array CRC32 and extract Partition 0
+    $arr_crc := u32(0)
+    $part_start_lba := u64(0)
+    $part_last_lba := u64(0)
+    $guid_ok := false
+    array_sectors := (int(num_entries) * int(entry_size)) / 512
+    for s in 0:array_sectors {
+        if !nvme_read_sector(part_entry_lba + u64(s), sec_buf) {
+            serial_puts("[NVME-FAT32] FAIL: read GPT partition array sector\n")
+            << false
+        }
+        arr_crc = nvme_crc32_ieee_update(arr_crc, sec_buf, usize(512))
+        if s == 0 {
+            guid_ok = nvme_check_basic_data_guid(sec_buf, 0)
+            part_start_lba = nvme_read_u64_le(sec_buf, 32)
+            part_last_lba = nvme_read_u64_le(sec_buf, 40)
+        }
+    }
+    if arr_crc != entries_crc32 || !guid_ok || part_start_lba != u64(64) || part_last_lba != u64(4000) {
+        serial_puts("[NVME-FAT32] FAIL: GPT partition array CRC32 or Partition 0 mismatch\n")
+        << false
+    }
+
+    // 4. Read LBA 64: FAT32 BPB
+    if !nvme_read_sector(part_start_lba, sec_buf) {
+        serial_puts("[NVME-FAT32] FAIL: read FAT32 BPB\n")
+        << false
+    }
+    bytes_per_sec := nvme_read_u16_le(sec_buf, 11)
+    sec_per_clus := nvme_read_u8(sec_buf, 13)
+    reserved_secs := nvme_read_u16_le(sec_buf, 14)
+    num_fats := nvme_read_u8(sec_buf, 16)
+    fat_size_32 := nvme_read_u32_le(sec_buf, 36)
+    root_cluster := nvme_read_u32_le(sec_buf, 44)
+    if nvme_read_u16_le(sec_buf, 510) != u16(MBR_SIG) ||
+       bytes_per_sec != u16(512) || sec_per_clus != u8(1) ||
+       reserved_secs != u16(32) || num_fats != u8(2) ||
+       fat_size_32 != u32(32) || root_cluster != u32(2) {
+        serial_puts("[NVME-FAT32] FAIL: invalid FAT32 BPB\n")
+        << false
+    }
+
+    fat_start := part_start_lba + u64(reserved_secs)
+    data_start := fat_start + u64(num_fats) * u64(fat_size_32)
+
+    // 5. Read Cluster 2 root directory and locate HELLO.TXT
+    root_lba := data_start + u64(root_cluster - u32(2)) * u64(sec_per_clus)
+    if !nvme_read_sector(root_lba, sec_buf) {
+        serial_puts("[NVME-FAT32] FAIL: read FAT32 root directory\n")
+        << false
+    }
+    $found_file := false
+    $first_cluster := u32(0)
+    $file_size := u32(0)
+    for idx in 0:16 {
+        off := idx * 32
+        first_ch := nvme_read_u8(sec_buf, off)
+        if first_ch == u8(0) {
+            <-
+        }
+        if first_ch == u8(0xE5) {
+            ->
+        }
+        if nvme_buf_matches_str(sec_buf, off, "HELLO   TXT") {
+            clus_hi := u32(nvme_read_u16_le(sec_buf, off + 20))
+            clus_lo := u32(nvme_read_u16_le(sec_buf, off + 26))
+            first_cluster = (clus_hi << u32(16)) | clus_lo
+            file_size = nvme_read_u32_le(sec_buf, off + 28)
+            found_file = true
+            <-
+        }
+    }
+    if !found_file || first_cluster != u32(3) || file_size != u32(600) {
+        serial_puts("[NVME-FAT32] FAIL: HELLO.TXT directory entry mismatch\n")
+        << false
+    }
+
+    // 6. Follow 2-cluster FAT chain (Cluster 3 -> Cluster 4 -> EOC) and verify payload
+    c3_lba := data_start + u64(first_cluster - u32(2)) * u64(sec_per_clus)
+    if !nvme_read_sector(c3_lba, scratch_buf) {
+        serial_puts("[NVME-FAT32] FAIL: read cluster 3\n")
+        << false
+    }
+    if !nvme_buf_matches_str(scratch_buf, 0, "XU-OS-NVME-FAT32-OK\n") {
+        serial_puts("[NVME-FAT32] FAIL: HELLO.TXT header mismatch\n")
+        << false
+    }
+    for i in 20:512 {
+        if nvme_read_u8(scratch_buf, i) != u8(65) {
+            serial_puts("[NVME-FAT32] FAIL: cluster 3 body mismatch\n")
+            << false
+        }
+    }
+
+    // Consult FAT1 for cluster 3 -> next cluster 4
+    fat_sec_c3 := fat_start + u64((int(first_cluster) * 4) / 512)
+    fat_off_c3 := (int(first_cluster) * 4) % 512
+    if !nvme_read_sector(fat_sec_c3, sec_buf) {
+        serial_puts("[NVME-FAT32] FAIL: read FAT1 for cluster 3\n")
+        << false
+    }
+    next_clus := nvme_read_u32_le(sec_buf, fat_off_c3) & u32(0x0FFFFFFF)
+    if next_clus != u32(4) {
+        serial_puts("[NVME-FAT32] FAIL: FAT chain cluster 3 != 4\n")
+        << false
+    }
+
+    // Read Cluster 4 and verify EOC + tail payload
+    c4_lba := data_start + u64(next_clus - u32(2)) * u64(sec_per_clus)
+    if !nvme_read_sector(c4_lba, verify_buf) {
+        serial_puts("[NVME-FAT32] FAIL: read cluster 4\n")
+        << false
+    }
+    fat_sec_c4 := fat_start + u64((int(next_clus) * 4) / 512)
+    fat_off_c4 := (int(next_clus) * 4) % 512
+    if !nvme_read_sector(fat_sec_c4, sec_buf) {
+        serial_puts("[NVME-FAT32] FAIL: read FAT1 for cluster 4\n")
+        << false
+    }
+    eoc_val := nvme_read_u32_le(sec_buf, fat_off_c4) & u32(0x0FFFFFFF)
+    if eoc_val < u32(FAT32_EOC_MIN) {
+        serial_puts("[NVME-FAT32] FAIL: cluster 4 not EOC\n")
+        << false
+    }
+    for i in 0:71 {
+        if nvme_read_u8(verify_buf, i) != u8(65) {
+            serial_puts("[NVME-FAT32] FAIL: cluster 4 body mismatch\n")
+            << false
+        }
+    }
+    if !nvme_buf_matches_str(verify_buf, 71, "CLUSTER2-TAIL-OK\n") {
+        serial_puts("[NVME-FAT32] FAIL: HELLO.TXT tail mismatch\n")
+        << false
+    }
+
+    // 7. Scratch sector LBA 3900 read/write/verify/restore test
+    scratch_lba := u64(3900)
+    if !nvme_read_sector(scratch_lba, orig_buf) {
+        serial_puts("[NVME-FAT32] FAIL: read scratch LBA 3900\n")
+        << false
+    }
+    for i in 0:512 {
+        unsafe {
+            p := ((scratch_buf as usize) + usize(i)) as *raw u8
+            *p = u8((i * 13 + 0x5A) & 0xFF)
+        }
+    }
+    if !nvme_write_sector(scratch_lba, scratch_buf) {
+        serial_puts("[NVME-FAT32] FAIL: write scratch LBA 3900\n")
+        << false
+    }
+    mem.memset(verify_buf, u8(0), 512)
+    if !nvme_read_sector(scratch_lba, verify_buf) || mem.memcmp(scratch_buf, verify_buf, 512) != 0 {
+        nvme_write_sector(scratch_lba, orig_buf)
+        serial_puts("[NVME-FAT32] FAIL: verify scratch LBA 3900\n")
+        << false
+    }
+    if !nvme_write_sector(scratch_lba, orig_buf) {
+        serial_puts("[NVME-FAT32] FAIL: restore scratch LBA 3900\n")
+        << false
+    }
+
+    serial_puts("[NVME-FAT32] blocks=4096 gpt=OK fat32=OK file=HELLO.TXT clusters=2 rw=OK\n")
+    << true
+}
+
+pub fn nvme_fat32_self_test() bool {
+    if !nvme_init() {
+        << false
+    }
+    page := pmm_alloc_frame()
+    if page == u64(0) {
+        serial_puts("[NVME-FAT32] FAIL: out of frames\n")
+        << false
+    }
+    ok := nvme_run_fat32_checks(page)
+    pmm_free_frame(page)
+    << ok
+}

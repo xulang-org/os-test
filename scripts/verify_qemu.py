@@ -10,7 +10,7 @@ import time
 
 
 class QemuSession:
-    def __init__(self, kernel_path: str, disk_path: str, timeout: float = 15.0):
+    def __init__(self, kernel_path: str, disk_path: str, nvme_path: str, timeout: float = 15.0):
         self.timeout = timeout
         self.proc = subprocess.Popen(
             [
@@ -27,8 +27,12 @@ class QemuSession:
                 f"file={disk_path},if=none,format=raw,id=hd0",
                 "-device",
                 "virtio-blk-pci,drive=hd0",
+                "-drive",
+                f"file={nvme_path},if=none,format=raw,id=nvme0",
+                "-device",
+                "nvme,serial=xuos0,drive=nvme0",
                 "-netdev",
-                "user,id=n0",
+                "user,id=n0,guestfwd=tcp:10.0.2.100:8080-cmd:/bin/cat",
                 "-device",
                 "virtio-net-pci,netdev=n0",
                 "-serial",
@@ -120,7 +124,9 @@ def main() -> int:
     desktop_macos = os.path.join(build_dir, "desktop_macos")
     font_ttf = os.path.join(root_dir, "assets", "font.ttf")
     disk = os.path.join(build_dir, "disk.img")
+    nvme_img = os.path.join(build_dir, "nvme.img")
     mkdisk = os.path.join(root_dir, "scripts", "mkdisk.py")
+    mkfat32 = os.path.join(root_dir, "scripts", "mkfat32.py")
     for p in (kernel, hello_elf, fault_elf, linux_app, macos_app, desktop_linux, desktop_macos, font_ttf):
         if not os.path.exists(p):
             print(f"Required build artifact not found: {p}", file=sys.stderr)
@@ -140,8 +146,9 @@ def main() -> int:
             f"/etc/font.ttf={font_ttf}",
         ]
     )
+    subprocess.check_call([sys.executable, mkfat32, nvme_img])
 
-    sess = QemuSession(kernel, disk, timeout=45.0)
+    sess = QemuSession(kernel, disk, nvme_img, timeout=45.0)
     try:
         boot_out = sess.read_until("xu-os> ")
         must_contain(boot_out, "Xu OS Test Kernel (x86_64 Long Mode, Freestanding)", "boot")
@@ -174,10 +181,14 @@ def main() -> int:
         must_contain(out_help, "dhcptest", "help")
         must_contain(out_help, "fscrctest", "help")
         must_contain(out_help, "ipctest", "help")
+        must_contain(out_help, "cowtest", "help")
+        must_contain(out_help, "tcptest", "help")
+        must_contain(out_help, "nvmetest", "help")
+        must_contain(out_help, "isttest", "help")
 
         out_self = sess.send_cmd("selftest")
-        must_contain(out_self, "[PASS] 30/30", "selftest")
-        must_contain(out_self, "[SELFTEST] ALL 30 CHECKS PASSED", "selftest")
+        must_contain(out_self, "[PASS] 34/34", "selftest")
+        must_contain(out_self, "[SELFTEST] ALL 34 CHECKS PASSED", "selftest")
 
         out_info = sess.send_cmd("info")
         must_contain(out_info, "CPU Vendor     :", "info")
@@ -328,6 +339,23 @@ def main() -> int:
         must_contain(out_ipc, "[IPC] cpus=2 pipe_bytes=2048 msgs=256 sem_ops=256 checksum=OK", "ipctest")
         must_contain(out_ipc, "[IPC] PASS", "ipctest")
 
+        out_cow = sess.send_cmd("cowtest")
+        must_contain(out_cow, "[COW] refcnt=2->1 split=OK sole_upgrade=OK faults=2 OK", "cowtest")
+        must_contain(out_cow, "[COW] PASS", "cowtest")
+
+        out_tcp = sess.send_cmd("tcptest")
+        must_contain(out_tcp, "[TCP] peer=10.0.2.100:8080 handshake=OK echo=22B fin=OK", "tcptest")
+        must_contain(out_tcp, "[TCP] PASS", "tcptest")
+
+        out_nvme = sess.send_cmd("nvmetest")
+        must_contain(out_nvme, "[NVME-FAT32] blocks=4096 gpt=OK fat32=OK file=HELLO.TXT clusters=2 rw=OK", "nvmetest")
+        must_contain(out_nvme, "[NVME-FAT32] PASS", "nvmetest")
+
+        out_ist = sess.send_cmd("isttest")
+        must_contain(out_ist, "[IST-GUARD] tss_ist1=0x", "isttest")
+        must_contain(out_ist, "df_ist=1 nmi_ist=1 guard_page=OK", "isttest")
+        must_contain(out_ist, "[IST-GUARD] PASS", "isttest")
+
         out_spawn = sess.send_cmd("spawn")
         must_contain(out_spawn, "[SCHED] Spawned dyn_worker tid=", "spawn")
 
@@ -358,7 +386,7 @@ def main() -> int:
             raise AssertionError(f"[xufs] Expected /tmp/persist.txt == b'XUFS-PERSIST-OK', got {persisted!r}")
 
         print(sess.full_log)
-        print("VERIFICATION PASSED: All 30 kernel subsystems (incl. Kernel W^X+SMEP+SMAP, Dual-Core SMP Scheduler & Pipe IPC, Real MSI-X IRQ, VirtIO-Net ARP/ICMP/DHCPv4, XuFS CRC32C/Unlink, Static-PIE RELRO, Mach-O __DATA_CONST, and User TLS) verified in QEMU!")
+        print("VERIFICATION PASSED: All 34 kernel subsystems (incl. Kernel W^X+SMEP+SMAP, CoW #PF Refcount, TSS IST1+Guard Page, Dual-Core SMP Scheduler & Pipe IPC, Real MSI-X IRQ, VirtIO-Net ARP/ICMP/DHCPv4/TCP, PCIe NVMe+GPT+FAT32, XuFS CRC32C/Unlink, Static-PIE RELRO, Mach-O __DATA_CONST, and User TLS) verified in QEMU!")
         return 0
     finally:
         sess.close()

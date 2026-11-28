@@ -7,7 +7,7 @@ $freestanding
 
 const SHELL_BUF_CAP = 120
 const SHELL_RING_CAP = 256
-const NUM_SHELL_CMDS = 39
+const NUM_SHELL_CMDS = 43
 
 @repr("C")
 pub struct ShellState {
@@ -468,17 +468,49 @@ fn cmd_selftest(coop_ok bool) {
 
     // 30. Dual-Core Kernel Pipe + Counting Semaphore IPC (AP -> BSP)
     if ipc_pipe_self_test() {
-        serial_puts("[PASS] 30/30 Dual-Core Kernel Pipe + Counting Semaphore IPC\n")
+        serial_puts("[PASS] 30/34 Dual-Core Kernel Pipe + Counting Semaphore IPC\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 30/30 Dual-Core Kernel Pipe + Counting Semaphore IPC\n")
+        serial_puts("[FAIL] 30/34 Dual-Core Kernel Pipe + Counting Semaphore IPC\n")
     }
 
-    if passed == 30 {
-        serial_puts("[SELFTEST] ALL 30 CHECKS PASSED\n")
+    // 31. Copy-on-Write #PF Page Refcount & Split
+    if vmm_cow_self_test() {
+        serial_puts("[PASS] 31/34 Copy-on-Write #PF Page Refcount & Split\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 31/34 Copy-on-Write #PF Page Refcount & Split\n")
+    }
+
+    // 32. Live TCPv4 3-Way Handshake, Echo & Teardown (QEMU SLIRP)
+    if net_tcp_self_test() {
+        serial_puts("[PASS] 32/34 Live TCPv4 Handshake, Echo & Teardown\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 32/34 Live TCPv4 Handshake, Echo & Teardown\n")
+    }
+
+    // 33. PCIe NVMe Controller + GPT CRC32 + FAT32 Multi-Cluster Reader
+    if nvme_fat32_self_test() {
+        serial_puts("[PASS] 33/34 PCIe NVMe + GPT CRC32 + FAT32 Multi-Cluster\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 33/34 PCIe NVMe + GPT CRC32 + FAT32 Multi-Cluster\n")
+    }
+
+    // 34. TSS IST1 Dedicated #DF/#NMI Stack & Kernel Guard Page
+    if vmm_ist_guard_self_test() {
+        serial_puts("[PASS] 34/34 TSS IST1 #DF/#NMI Stack & Kernel Guard Page\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 34/34 TSS IST1 #DF/#NMI Stack & Kernel Guard Page\n")
+    }
+
+    if passed == 34 {
+        serial_puts("[SELFTEST] ALL 34 CHECKS PASSED\n")
     } else {
         serial_puts("[SELFTEST] FAILED: ")
-        serial_put_dec(30 - passed)
+        serial_put_dec(34 - passed)
         serial_puts(" checks failed\n")
     }
     gui_force_redraw()
@@ -771,6 +803,38 @@ fn cmd_ipctest_h(coop_ok bool) {
     }
 }
 
+fn cmd_cowtest_h(coop_ok bool) {
+    if vmm_cow_self_test() {
+        serial_puts("[COW] PASS\n")
+    } else {
+        serial_puts("[COW] FAIL\n")
+    }
+}
+
+fn cmd_tcptest_h(coop_ok bool) {
+    if net_tcp_self_test() {
+        serial_puts("[TCP] PASS\n")
+    } else {
+        serial_puts("[TCP] FAIL\n")
+    }
+}
+
+fn cmd_nvmetest_h(coop_ok bool) {
+    if nvme_fat32_self_test() {
+        serial_puts("[NVME-FAT32] PASS\n")
+    } else {
+        serial_puts("[NVME-FAT32] FAIL\n")
+    }
+}
+
+fn cmd_isttest_h(coop_ok bool) {
+    if vmm_ist_guard_self_test() {
+        serial_puts("[IST-GUARD] PASS\n")
+    } else {
+        serial_puts("[IST-GUARD] FAIL\n")
+    }
+}
+
 fn cmd_poweroff_h(coop_ok bool) {
     serial_puts("[KERNEL] Powering off QEMU...\n")
     unsafe {
@@ -815,11 +879,15 @@ static shell_cmds [NUM_SHELL_CMDS]ShellCmd = [
     ShellCmd{name: "dhcptest",    desc: "Run live DHCPv4 client against QEMU SLIRP server",  handler: (cmd_dhcptest_h) as *raw u8},
     ShellCmd{name: "fscrctest",   desc: "Run XuFS CRC32C, truncate & unlink reclaim test", handler: (cmd_fscrctest_h) as *raw u8},
     ShellCmd{name: "ipctest",     desc: "Run dual-core Kernel Pipe + Semaphore IPC test",  handler: (cmd_ipctest_h) as *raw u8},
+    ShellCmd{name: "cowtest",     desc: "Run Copy-on-Write #PF page refcount & split test", handler: (cmd_cowtest_h) as *raw u8},
+    ShellCmd{name: "tcptest",     desc: "Run live TCPv4 handshake, echo & teardown test",  handler: (cmd_tcptest_h) as *raw u8},
+    ShellCmd{name: "nvmetest",    desc: "Run PCIe NVMe + GPT CRC32 + FAT32 read/write",   handler: (cmd_nvmetest_h) as *raw u8},
+    ShellCmd{name: "isttest",     desc: "Verify TSS IST1 #DF/#NMI stack & Guard Page",    handler: (cmd_isttest_h) as *raw u8},
     ShellCmd{name: "ui",          desc: "Launch #ui/widgets Ring 3 desktop (Linux ELF64)",   handler: (cmd_ui_h) as *raw u8},
     ShellCmd{name: "uimac",       desc: "Launch #ui/widgets Ring 3 desktop (macOS Mach-O)",  handler: (cmd_uimac_h) as *raw u8},
     ShellCmd{name: "clear",       desc: "Clear GUI terminal screen",                         handler: (cmd_clear_h) as *raw u8},
     ShellCmd{name: "spawn",       desc: "Spawn dynamic kernel worker task",                  handler: (cmd_spawn_h) as *raw u8},
-    ShellCmd{name: "selftest",    desc: "Run full 30-part OS verification suite",            handler: (cmd_selftest_h) as *raw u8},
+    ShellCmd{name: "selftest",    desc: "Run full 34-part OS verification suite",            handler: (cmd_selftest_h) as *raw u8},
     ShellCmd{name: "poweroff",  desc: "Cleanly shut down QEMU",                            handler: (cmd_poweroff_h) as *raw u8}
 ]
 

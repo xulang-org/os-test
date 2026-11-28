@@ -28,6 +28,7 @@ const NET_ETHERTYPE_ARP = 0x0806
 const NET_ARP_OP_REQ = 1
 const NET_ARP_OP_REPLY = 2
 const NET_IP_PROTO_ICMP = 1
+const NET_IP_PROTO_TCP = 6
 const NET_IP_PROTO_UDP = 17
 const NET_ICMP_ECHO_REPLY = 0
 const NET_ICMP_ECHO_REQ = 8
@@ -42,6 +43,14 @@ const NET_DHCP_DISCOVER = 1
 const NET_DHCP_OFFER = 2
 const NET_DHCP_REQUEST = 3
 const NET_DHCP_ACK = 5
+
+const TCP_FIN = 0x01
+const TCP_SYN = 0x02
+const TCP_RST = 0x04
+const TCP_PSH = 0x08
+const TCP_ACK = 0x10
+const NET_TCP_DST_IP = 0x0A000264
+const NET_TCP_DST_PORT = 8080
 
 @repr("C")
 struct NetState {
@@ -1278,6 +1287,389 @@ pub fn net_dhcp_self_test() bool {
         serial_puts(" dns=")
         net_put_ipv4(dns)
         serial_puts(" OK\n")
+    }
+    << true
+}
+
+static $g_tcp_gw_mac [6]u8
+static $g_tcp_gw_mac_valid u8
+static $g_tcp_port_seq u16
+
+@repr("C")
+struct TcpRxInfo {
+    pub flags u8
+    pub pad0 u8
+    pub src_port u16
+    pub seq u32
+    pub ack u32
+    pub payload_off int
+    pub payload_len int
+}
+
+fn net_tcp_checksum(src_ip u32, dst_ip u32, tcp_buf *raw u8, tcp_len int) u16 {
+    if (tcp_buf as usize) == usize(0) || tcp_len < 20 {
+        << u16(0)
+    }
+    $sum := ((src_ip >> u32(16)) & u32(0xFFFF)) + (src_ip & u32(0xFFFF))
+    sum += ((dst_ip >> u32(16)) & u32(0xFFFF)) + (dst_ip & u32(0xFFFF))
+    sum += u32(NET_IP_PROTO_TCP) + u32(tcp_len)
+    $i := 0
+    unsafe {
+        while i + 1 < tcp_len {
+            hi := u32(*(((tcp_buf as usize) + usize(i)) as *raw u8))
+            lo := u32(*(((tcp_buf as usize) + usize(i + 1)) as *raw u8))
+            sum += (hi << u32(8)) | lo
+            i += 2
+        }
+        if i < tcp_len {
+            hi := u32(*(((tcp_buf as usize) + usize(i)) as *raw u8))
+            sum += hi << u32(8)
+        }
+    }
+    while (sum >> u32(16)) != u32(0) {
+        sum = (sum & u32(0xFFFF)) + (sum >> u32(16))
+    }
+    << u16(u32(0xFFFF) ^ sum)
+}
+
+fn net_build_tcp_packet(pkt *raw u8, gw_mac *raw u8, src_ip u32, dst_ip u32,
+                        src_port u16, dst_port u16, seq u32, ack u32,
+                        flags u8, payload *raw u8, payload_len int, ip_id u16) int {
+    if (pkt as usize) == usize(0) || (gw_mac as usize) == usize(0) || payload_len < 0 {
+        << 0
+    }
+    if payload_len > 0 && (payload as usize) == usize(0) {
+        << 0
+    }
+    tcp_len := 20 + payload_len
+    ip_len := 20 + tcp_len
+    total_len := 14 + ip_len
+    if total_len > 1514 {
+        << 0
+    }
+    unsafe {
+        mem.memset(pkt, u8(0), total_len)
+        for i in 0:6 {
+            *(((pkt as usize) + usize(i)) as *raw u8) = *(((gw_mac as usize) + usize(i)) as *raw u8)
+            *(((pkt as usize) + usize(6 + i)) as *raw u8) = g_net_state.mac[i]
+        }
+        net_put_be16(pkt, 12, u16(NET_ETHERTYPE_IPV4))
+
+        *(((pkt as usize) + usize(14)) as *raw u8) = u8(0x45)
+        *(((pkt as usize) + usize(15)) as *raw u8) = u8(0x00)
+        net_put_be16(pkt, 16, u16(ip_len))
+        net_put_be16(pkt, 18, ip_id)
+        net_put_be16(pkt, 20, u16(0x4000))
+        *(((pkt as usize) + usize(22)) as *raw u8) = u8(64)
+        *(((pkt as usize) + usize(23)) as *raw u8) = u8(NET_IP_PROTO_TCP)
+        net_put_be16(pkt, 24, u16(0))
+        net_put_be32(pkt, 26, src_ip)
+        net_put_be32(pkt, 30, dst_ip)
+        ip_csum := net_checksum(((pkt as usize) + usize(14)) as *raw u8, 20)
+        net_put_be16(pkt, 24, ip_csum)
+
+        net_put_be16(pkt, 34, src_port)
+        net_put_be16(pkt, 36, dst_port)
+        net_put_be32(pkt, 38, seq)
+        net_put_be32(pkt, 42, ack)
+        *(((pkt as usize) + usize(46)) as *raw u8) = u8(0x50)
+        *(((pkt as usize) + usize(47)) as *raw u8) = flags
+        net_put_be16(pkt, 48, u16(32768))
+        net_put_be16(pkt, 50, u16(0))
+        net_put_be16(pkt, 52, u16(0))
+
+        if payload_len > 0 {
+            mem.memcpy(((pkt as usize) + usize(54)) as *raw u8, payload, payload_len)
+        }
+        tcp_csum := net_tcp_checksum(src_ip, dst_ip, ((pkt as usize) + usize(34)) as *raw u8, tcp_len)
+        net_put_be16(pkt, 50, tcp_csum)
+    }
+    << total_len
+}
+
+fn net_check_tcp_reply(pkt *raw u8, pkt_len int, src_ip u32, dst_ip u32,
+                       local_port u16, remote_port u16, out *raw TcpRxInfo) bool {
+    if (pkt as usize) == usize(0) || (out as usize) == usize(0) || pkt_len < 14 + 20 + 20 {
+        << false
+    }
+    if net_get_be16(pkt, 12) != u16(NET_ETHERTYPE_IPV4) {
+        << false
+    }
+    unsafe {
+        ver_ihl := *(((pkt as usize) + usize(14)) as *raw u8)
+        if (ver_ihl >> u8(4)) != u8(4) {
+            << false
+        }
+        ihl := int(ver_ihl & u8(0x0F)) * 4
+        ip_total_len := int(net_get_be16(pkt, 16))
+        if ihl < 20 || ip_total_len < ihl + 20 || 14 + ip_total_len > pkt_len {
+            << false
+        }
+        if *(((pkt as usize) + usize(23)) as *raw u8) != u8(NET_IP_PROTO_TCP) {
+            << false
+        }
+        if net_get_be32(pkt, 26) != dst_ip || net_get_be32(pkt, 30) != src_ip {
+            << false
+        }
+
+        tcp_off := 14 + ihl
+        tcp_len := ip_total_len - ihl
+        r_port := net_get_be16(pkt, tcp_off)
+        l_port := net_get_be16(pkt, tcp_off + 2)
+        if r_port != remote_port || l_port != local_port {
+            << false
+        }
+        if net_tcp_checksum(dst_ip, src_ip, ((pkt as usize) + usize(tcp_off)) as *raw u8, tcp_len) != u16(0) {
+            << false
+        }
+
+        data_off_byte := *(((pkt as usize) + usize(tcp_off + 12)) as *raw u8)
+        data_off := int((data_off_byte >> u8(4)) & u8(0x0F)) * 4
+        if data_off < 20 || data_off > tcp_len {
+            << false
+        }
+        flags := *(((pkt as usize) + usize(tcp_off + 13)) as *raw u8)
+        seq := net_get_be32(pkt, tcp_off + 4)
+        ack := net_get_be32(pkt, tcp_off + 8)
+
+        *out = TcpRxInfo{
+            flags: flags,
+            pad0: u8(0),
+            src_port: r_port,
+            seq: seq,
+            ack: ack,
+            payload_off: tcp_off + data_off,
+            payload_len: tcp_len - data_off
+        }
+    }
+    << true
+}
+
+fn net_tcp_resolve_gw_mac(tx_ptr *raw u8, rx_ptr *raw u8, gw_ptr *raw u8) bool {
+    unsafe {
+        if g_tcp_gw_mac_valid != u8(0) {
+            for i in 0:6 {
+                *(((gw_ptr as usize) + usize(i)) as *raw u8) = g_tcp_gw_mac[i]
+            }
+            << true
+        }
+        for _ in 0:3 {
+            net_build_arp_request(tx_ptr)
+            if !net_send_frame(tx_ptr, 42) {
+                << false
+            }
+            for _ in 0:500000 {
+                n := net_poll_rx_frame(rx_ptr, 1600)
+                if n > 0 && net_check_arp_reply(rx_ptr, n, gw_ptr) {
+                    for i in 0:6 {
+                        g_tcp_gw_mac[i] = *(((gw_ptr as usize) + usize(i)) as *raw u8)
+                    }
+                    g_tcp_gw_mac_valid = u8(1)
+                    << true
+                }
+                arch.pause()
+            }
+        }
+    }
+    << false
+}
+
+fn net_tcp_send_seg(tx_ptr *raw u8, gw_ptr *raw u8, local_port u16,
+                    seq u32, ack u32, flags u8, payload *raw u8,
+                    payload_len int, ip_id u16) bool {
+    pkt_len := net_build_tcp_packet(tx_ptr, gw_ptr, u32(NET_GUEST_IP), u32(NET_TCP_DST_IP),
+                                    local_port, u16(NET_TCP_DST_PORT), seq, ack,
+                                    flags, payload, payload_len, ip_id)
+    if pkt_len <= 0 {
+        << false
+    }
+    << net_send_frame(tx_ptr, pkt_len)
+}
+
+pub fn net_tcp_self_test() bool {
+    if !net_init() {
+        serial_puts("[TCP] FAIL: VirtIO-Net initialization failed\n")
+        << false
+    }
+
+    $tx_pkt := [128]u8{}
+    $rx_pkt := [1600]u8{}
+    $gw_mac := [6]u8{}
+    $tx_payload := [22]u8{}
+    $echo_buf := [64]u8{}
+    $rx_info := TcpRxInfo{
+        flags: u8(0), pad0: u8(0), src_port: u16(0),
+        seq: u32(0), ack: u32(0), payload_off: 0, payload_len: 0
+    }
+    msg := "XU-OS-TCP-ECHO-PHASE9\n"
+
+    unsafe {
+        tx_ptr := ($&tx_pkt[0]) as *raw u8
+        rx_ptr := ($&rx_pkt[0]) as *raw u8
+        gw_ptr := ($&gw_mac[0]) as *raw u8
+        payload_ptr := ($&tx_payload[0]) as *raw u8
+        echo_ptr := ($&echo_buf[0]) as *raw u8
+        info_ptr := ($&rx_info) as *raw TcpRxInfo
+        null_ptr := usize(0) as *raw u8
+
+        if !net_tcp_resolve_gw_mac(tx_ptr, rx_ptr, gw_ptr) {
+            serial_puts("[TCP] FAIL: ARP reply timeout for 10.0.2.2\n")
+            << false
+        }
+
+        local_port := u16(41000 + int(g_tcp_port_seq))
+        g_tcp_port_seq = u16((int(g_tcp_port_seq) + 1) % 10000)
+
+        $local_seq := u32(0x10203040)
+        $peer_seq := u32(0)
+        $ip_id := u16(1)
+        $syn_ack_ok := false
+
+        for _ in 0:3 {
+            if !net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, u32(0), u8(TCP_SYN), null_ptr, 0, ip_id) {
+                serial_puts("[TCP] FAIL: SYN TX failed\n")
+                << false
+            }
+            ip_id += u16(1)
+
+            for _ in 0:500000 {
+                n := net_poll_rx_frame(rx_ptr, 1600)
+                if n > 0 && net_check_tcp_reply(rx_ptr, n, u32(NET_GUEST_IP), u32(NET_TCP_DST_IP),
+                                                local_port, u16(NET_TCP_DST_PORT), info_ptr) {
+                    if (rx_info.flags & u8(TCP_RST)) != u8(0) {
+                        serial_puts("[TCP] FAIL: connection reset during handshake\n")
+                        << false
+                    }
+                    if (rx_info.flags & u8(TCP_SYN | TCP_ACK)) == u8(TCP_SYN | TCP_ACK) &&
+                       rx_info.ack == local_seq + u32(1) {
+                        peer_seq = rx_info.seq + u32(1)
+                        syn_ack_ok = true
+                        <-
+                    }
+                }
+                arch.pause()
+            }
+            if syn_ack_ok {
+                <-
+            }
+        }
+        if !syn_ack_ok {
+            serial_puts("[TCP] FAIL: SYN|ACK timeout\n")
+            << false
+        }
+
+        local_seq += u32(1)
+        if !net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id) {
+            serial_puts("[TCP] FAIL: handshake ACK TX failed\n")
+            << false
+        }
+        ip_id += u16(1)
+
+        for i in 0:22 {
+            tx_payload[i] = u8(msg[i])
+        }
+        if !net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_PSH | TCP_ACK), payload_ptr, 22, ip_id) {
+            serial_puts("[TCP] FAIL: payload TX failed\n")
+            << false
+        }
+        ip_id += u16(1)
+        local_seq += u32(22)
+
+        $rx_total := 0
+        $peer_closed := false
+        for _ in 0:1000000 {
+            n := net_poll_rx_frame(rx_ptr, 1600)
+            if n > 0 && net_check_tcp_reply(rx_ptr, n, u32(NET_GUEST_IP), u32(NET_TCP_DST_IP),
+                                            local_port, u16(NET_TCP_DST_PORT), info_ptr) {
+                if (rx_info.flags & u8(TCP_RST)) != u8(0) {
+                    serial_puts("[TCP] FAIL: connection reset during echo\n")
+                    << false
+                }
+                if rx_info.payload_len > 0 {
+                    if rx_info.seq == peer_seq {
+                        $take := rx_info.payload_len
+                        if rx_total + take > 64 {
+                            take = 64 - rx_total
+                        }
+                        if take > 0 {
+                            mem.memcpy(((echo_ptr as usize) + usize(rx_total)) as *raw u8,
+                                       ((rx_ptr as usize) + usize(rx_info.payload_off)) as *raw u8,
+                                       take)
+                            rx_total += take
+                        }
+                        peer_seq += u32(rx_info.payload_len)
+                        if (rx_info.flags & u8(TCP_FIN)) != u8(0) {
+                            peer_seq += u32(1)
+                            peer_closed = true
+                        }
+                        if rx_total < 22 {
+                            if !net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id) {
+                                serial_puts("[TCP] FAIL: partial ACK TX failed\n")
+                                << false
+                            }
+                            ip_id += u16(1)
+                        }
+                    } else {
+                        diff := peer_seq - rx_info.seq
+                        if diff > u32(0) && diff < u32(0x80000000) {
+                            net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id)
+                            ip_id += u16(1)
+                        }
+                    }
+                } else if (rx_info.flags & u8(TCP_FIN)) != u8(0) && rx_info.seq == peer_seq {
+                    peer_seq += u32(1)
+                    peer_closed = true
+                }
+                if rx_total >= 22 {
+                    <-
+                }
+            }
+            arch.pause()
+        }
+
+        if rx_total != 22 {
+            serial_puts("[TCP] FAIL: echo timeout or length mismatch\n")
+            << false
+        }
+        for i in 0:22 {
+            if echo_buf[i] != u8(msg[i]) {
+                serial_puts("[TCP] FAIL: echo payload mismatch\n")
+                << false
+            }
+        }
+
+        if !net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id) {
+            serial_puts("[TCP] FAIL: echo ACK TX failed\n")
+            << false
+        }
+        ip_id += u16(1)
+
+        if !net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_FIN | TCP_ACK), null_ptr, 0, ip_id) {
+            serial_puts("[TCP] FAIL: FIN TX failed\n")
+            << false
+        }
+        local_seq += u32(1)
+        ip_id += u16(1)
+
+        for _ in 0:200000 {
+            n := net_poll_rx_frame(rx_ptr, 1600)
+            if n > 0 && net_check_tcp_reply(rx_ptr, n, u32(NET_GUEST_IP), u32(NET_TCP_DST_IP),
+                                            local_port, u16(NET_TCP_DST_PORT), info_ptr) {
+                if (rx_info.flags & u8(TCP_FIN)) != u8(0) {
+                    if rx_info.seq == peer_seq {
+                        peer_seq += u32(1)
+                    }
+                    net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id)
+                    peer_closed = true
+                    <-
+                } else if peer_closed && (rx_info.flags & u8(TCP_ACK)) != u8(0) && rx_info.ack == local_seq {
+                    <-
+                }
+            }
+            arch.pause()
+        }
+
+        serial_puts("[TCP] peer=10.0.2.100:8080 handshake=OK echo=22B fin=OK\n")
     }
     << true
 }

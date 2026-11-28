@@ -24,6 +24,8 @@ static $g_pmm_state PmmState
 
 @align(64)
 static $pmm_bitmap [PMM_BITMAP_BYTES]u8
+@align(64)
+static $pmm_refcnt [PMM_MAX_FRAMES]u16
 
 pub fn pmm_state() *raw PmmState {
     unsafe {
@@ -63,6 +65,12 @@ pub fn pmm_init() {
     unsafe {
         mem.memset((($&g_pmm_state) as *raw PmmState) as *raw u8, u8(0), sizeof(PmmState))
         mem.memset(($&pmm_bitmap[0]) as *raw u8, u8(0xFF), PMM_BITMAP_BYTES)
+        mem.memset(($&pmm_refcnt[0]) as *raw u8, u8(0), PMM_MAX_FRAMES * 2)
+        $rf := 0
+        while rf < PMM_RESERVED_FRAMES {
+            pmm_refcnt[rf] = u16(1)
+            rf += 1
+        }
         bi := boot_info()
         total_kb := int((*bi).mem_upper_kb) + 1024
         $frames := total_kb / 4
@@ -125,6 +133,7 @@ pub fn pmm_alloc_frame() u64 {
             }
             if !pmm_test_bit(f) {
                 pmm_set_bit(f)
+                pmm_refcnt[f] = u16(1)
                 (*st).free_frames -= 1
                 (*st).used_frames += 1
                 $nh := f + 1
@@ -173,6 +182,7 @@ pub fn pmm_alloc_contiguous(count int) u64 {
                     $k := 0
                     while k < count {
                         pmm_set_bit(run_start + k)
+                        pmm_refcnt[run_start + k] = u16(1)
                         k += 1
                     }
                     (*st).free_frames -= count
@@ -192,26 +202,73 @@ pub fn pmm_alloc_contiguous(count int) u64 {
     << addr
 }
 
-pub fn pmm_free_frame(addr u64) {
+pub fn pmm_ref_inc(addr u64) u16 {
     if (addr & u64(PAGE_SIZE - 1)) != u64(0) {
-        <<
+        << u16(0)
     }
     frame := int(addr >> u64(12))
     unsafe {
         st := pmm_state()
         guard := (*st).lock.acquire()
         if frame < PMM_RESERVED_FRAMES || frame >= (*st).total_frames {
-            <<
+            << u16(0)
         }
-        if pmm_test_bit(frame) {
-            pmm_clear_bit(frame)
-            (*st).free_frames += 1
-            (*st).used_frames -= 1
-            if frame < (*st).next_hint {
-                (*st).next_hint = frame
-            }
+        if !pmm_test_bit(frame) {
+            << u16(0)
         }
+        if pmm_refcnt[frame] < u16(0xFFFF) {
+            pmm_refcnt[frame] = pmm_refcnt[frame] + u16(1)
+        }
+        << pmm_refcnt[frame]
     }
+}
+
+pub fn pmm_ref_dec(addr u64) u16 {
+    if (addr & u64(PAGE_SIZE - 1)) != u64(0) {
+        << u16(0)
+    }
+    frame := int(addr >> u64(12))
+    unsafe {
+        st := pmm_state()
+        guard := (*st).lock.acquire()
+        if frame < PMM_RESERVED_FRAMES || frame >= (*st).total_frames {
+            << u16(0)
+        }
+        if !pmm_test_bit(frame) {
+            << u16(0)
+        }
+        if pmm_refcnt[frame] > u16(1) {
+            pmm_refcnt[frame] = pmm_refcnt[frame] - u16(1)
+            << pmm_refcnt[frame]
+        }
+        pmm_refcnt[frame] = u16(0)
+        pmm_clear_bit(frame)
+        (*st).free_frames += 1
+        (*st).used_frames -= 1
+        if frame < (*st).next_hint {
+            (*st).next_hint = frame
+        }
+        << u16(0)
+    }
+}
+
+pub fn pmm_ref_count(addr u64) u16 {
+    if (addr & u64(PAGE_SIZE - 1)) != u64(0) {
+        << u16(0)
+    }
+    frame := int(addr >> u64(12))
+    unsafe {
+        st := pmm_state()
+        guard := (*st).lock.acquire()
+        if frame < 0 || frame >= (*st).total_frames {
+            << u16(0)
+        }
+        << pmm_refcnt[frame]
+    }
+}
+
+pub fn pmm_free_frame(addr u64) {
+    _ := pmm_ref_dec(addr)
 }
 
 pub fn pmm_free_contiguous(addr u64, count int) {

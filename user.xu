@@ -164,7 +164,7 @@ pub struct CpuLocal {
     pub rng_state u64           // 192
 }
 
-static_assert(sizeof(Tss64) == 104 && sizeof(arch.GdtPointer) == 10, "TSS64/GDTR size ABI mismatch")
+static_assert(sizeof(Tss64) == 104 && offsetof(Tss64, ist1) == 36 && sizeof(arch.GdtPointer) == 10, "TSS64/GDTR size ABI mismatch")
 static_assert(offsetof(CpuLocal, kernel_rsp) == 0 && offsetof(CpuLocal, user_rsp_scratch) == 8 && offsetof(CpuLocal, saved_rsp) == 16 && offsetof(CpuLocal, user_exit_code) == 72 && offsetof(CpuLocal, saved_cr3) == 96, "CpuLocal asm ABI mismatch")
 static_assert(offsetof(CpuLocal, init_rdi) == 128 && offsetof(CpuLocal, init_rsi) == 136 && offsetof(CpuLocal, init_rdx) == 144, "CpuLocal init reg ABI mismatch")
 
@@ -181,6 +181,8 @@ static $cpu_local_data CpuLocal
 static $user_fmt_buf [128]u8
 @align(16)
 static $user_kstack [USER_KSTACK_BYTES]u8
+@align(16)
+static $df_ist1_stack [16384]u8
 @repr("C")
 struct MmapFreeSlot {
     base u64
@@ -240,6 +242,13 @@ pub fn user_is_active() bool {
     }
 }
 
+pub fn user_tss_ist1() u64 {
+    unsafe {
+        tss_ptr := ($&user_tss) as *raw Tss64
+        << (*tss_ptr).ist1
+    }
+}
+
 pub fn user_init() {
     unsafe {
         gdt_ptr := ($&user_gdt[0]) as *raw u64
@@ -267,6 +276,7 @@ pub fn user_init() {
         user_gdt[6] = tss_hi
 
         (*tss_ptr).rsp0 = kstack_top
+        (*tss_ptr).ist1 = ((($&df_ist1_stack[0]) as *raw u8) as u64) + u64(16384)
         (*tss_ptr).iomap_base = u16(sizeof(Tss64))
 
         *gdtr = arch.GdtPointer{
@@ -275,6 +285,9 @@ pub fn user_init() {
         }
         arch.load_gdt(gdtr)
         arch.load_tr(u16(0x28))
+
+        idt_set_gate_ist(8, u8(1))
+        idt_set_gate_ist(2, u8(1))
 
         (*cl_ptr).kernel_rsp = kstack_top
         (*cl_ptr).rng_state = 0x9E3779B97F4A7C15u64

@@ -76,7 +76,7 @@ pub fn trap_handler(tf *raw task.TrapFrame) u64 {
             cr2 := arch.read_cr2()
             is_user := ((*tf).cs & u64(3)) == u64(3)
             if vec == u64(14) && !is_user {
-                if vmm_handle_demand_pf(cr2, (*tf).error_code) {
+                if vmm_handle_demand_pf(cr2, (*tf).error_code) || vmm_handle_cow_pf(cr2, (*tf).error_code) {
                     << tf as u64
                 }
             }
@@ -219,6 +219,26 @@ pub fn idt_set_gate_pub(vec int, handler u64, attr u8) {
         $gate := idt_table[vec]
         gate.set_gate(handler, u16(0x08), attr)
         idt_table[vec] = gate
+    }
+}
+
+pub fn idt_set_gate_ist(vec int, ist u8) {
+    if vec < 0 || vec >= 256 {
+        <<
+    }
+    unsafe {
+        $gate := idt_table[vec]
+        gate.ist = ist & u8(7)
+        idt_table[vec] = gate
+    }
+}
+
+pub fn idt_get_gate_ist(vec int) u8 {
+    if vec < 0 || vec >= 256 {
+        << u8(0)
+    }
+    unsafe {
+        << idt_table[vec].ist & u8(7)
     }
 }
 

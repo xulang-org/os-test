@@ -19,9 +19,13 @@ pub const VMM_PAGE_USER = 4
 pub const VMM_PAGE_PWT = 8
 pub const VMM_PAGE_PCD = 16
 pub const VMM_PAGE_HUGE = 0x80
+pub const VMM_PAGE_COW = 0x200u64
 pub const VMM_PAGE_NX = 0x8000000000000000u64
 pub const DEMAND_VA_BASE = 0x0000004000100000u64
 pub const DEMAND_VA_LIMIT = 0x0000004000200000u64
+pub const COW_VA_BASE = 0x0000004000200000u64
+pub const COW_VA_LIMIT = 0x0000004000300000u64
+pub const GUARD_TEST_VA = 0x0000004000300000u64
 const VMM_ADDR_MASK = 0x000FFFFFFFFFF000
 const VMM_HUGE_MASK = 0x000FFFFFFFE00000
 
@@ -32,6 +36,7 @@ pub struct VmmState {
     pub pt_frames_allocated int
     pub nx_enabled int
     pub demand_faults u64
+    pub cow_faults u64
     pub lock sync.IrqSpinlock
 }
 
@@ -156,6 +161,7 @@ pub fn vmm_init() bool {
             pt_frames_allocated: 5,
             nx_enabled: nx_ok,
             demand_faults: u64(0),
+            cow_faults: u64(0),
             lock: sync.irq_spinlock_new()
         }
 
@@ -699,6 +705,295 @@ pub fn vmm_demand_pf_self_test() bool {
     if !vmm_unmap_page(pml4, va2) { ok = false }
     if pa1 != u64(0) { pmm_free_frame(pa1) }
     if pa2 != u64(0) { pmm_free_frame(pa2) }
+    << ok
+}
+
+pub fn vmm_map_cow_alias(pml4 u64, src_va u64, dst_va u64) bool {
+    pa := vmm_translate(pml4, src_va)
+    if pa == u64(0) {
+        << false
+    }
+    pa_page := pa & u64(VMM_ADDR_MASK)
+    cow_flags := u64(VMM_PAGE_PRESENT) | VMM_PAGE_COW | vmm_nx_bit()
+    if !vmm_protect_page(pml4, src_va, cow_flags) {
+        << false
+    }
+    if !vmm_map_page(pml4, dst_va, pa_page, cow_flags) {
+        << false
+    }
+    if pmm_ref_inc(pa_page) == u16(0) {
+        _ := vmm_unmap_page(pml4, dst_va)
+        << false
+    }
+    << true
+}
+
+pub fn vmm_share_cow_pair(pml4 u64, va_a u64, va_b u64, pa u64) bool {
+    pa_page := pa & u64(VMM_ADDR_MASK)
+    if pa_page == u64(0) {
+        << false
+    }
+    cow_flags := u64(VMM_PAGE_PRESENT) | VMM_PAGE_COW | vmm_nx_bit()
+    if !vmm_map_page(pml4, va_a, pa_page, cow_flags) {
+        << false
+    }
+    if !vmm_map_cow_alias(pml4, va_a, va_b) {
+        _ := vmm_unmap_page(pml4, va_a)
+        << false
+    }
+    << true
+}
+
+pub fn vmm_handle_cow_pf(cr2 u64, err u64) bool {
+    // Handle only Present + Write faults (bits 0 and 1 set) inside the CoW window
+    if (err & u64(3)) != u64(3) {
+        << false
+    }
+    if cr2 < COW_VA_BASE || cr2 >= COW_VA_LIMIT {
+        << false
+    }
+    pml4 := vmm_kernel_pml4()
+    page_va := cr2 - (cr2 & u64(0xFFF))
+    pte := vmm_get_pte(pml4, page_va)
+    cow_mask := u64(VMM_PAGE_PRESENT) | VMM_PAGE_COW
+    if (pte & cow_mask) != cow_mask || (pte & u64(VMM_PAGE_WRITABLE)) != u64(0) {
+        << false
+    }
+    old_pa := pte & u64(VMM_ADDR_MASK)
+    rc := pmm_ref_count(old_pa)
+    if rc == u16(0) {
+        << false
+    }
+    rw_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE) | vmm_nx_bit()
+    if rc > u16(1) {
+        new_pa := pmm_alloc_frame()
+        if new_pa == u64(0) {
+            << false
+        }
+        unsafe {
+            mem.memcpy(new_pa as *raw u8, old_pa as *raw u8, PAGE_SIZE)
+        }
+        if !vmm_map_page(pml4, page_va, new_pa, rw_flags) {
+            pmm_free_frame(new_pa)
+            << false
+        }
+        _ := pmm_ref_dec(old_pa)
+    } else {
+        if !vmm_protect_page(pml4, page_va, rw_flags) {
+            << false
+        }
+    }
+    unsafe {
+        st := vmm_state()
+        (*st).cow_faults += u64(1)
+    }
+    << true
+}
+
+pub fn vmm_cow_self_test() bool {
+    pml4 := vmm_kernel_pml4()
+    $pt_before := 0
+    $cf_before := u64(0)
+    unsafe {
+        st := vmm_state()
+        pt_before = (*st).pt_frames_allocated
+        cf_before = (*st).cow_faults
+    }
+    free_before := pmm_free_frames()
+
+    orig_pa := pmm_alloc_frame()
+    if orig_pa == u64(0) {
+        << false
+    }
+
+    tag := "COW-TEST"
+    unsafe {
+        *(orig_pa as *raw u64) = 0xCAFE123456789ABCu64
+        $i := 0
+        while i < tag.len {
+            *((orig_pa + u64(8 + i)) as *raw u8) = u8(tag[i] & 255)
+            i += 1
+        }
+    }
+
+    va_a := COW_VA_BASE + u64(0x1000)
+    va_b := COW_VA_BASE + u64(0x2000)
+    if !vmm_share_cow_pair(pml4, va_a, va_b, orig_pa) {
+        pmm_free_frame(orig_pa)
+        << false
+    }
+
+    $ok := true
+    if pmm_ref_count(orig_pa) != u16(2) {
+        ok = false
+    }
+    if vmm_translate(pml4, va_a) != orig_pa || vmm_translate(pml4, va_b) != orig_pa {
+        ok = false
+    }
+
+    unsafe {
+        pa_ptr := va_a as *raw u64
+        pb_ptr := va_b as *raw u64
+        if *pa_ptr != 0xCAFE123456789ABCu64 || *pb_ptr != 0xCAFE123456789ABCu64 {
+            ok = false
+        }
+        $i := 0
+        while i < tag.len {
+            ba := *((va_a + u64(8 + i)) as *raw u8)
+            bb := *((va_b + u64(8 + i)) as *raw u8)
+            if ba != u8(tag[i] & 255) || bb != u8(tag[i] & 255) {
+                ok = false
+                <-
+            }
+            i += 1
+        }
+
+        // Write to va_a -> genuine #PF 1 (CoW split: copy frame, refcnt 2 -> 1)
+        *pa_ptr = 0xDEAD999988887777u64
+
+        st := vmm_state()
+        if (*st).cow_faults != cf_before + u64(1) {
+            ok = false
+        }
+        if pmm_ref_count(orig_pa) != u16(1) {
+            ok = false
+        }
+        split_pa := vmm_translate(pml4, va_a)
+        if split_pa == u64(0) || split_pa == orig_pa {
+            ok = false
+        }
+        if vmm_translate(pml4, va_b) != orig_pa {
+            ok = false
+        }
+        if *pa_ptr != 0xDEAD999988887777u64 || *pb_ptr != 0xCAFE123456789ABCu64 {
+            ok = false
+        }
+        $j := 0
+        while j < tag.len {
+            if *((va_a + u64(8 + j)) as *raw u8) != u8(tag[j] & 255) {
+                ok = false
+                <-
+            }
+            j += 1
+        }
+
+        // Write to va_b -> genuine #PF 2 (sole-owner upgrade: same PA, becomes writable)
+        *pb_ptr = 0xBEEF000011112222u64
+        if (*st).cow_faults != cf_before + u64(2) {
+            ok = false
+        }
+        if vmm_translate(pml4, va_b) != orig_pa {
+            ok = false
+        }
+        if *pb_ptr != 0xBEEF000011112222u64 || *pa_ptr != 0xDEAD999988887777u64 {
+            ok = false
+        }
+        pte_b := vmm_get_pte(pml4, va_b)
+        if (pte_b & u64(VMM_PAGE_WRITABLE)) == u64(0) || (pte_b & VMM_PAGE_COW) != u64(0) {
+            ok = false
+        }
+    }
+
+    pa_final_a := vmm_translate(pml4, va_a)
+    pa_final_b := vmm_translate(pml4, va_b)
+    if !vmm_unmap_page(pml4, va_a) { ok = false }
+    if !vmm_unmap_page(pml4, va_b) { ok = false }
+    if pa_final_a != u64(0) { pmm_free_frame(pa_final_a) }
+    if pa_final_b != u64(0) { pmm_free_frame(pa_final_b) }
+
+    $pt_after := 0
+    unsafe {
+        st := vmm_state()
+        pt_after = (*st).pt_frames_allocated
+    }
+    pt_delta := pt_after - pt_before
+    if pmm_free_frames() != free_before - pt_delta {
+        ok = false
+    }
+    if ok {
+        serial_puts("[COW] refcnt=2->1 split=OK sole_upgrade=OK faults=2 OK\n")
+    }
+    << ok
+}
+
+pub fn vmm_ist_guard_self_test() bool {
+    pml4 := vmm_kernel_pml4()
+    ist1 := user_tss_ist1()
+    df_ist := idt_get_gate_ist(8)
+    nmi_ist := idt_get_gate_ist(2)
+    if ist1 == u64(0) || (ist1 & u64(0xF)) != u64(0) {
+        << false
+    }
+    if df_ist != u8(1) || nmi_ist != u8(1) {
+        << false
+    }
+
+    $pt_before := 0
+    unsafe {
+        st := vmm_state()
+        pt_before = (*st).pt_frames_allocated
+    }
+    free_before := pmm_free_frames()
+
+    frame := pmm_alloc_frame()
+    if frame == u64(0) {
+        << false
+    }
+
+    guard_va := GUARD_TEST_VA
+    stack_va := GUARD_TEST_VA + u64(0x1000)
+    _ := vmm_unmap_page(pml4, guard_va)
+    nx := vmm_nx_bit()
+    stack_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE) | nx
+    if !vmm_map_page(pml4, stack_va, frame, stack_flags) {
+        pmm_free_frame(frame)
+        << false
+    }
+
+    $ok := true
+    if vmm_translate(pml4, guard_va) != u64(0) || vmm_get_pte(pml4, guard_va) != u64(0) {
+        ok = false
+    }
+    pte_stack := vmm_get_pte(pml4, stack_va)
+    if (pte_stack & u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)) != u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE) {
+        ok = false
+    }
+    if nx != u64(0) && (pte_stack & nx) == u64(0) {
+        ok = false
+    }
+
+    unsafe {
+        sp := stack_va as *raw u64
+        *sp = 0x57AC4600D1571111u64
+        if *sp != 0x57AC4600D1571111u64 {
+            ok = false
+        }
+    }
+
+    if !vmm_unmap_page(pml4, stack_va) {
+        ok = false
+    }
+    pmm_free_frame(frame)
+
+    $pt_after := 0
+    unsafe {
+        st := vmm_state()
+        pt_after = (*st).pt_frames_allocated
+    }
+    pt_delta := pt_after - pt_before
+    if pmm_free_frames() != free_before - pt_delta {
+        ok = false
+    }
+
+    if ok {
+        serial_puts("[IST-GUARD] tss_ist1=")
+        serial_put_hex(ist1)
+        serial_puts(" df_ist=")
+        serial_put_dec(int(df_ist))
+        serial_puts(" nmi_ist=")
+        serial_put_dec(int(nmi_ist))
+        serial_puts(" guard_page=OK\n")
+    }
     << ok
 }
 
