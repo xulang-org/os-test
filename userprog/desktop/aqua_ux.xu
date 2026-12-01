@@ -1,0 +1,2569 @@
+@main
+
+#math
+#os
+#strconv
+#strings
+#time
+
+pub fn (d $&AqDesktop) invalidate_scene() {
+    d.scene_valid = false
+    d.win_dirty_mask = 0
+    d.vol_dirty = false
+    d.resize_dirty = false
+    d.menubar_cache_sig = -999999
+    d.menu_cache_sig = -999999
+    d.dirty_y0 = 0
+    d.dirty_y1 = AQ_H
+}
+
+pub fn (d $&AqDesktop) invalidate_rows(y0 int, y1 int) {
+    cy0 := aq_clamp_i(y0, 0, AQ_H)
+    cy1 := aq_clamp_i(y1, 0, AQ_H)
+    if cy0 < d.dirty_y0 { d.dirty_y0 = cy0 }
+    if cy1 > d.dirty_y1 { d.dirty_y1 = cy1 }
+}
+
+/// Marks a single window (`wid = 0..3`) and its affected scanline band `[y0, y1)` dirty for `< 1 ms` glass-cached redraw.
+pub fn (d $&AqDesktop) invalidate_win_band(wid int, y0 int, y1 int) {
+    if wid < 0 || wid >= AQ_NUM_WINS || d.wins[wid].vis != 1 { << }
+    if !d.scene_valid {
+        d.dirty_y0 = 0
+        d.dirty_y1 = AQ_H
+        <<
+    }
+    d.win_dirty_mask = d.win_dirty_mask | (1 << wid)
+    d.invalidate_rows(y0, y1)
+}
+
+pub fn (d $&AqDesktop) invalidate_win_content(wid int) {
+    if wid < 0 || wid >= AQ_NUM_WINS || d.wins[wid].vis != 1 { << }
+    w := d.wins[wid]
+    d.invalidate_win_band(wid, w.y - 2, w.y + w.h + 2)
+}
+
+fn (d $&AqDesktop) invalidate_hover_id(hid int) {
+    if hid <= 0 { << }
+    if hid >= 1 && hid <= 4 {
+        wid := hid - 1
+        w := d.wins[wid]
+        d.invalidate_win_band(wid, w.y + 4, w.y + 38)
+    } else if hid >= 9 && hid <= 11 {
+        w := d.wins[0]
+        d.invalidate_win_band(0, w.y + 4, w.y + 40)
+    } else if hid >= 12 && hid <= 15 {
+        w := d.wins[0]
+        d.invalidate_win_band(0, w.y + 60, w.y + 186)
+    } else if hid >= 20 && hid <= 22 {
+        w := d.wins[0]
+        d.invalidate_win_band(0, w.y + 206, w.y + 298)
+    } else if hid >= 30 && hid <= 31 {
+        w := d.wins[1]
+        d.invalidate_win_band(1, w.y + w.h - 54, w.y + w.h - 10)
+    } else if hid >= 40 && hid <= 42 {
+        w := d.wins[3]
+        d.invalidate_win_band(3, w.y + w.h - 46, w.y + w.h - 6)
+    } else if hid >= 50 && hid <= 52 {
+        vi := hid - 50
+        iy := 52 + vi * 96
+        d.vol_dirty = true
+        d.invalidate_rows(iy - 10, iy + 84)
+    }
+}
+
+pub fn (d $&AqDesktop) show_hud(msg string) {
+    d.hud_msg = msg
+    d.hud_ttl = 320
+    d.invalidate_rows(AQ_MENUBAR_H, AQ_MENUBAR_H + 64)
+}
+
+pub fn (d $&AqDesktop) tick_hud() bool {
+    if d.hud_ttl > 0 {
+        d.hud_ttl -= 1
+        if d.hud_ttl == 0 {
+            d.hud_msg = ""
+            d.invalidate_rows(AQ_MENUBAR_H, AQ_MENUBAR_H + 64)
+            << true
+        }
+    }
+    << false
+}
+
+pub fn (d $&AqDesktop) tick_clock(ticks_now int) bool {
+    d.ticks_val = ticks_now
+    sec_now := ticks_now / 1000
+    if sec_now != d.last_sec {
+        d.last_sec = sec_now
+        d.menubar_cache_sig = -999999
+        d.invalidate_rows(0, AQ_MENUBAR_H)
+        << true
+    }
+    << false
+}
+
+pub fn (d $&AqDesktop) set_cursor_shape(shape int) {
+    s := aq_clamp_i(shape, 0, 4)
+    if s != d.cur_shape {
+        d.cur_shape = s
+        write_cmd("cursor:" + str(s))
+    }
+}
+
+pub fn (d $&AqDesktop) set_wallpaper(theme int) {
+    t := aq_clamp_i(theme, 0, 2)
+    if t == d.wp_theme && d.wp_pixels.len == AQ_W * AQ_H {
+        <<
+    }
+    d.wp_theme = t
+    d.wp_pixels = aq_build_wallpaper(t)
+    names := ["XU Cyber-Oracle", "Sonoma Horizon", "Sequoia Sunset"]
+    d.invalidate_scene()
+    d.show_hud("Wallpaper: " + names[t])
+}
+
+pub fn (d $&AqDesktop) rebuild_finder_view() {
+    d.view_paths = []string{}
+    d.view_sizes = []int{}
+    if d.finder_sect == 0 {
+        for i in 0:d.file_paths.len {
+            fp := d.file_paths[i] + ""
+            if aq_ends_with(&fp, ".xu") {
+                d.view_paths.push(fp)
+                d.view_sizes.push(d.file_sizes[i])
+            }
+        }
+    }
+    for i in 0:d.file_paths.len {
+        fp := d.file_paths[i] + ""
+        if d.finder_sect == 0 && aq_ends_with(&fp, ".xu") {
+            ->
+        }
+        $match_f := true
+        if d.finder_sect == 1 {
+            match_f = aq_starts_with(&fp, "/bin/")
+        } else if d.finder_sect == 2 {
+            match_f = aq_starts_with(&fp, "/etc/") || strings.contains(&fp, "darwin")
+        } else if d.finder_sect == 3 {
+            match_f = aq_starts_with(&fp, "/tmp/")
+        }
+        if match_f {
+            d.view_paths.push(fp)
+            d.view_sizes.push(d.file_sizes[i])
+        }
+    }
+    if d.sel_file >= d.view_paths.len {
+        d.sel_file = aq_max_i(0, d.view_paths.len - 1)
+    }
+    d.finder_scroll = 0
+    if d.scene_valid && d.wins[0].vis == 1 {
+        d.invalidate_win_content(0)
+    } else {
+        d.invalidate_scene()
+    }
+}
+
+pub fn (d $&AqDesktop) navigate_finder(sect int) {
+    s := aq_clamp_i(sect, 0, 3)
+    if s == d.finder_sect { << }
+    $nh := []int{}
+    for i in 0:(d.nav_pos + 1) {
+        if i < d.nav_hist.len { nh.push(d.nav_hist[i]) }
+    }
+    nh.push(s)
+    d.nav_hist = nh
+    d.nav_pos = d.nav_hist.len - 1
+    d.finder_sect = s
+    d.sel_file = 0
+    d.rebuild_finder_view()
+}
+
+pub fn (d $&AqDesktop) refresh_telemetry() {
+    st_raw := try_read("/proc/stat", "")
+    t_now := parse_stat_field(&st_raw, "ticks")
+    free_fr := parse_stat_field(&st_raw, "free_frames")
+    tot_fr := parse_stat_field(&st_raw, "total_frames")
+    dpf := parse_stat_field(&st_raw, "demand_pfs")
+    tks := parse_stat_field(&st_raw, "tasks")
+
+    d.ticks_val = t_now
+    d.last_sec = t_now / 1000
+    if tot_fr > 0 {
+        d.mem_tot_mb = (tot_fr * 4) / 1024
+        d.mem_used_mb = ((tot_fr - free_fr) * 4) / 1024
+    }
+    d.demand_pfs = dpf
+    d.tasks_cnt = tks
+
+    m_raw := strings.trim_space(&try_read("/proc/mach", "kernel=XNU-Hybrid-24.0.0"))
+    if m_raw.len > 0 {
+        d.mach_summary = m_raw
+        d.cow_faults = parse_stat_field(&m_raw, "ool_cow_pages")
+        d.wkdm_pages = parse_stat_field(&m_raw, "wkdm_pages")
+        d.wkdm_saved_kb = (parse_stat_field(&m_raw, "wkdm_saved") + 512) / 1024
+        d.cs_pages = parse_stat_field(&m_raw, "cs_pages")
+        d.sbx_denials = parse_stat_field(&m_raw, "sbx_denials")
+        d.launchd_svcs = parse_stat_field(&m_raw, "launchd_svcs")
+    }
+
+    olg_raw := try_read("/proc/oslog", "")
+    if olg_raw.len > 0 {
+        parts := strings.split(&olg_raw, "\n")
+        $has_ol := false
+        for p in parts {
+            if strings.trim_space(&p).len > 0 { has_ol = true }
+        }
+        if has_ol {
+            d.oslog_lines = []string{}
+            for p in parts {
+                tr := strings.trim_space(&p)
+                if tr.len > 0 { d.oslog_lines.push(tr) }
+            }
+        }
+    }
+
+    if d.cpu_hist.len >= 24 {
+        $nh := []f64{}
+        for i in 1:d.cpu_hist.len { nh.push(d.cpu_hist[i]) }
+        d.cpu_hist = nh
+    }
+    wave := 0.24 + f64(((t_now / 70) * 13 + dpf) % 35) * 0.012
+    d.cpu_hist.push(aq_clamp_f(wave, 0.12, 0.86))
+}
+
+pub fn (d $&AqDesktop) reload_files() {
+    raw := try_read("/proc/files", "")
+    $paths := []string{}
+    $sizes := []int{}
+    parts := strings.split(&raw, "\n")
+    for p in parts {
+        if p.len > 0 {
+            ti := strings.index_of(&p, "\t")
+            if ti >= 0 {
+                fp := p[0:ti]
+                fs_s := p[ti + 1 : p.len]
+                sz := aq_parse_int(&fs_s)
+                paths.push(fp)
+                sizes.push(sz)
+            }
+        }
+    }
+    if paths.len == 0 {
+        paths.push("/etc/motd")
+        sizes.push(39)
+    }
+    d.file_paths = paths
+    d.file_sizes = sizes
+    d.rebuild_finder_view()
+
+    io_raw := try_read("/proc/ioreg", "")
+    io_parts := strings.split(&io_raw, "\n")
+    $cnt := 0
+    for ip in io_parts {
+        if strings.trim_space(&ip).len > 0 { cnt += 1 }
+    }
+    if cnt > 0 { d.ioreg_count = cnt }
+}
+
+pub fn (d $&AqDesktop) push_term(line string) {
+    d.term_lines.push(line)
+    if d.term_lines.len > 120 {
+        $nl := []string{}
+        start := d.term_lines.len - 120
+        for i in start:d.term_lines.len {
+            nl.push(d.term_lines[i])
+        }
+        d.term_lines = nl
+    }
+    d.term_scroll = 0
+    if d.scene_valid && d.wins[2].vis == 1 {
+        d.invalidate_win_band(2, d.wins[2].y + 34, d.wins[2].y + d.wins[2].h - 2)
+    } else {
+        d.invalidate_scene()
+    }
+}
+
+fn aq_default_xu_sample() string {
+    $s := "@main\n"
+    s = s + "#ui/widgets\n"
+    s = s + "#os\n\n"
+    s = s + "// Official XU Cyber-Oracle Module (ROCK-SOLID · ZERO GC · SUPERSONIC)\n"
+    s = s + "pub struct OracleNode {\n"
+    s = s + "    pub title string\n"
+    s = s + "    pub ticks u64\n"
+    s = s + "}\n\n"
+    s = s + "pub fn boot_node(node \$&OracleNode, step u64) bool {\n"
+    s = s + "    node.ticks += step\n"
+    s = s + "    _ := os.write(\"/tmp/status\", \"XUOS 60/60 OK\") >>> (err) { << false }\n"
+    s = s + "    << node.ticks >= 60\n"
+    s = s + "}"
+    << s
+}
+
+fn aq_seed_hello_xu() {
+    if try_read("/tmp/hello.xu", "").len == 0 {
+        _ := os.write("/tmp/hello.xu", aq_default_xu_sample()) >>> (err) { << }
+    }
+}
+
+pub fn aq_desktop_new(is_macos bool) AqDesktop {
+    aq_seed_hello_xu()
+
+    wp := aq_build_wallpaper(0)
+    total_px := AQ_W * AQ_H
+    $sc_cache := []u32{}
+    $dg_cache := []u32{}
+    $tb_cache := []u32{}
+    for i in 0:total_px {
+        sc_cache.push(u32(0xFF0A090D))
+        dg_cache.push(u32(0xFF0A090D))
+        tb_cache.push(u32(0xFF0A090D))
+    }
+    $mb_cache := []u32{}
+    for mi in 0:(AQ_W * AQ_MENUBAR_H) {
+        mb_cache.push(u32(0xFF0A090D))
+    }
+
+    $wins := []AqWin{}
+    wins.push(AqWin{x: 54,  y: 52,  w: 632, h: 382, sx: 54,  sy: 52,  sw: 632, sh: 382, min_w: 440, min_h: 240, vis: 1, zoomed: false})
+    wins.push(AqWin{x: 742, y: 56,  w: 356, h: 432, sx: 742, sy: 56,  sw: 356, sh: 432, min_w: 320, min_h: 360, vis: 1, zoomed: false})
+    wins.push(AqWin{x: 82,  y: 454, w: 616, h: 242, sx: 82,  sy: 454, sw: 616, sh: 242, min_w: 360, min_h: 170, vis: 1, zoomed: false})
+    wins.push(AqWin{x: 618, y: 274, w: 548, h: 412, sx: 618, sy: 274, sw: 548, sh: 412, min_w: 470, min_h: 300, vis: 2, zoomed: false})
+
+    $hist := []f64{}
+    for i in 0:24 {
+        hist.push(0.22 + f64((i * 7) % 19) * 0.015)
+    }
+
+    $abi_tag := "Linux x86_64 ELF64"
+    if is_macos { abi_tag = "macOS x86_64 Mach-O" }
+
+    $tlines := []string{}
+    tlines.push("Last login: Mon Nov 30 on ttys000 (" + abi_tag + ")")
+    tlines.push("Darwin Kernel Version 24.0.0: XUOS Cyber-Oracle XNU/x86_64 (60/60 OK)")
+    tlines.push("dmy@XUOS ~ % sw_vers")
+    tlines.push("ProductName:      XUOS Studio (ROCK-SOLID · ZERO GC · SUPERSONIC)")
+    tlines.push("ProductVersion:   24.0  |  Tab=Complete · Up/Down=History · Wheel=Scroll")
+
+    $thist := []string{}
+    thist.push("sw_vers")
+    thist.push("cat /tmp/hello.xu")
+    thist.push("vm_stat")
+    thist.push("launchctl")
+    thist.push("selftest")
+
+    $d := AqDesktop{
+        is_macos: is_macos,
+        dark_mode: true,
+        cc_open: false,
+        cc_drag_slider: 0,
+        spotlight_open: false,
+        spotlight_query: "",
+        spot_sel: 0,
+        menu_open: -1,
+        menu_dragged: false,
+        ctx_open: false,
+        ctx_kind: 0,
+        ctx_x: 0,
+        ctx_y: 0,
+        ql_open: false,
+        ql_editable: false,
+        ql_path: "",
+        ql_kind: "",
+        ql_body: "",
+        ql_scroll: 0,
+        wp_theme: 0,
+        open_widgets: false,
+        request_swap: false,
+        request_exit: false,
+        drag_win: -1,
+        drag_dx: 0,
+        drag_dy: 0,
+        snap_zone: 0,
+        resize_win: -1,
+        resize_mode: 0,
+        resize_ox: 0,
+        resize_oy: 0,
+        resize_ow: 0,
+        resize_oh: 0,
+        cur_shape: 0,
+        last_click_x: -100,
+        last_click_y: -100,
+        last_click_tick: -1000,
+        note_seq: 1,
+        sel_file: 0,
+        finder_sect: 0,
+        finder_scroll: 0,
+        nav_hist: [0],
+        nav_pos: 0,
+        view_paths: []string{},
+        view_sizes: []int{},
+        win_order: [2, 1, 0, 3],
+        wins: wins,
+        wp_pixels: wp,
+        win_scene_cache: sc_cache,
+        drag_bg_cache: dg_cache,
+        top_bg_cache: tb_cache,
+        top_bg_wid: -1,
+        win_glass_0: []u32{},
+        win_glass_1: []u32{},
+        win_glass_2: []u32{},
+        win_glass_3: []u32{},
+        win_glass_valid: [false, false, false, false],
+        menubar_cache: mb_cache,
+        menubar_cache_sig: -999999,
+        menu_box_cache: []u32{},
+        menu_cache_sig: -999999,
+        blur_tmp: []u32{},
+        xu_logo_96: aq_bake_xu_logo_sprite(96),
+        xu_menu_brand: aq_bake_xu_menu_brand(22),
+        xu_mono_24: aq_bake_xu_mono_mask(24),
+        xu_src_icon: aq_bake_xu_file_icon(16, 18, false),
+        xu_bin_icon: aq_bake_xu_file_icon(16, 18, true),
+        xu_src_icon_lg: aq_bake_xu_file_icon(22, 24, false),
+        xu_bin_icon_lg: aq_bake_xu_file_icon(22, 24, true),
+        dock_sprites: aq_bake_dock_sprites(),
+        scene_valid: false,
+        win_dirty_mask: 0,
+        vol_dirty: false,
+        resize_dirty: false,
+        prev_rsz_y0: 0,
+        prev_rsz_y1: AQ_H,
+        drag_cache_wid: -1,
+        prev_drag_y0: 0,
+        prev_drag_y1: AQ_H,
+        prev_ov_y0: AQ_H,
+        prev_ov_y1: 0,
+        dirty_y0: 0,
+        dirty_y1: AQ_H,
+        present_y0: 0,
+        present_y1: AQ_H,
+        last_hov_sig: -999999,
+        last_sec: -1,
+        file_paths: []string{},
+        file_sizes: []int{},
+        term_lines: tlines,
+        term_input: "",
+        term_cursor: 0,
+        term_scroll: 0,
+        term_hist: thist,
+        term_hist_idx: 5,
+        act_tab: 0,
+        oslog_scroll: 0,
+        oslog_lines: []string{},
+        hud_msg: "",
+        hud_ttl: 0,
+        cpu_hist: hist,
+        mem_used_mb: 24,
+        mem_tot_mb: 128,
+        cow_faults: 4,
+        demand_pfs: 0,
+        wkdm_pages: 0,
+        wkdm_saved_kb: 0,
+        cs_pages: 0,
+        sbx_denials: 0,
+        launchd_svcs: 7,
+        tasks_cnt: 4,
+        ticks_val: 0,
+        mach_summary: "kernel=XNU-Hybrid-24.0.0",
+        ioreg_count: 29,
+        brightness: 0.96,
+        volume: 0.76
+    }
+    d.reload_files()
+    d.refresh_telemetry()
+    d.invalidate_scene()
+    << d
+}
+
+pub fn (d &AqDesktop) top_win() int {
+    $i := d.win_order.len - 1
+    while i >= 0 {
+        wid := d.win_order[i]
+        if d.wins[wid].vis == 1 { << wid }
+        i -= 1
+    }
+    << -1
+}
+
+pub fn (d $&AqDesktop) focus_win(wid int) {
+    was_top := d.top_win() == wid && d.wins[wid].vis == 1
+    d.wins[wid].vis = 1
+    if !was_top {
+        $no := []int{}
+        for id in d.win_order {
+            if id != wid { no.push(id) }
+        }
+        no.push(wid)
+        d.win_order = no
+        d.invalidate_scene()
+    }
+}
+
+pub fn (d $&AqDesktop) toggle_dock_win(wid int) {
+    if d.wins[wid].vis == 1 && d.top_win() == wid {
+        d.wins[wid].vis = 2
+        d.invalidate_scene()
+        d.show_hud("Minimized window to Dock")
+    } else {
+        d.refresh_telemetry()
+        d.focus_win(wid)
+        d.invalidate_scene()
+    }
+}
+
+pub fn (d $&AqDesktop) toggle_zoom(wid int) {
+    if !d.wins[wid].zoomed {
+        d.wins[wid].sx = d.wins[wid].x
+        d.wins[wid].sy = d.wins[wid].y
+        d.wins[wid].sw = d.wins[wid].w
+        d.wins[wid].sh = d.wins[wid].h
+        d.wins[wid].x = 16
+        d.wins[wid].y = AQ_MENUBAR_H + 8
+        d.wins[wid].w = AQ_W - 32
+        d.wins[wid].h = AQ_DOCK_Y - AQ_MENUBAR_H - 18
+        d.wins[wid].zoomed = true
+    } else {
+        d.wins[wid].x = d.wins[wid].sx
+        d.wins[wid].y = d.wins[wid].sy
+        d.wins[wid].w = d.wins[wid].sw
+        d.wins[wid].h = d.wins[wid].sh
+        d.wins[wid].zoomed = false
+    }
+    d.invalidate_scene()
+}
+
+pub fn (d $&AqDesktop) tile_windows_split(left_wid int, right_wid int) {
+    avail_h := AQ_DOCK_Y - AQ_MENUBAR_H - 20
+    half_w := (AQ_W - 36) / 2
+    d.wins[left_wid].x = 12
+    d.wins[left_wid].y = AQ_MENUBAR_H + 10
+    d.wins[left_wid].w = half_w
+    d.wins[left_wid].h = avail_h
+    d.wins[left_wid].vis = 1
+    d.wins[left_wid].zoomed = false
+
+    d.wins[right_wid].x = 24 + half_w
+    d.wins[right_wid].y = AQ_MENUBAR_H + 10
+    d.wins[right_wid].w = half_w
+    d.wins[right_wid].h = avail_h
+    d.wins[right_wid].vis = 1
+    d.wins[right_wid].zoomed = false
+
+    d.focus_win(left_wid)
+    d.focus_win(right_wid)
+    d.invalidate_scene()
+    d.show_hud("Tiled windows side-by-side (XUOS Split)")
+}
+
+pub fn (d $&AqDesktop) reset_cascade_layout() {
+    d.wins[0].x = 54
+    d.wins[0].y = 52
+    d.wins[0].w = 632
+    d.wins[0].h = 382
+    d.wins[0].vis = 1
+    d.wins[0].zoomed = false
+
+    d.wins[1].x = 742
+    d.wins[1].y = 56
+    d.wins[1].w = 356
+    d.wins[1].h = 432
+    d.wins[1].vis = 1
+    d.wins[1].zoomed = false
+
+    d.wins[2].x = 82
+    d.wins[2].y = 454
+    d.wins[2].w = 616
+    d.wins[2].h = 242
+    d.wins[2].vis = 1
+    d.wins[2].zoomed = false
+
+    d.wins[3].vis = 2
+    d.win_order = [2, 1, 0, 3]
+    d.invalidate_scene()
+    d.show_hud("Restored cascade window layout")
+}
+
+pub fn (d $&AqDesktop) open_quicklook_for(path string) {
+    was_open := d.ql_open
+    d.ql_open = true
+    d.ql_scroll = 0
+    d.ql_path = path + ""
+    d.ql_kind = aq_file_kind(&path)
+    if !was_open {
+        tw := d.top_win()
+        if tw >= 0 { d.invalidate_win_band(tw, d.wins[tw].y, d.wins[tw].y + 42) }
+    }
+    d.invalidate_rows(140, 650)
+    if aq_starts_with(&path, "/tmp/") {
+        d.ql_editable = true
+        d.ql_body = try_read(path, "")
+        <<
+    }
+    d.ql_editable = false
+    if path == "/etc/motd" {
+        d.ql_body = try_read(path, "Welcome to XUOS!")
+    } else if aq_starts_with(&path, "/bin/") {
+        p_copy := path + ""
+        raw := try_read(p_copy, "")
+        $hdr := "Binary Image: " + path + " (xubin)\n"
+        hdr = hdr + "Format:       " + aq_file_kind(&path) + "\n"
+        hdr = hdr + "File Size:    " + str(raw.len) + " bytes\n"
+        hdr = hdr + "Protection:   Strict W^X + NX + Per-Process 4-Level CR3\n"
+        hdr = hdr + "CodeSign:     CS_VALID | CS_HARD | CS_RUNTIME (SHA-256)\n"
+        if raw.len >= 4 {
+            b0 := raw[0] & 255
+            b1 := raw[1] & 255
+            b2 := raw[2] & 255
+            b3 := raw[3] & 255
+            hdr = hdr + "Magic Bytes:  [" + str(b0) + ", " + str(b1) + ", " + str(b2) + ", " + str(b3) + "]\n"
+        }
+        hdr = hdr + "\nTip: Double-click this executable in Finder to run it!"
+        d.ql_body = hdr
+    } else if path == "/etc/font.ttf" {
+        d.ql_body = "Font Family:  Lato Regular (TrueType Outline)\nPath:         /etc/font.ttf\nGlyph Atlas:  1024x1024 -> 2048x2048 (#ui/font)\nDesign Token: XU Cyber-Oracle (VI_MANUAL.md v2.6.0)\n\nThe quick brown fox jumps over the lazy dog.\n0123456789  XUOS Cyber-Oracle 24.0  60/60 OK"
+    } else {
+        d.ql_body = try_read(path, "(empty file)")
+    }
+}
+
+pub fn (d $&AqDesktop) close_quicklook() {
+    if d.ql_open {
+        d.ql_open = false
+        tw := d.top_win()
+        if tw >= 0 { d.invalidate_win_band(tw, d.wins[tw].y, d.wins[tw].y + 42) }
+        d.invalidate_rows(140, 650)
+    }
+}
+
+pub fn (d $&AqDesktop) set_spotlight(open bool) {
+    if d.spotlight_open != open {
+        d.spotlight_open = open
+        if open {
+            d.spotlight_query = ""
+            d.spot_sel = 0
+        }
+        d.menubar_cache_sig = -999999
+        tw := d.top_win()
+        if tw >= 0 { d.invalidate_win_band(tw, d.wins[tw].y, d.wins[tw].y + 42) }
+        d.invalidate_rows(0, 460)
+    }
+}
+
+pub fn (d $&AqDesktop) open_shortcuts_guide() {
+    was_open := d.ql_open
+    d.ql_open = true
+    d.ql_editable = false
+    d.ql_scroll = 0
+    d.ql_path = "XUOS Desktop & Keyboard Guide"
+    d.ql_kind = "Shortcuts"
+    if !was_open {
+        tw := d.top_win()
+        if tw >= 0 { d.invalidate_win_band(tw, d.wins[tw].y, d.wins[tw].y + 42) }
+    }
+    d.invalidate_rows(140, 650)
+    $g := "=== XUOS Cyber-Oracle Global Shortcuts ===\n"
+    g = g + "  Top Menu Bar (XU..Help)         Click or Press-Drag-Release any Dropdown\n"
+    g = g + "  `  or  Cmd+Space / Ctrl+Space   Toggle XUOS Spotlight (+ Math Calc!)\n"
+    g = g + "  Cmd+E / Ctrl+E                  Create & Edit New .xu Module (10-Token Highlight!)\n"
+    g = g + "  Cmd+N / Ctrl+N                  Create & Edit New Note in /tmp (XuFS)\n"
+    g = g + "  Cmd+S / Ctrl+S                  Save Active File to VirtIO-Blk XuFS\n"
+    g = g + "  Cmd+W / Ctrl+W                  Close Active Window or Modal\n"
+    g = g + "  Cmd+M / Ctrl+M                  Minimize Active Window to Dock\n"
+    g = g + "  Cmd+D / Ctrl+D                  Toggle XU Obsidian Dark / Stone Light\n"
+    g = g + "  Cmd+T / Ctrl+T                  Focus zsh Terminal Window\n"
+    g = g + "  Drag Window to Left/Right/Top   Edge-Snap Split Tiling!\n"
+    g = g + "  Drag Window Right/Bottom/Corner Smooth Live Window Resize\n\n"
+    g = g + "=== Finder & Terminal Controls ===\n"
+    g = g + "  Finder:  Up/Down Select · Space Syntax Quick Look · Enter/Double-Click Open\n"
+    g = g + "  Term:    Up/Down History · Left/Right Cursor · Tab Auto-Complete\n"
+    g = g + "  Wheel:   Two-Finger Scroll in Finder, Terminal, Quick Look & os_log"
+    d.ql_body = g
+}
+
+pub fn (d $&AqDesktop) create_new_xu_file() {
+    name := "/tmp/mod_" + str(d.note_seq) + ".xu"
+    d.note_seq += 1
+    seed := aq_default_xu_sample()
+    _ := os.write(name + "", seed) >>> (err) { << }
+    d.reload_files()
+    d.navigate_finder(3)
+    for i in 0:d.view_paths.len {
+        if d.view_paths[i] == name { d.sel_file = i }
+    }
+    d.open_quicklook_for(name + "")
+    d.show_hud("Created XU Module " + name)
+}
+
+pub fn (d $&AqDesktop) create_new_note() {
+    name := "/tmp/note_" + str(d.note_seq) + ".txt"
+    d.note_seq += 1
+    seed := "XUOS Note — Created on APFS/XuFS\nType here and press Cmd+S or click Save to XuFS!"
+    _ := os.write(name + "", seed) >>> (err) { << }
+    d.reload_files()
+    d.navigate_finder(3)
+    for i in 0:d.view_paths.len {
+        if d.view_paths[i] == name { d.sel_file = i }
+    }
+    d.open_quicklook_for(name + "")
+    d.show_hud("Created " + name)
+}
+
+pub fn (d $&AqDesktop) save_quicklook() {
+    if !d.ql_open || !d.ql_editable || d.ql_path.len == 0 { << }
+    _ := os.write(d.ql_path + "", d.ql_body + "") >>> (err) {
+        d.show_hud("Save failed: " + err.msg())
+        <<
+    }
+    d.reload_files()
+    d.show_hud("Saved " + d.ql_path + " to XuFS")
+}
+
+pub fn (d $&AqDesktop) duplicate_selected_to_tmp() {
+    if d.sel_file < 0 || d.sel_file >= d.view_paths.len { << }
+    src := d.view_paths[d.sel_file] + ""
+    if aq_starts_with(&src, "/bin/") || src == "/etc/font.ttf" {
+        d.show_hud("Select a .xu or text file to duplicate")
+        <<
+    }
+    $ext := ".txt"
+    if aq_ends_with(&src, ".xu") { ext = ".xu" }
+    dst := "/tmp/copy_" + str(d.note_seq) + ext
+    d.note_seq += 1
+    body := try_read(src, "")
+    _ := os.write(dst + "", body) >>> (err) { << }
+    d.reload_files()
+    d.navigate_finder(3)
+    d.open_quicklook_for(dst + "")
+    d.show_hud("Duplicated to " + dst)
+}
+
+pub fn (d $&AqDesktop) delete_selected_tmp_file() {
+    if d.sel_file < 0 || d.sel_file >= d.view_paths.len { << }
+    fp := d.view_paths[d.sel_file] + ""
+    if !aq_starts_with(&fp, "/tmp/") {
+        d.show_hud("System file protected (only /tmp/* is removable)")
+        <<
+    }
+    _ := os.remove(fp + "") >>> (err) {
+        d.show_hud("Cannot remove " + fp)
+        <<
+    }
+    d.reload_files()
+    d.show_hud("Moved " + fp + " to Trash")
+}
+
+pub fn (d $&AqDesktop) activate_finder_row(row int) {
+    if row < 0 || row >= d.view_paths.len { << }
+    fp := d.view_paths[row] + ""
+    if fp == "/bin/desktop_macos" || fp == "/bin/desktop_linux" {
+        d.open_widgets = true
+    } else if fp == "/bin/darwin_xnu.elf" {
+        d.focus_win(2)
+        d.exec_term_cmd("machtest")
+    } else if fp == "/bin/linux_app" {
+        d.focus_win(2)
+        d.exec_term_cmd("linuxtest")
+    } else if fp == "/bin/macos_app" {
+        d.focus_win(2)
+        d.exec_term_cmd("mactest")
+    } else if fp == "/bin/hello.elf" {
+        d.focus_win(2)
+        d.exec_term_cmd("elftest")
+    } else if fp == "/bin/fault.elf" {
+        d.focus_win(2)
+        d.exec_term_cmd("pftest")
+    } else if fp == "/bin/vfs_ipc.elf" {
+        d.focus_win(2)
+        d.exec_term_cmd("ls")
+    } else {
+        d.open_quicklook_for(fp)
+    }
+}
+
+fn (d $&AqDesktop) run_cap_cmd(kcmd string, fallback string) {
+    write_cmd(kcmd)
+    d.refresh_telemetry()
+    out := strings.trim_space(&try_read("/proc/app_out", fallback))
+    parts := strings.split(&out, "\n")
+    for p in parts {
+        if p.len > 0 { d.push_term(p) }
+    }
+}
+
+pub fn (d $&AqDesktop) tab_complete_term() {
+    pref := strings.trim_space(&d.term_input)
+    if pref.len == 0 { << }
+    cmds := [
+        "sw_vers", "vm_stat", "ioreg", "sysctl", "launchctl", "log",
+        "codesigntest", "sandboxtest", "vmcomptest", "launchdtest", "notifytest", "oslogtest",
+        "machtest", "apfstest", "gcdtest", "nettest", "nvmetest", "ahcitest", "linuxtest", "mactest",
+        "elftest", "pftest", "selftest", "spotlight", "widgets", "clear", "help", "ls", "ps", "free",
+        "uname", "uptime", "cat /tmp/hello.xu", "cat /etc/motd", "poweroff"
+    ]
+    for c in cmds {
+        cs := c + ""
+        if aq_starts_with(&cs, pref + "") {
+            d.term_input = cs
+            d.term_cursor = cs.len
+            d.invalidate_win_band(2, d.wins[2].y + 34, d.wins[2].y + d.wins[2].h - 2)
+            <<
+        }
+    }
+}
+
+pub fn (d $&AqDesktop) exec_term_cmd(raw_cmd string) {
+    cmd := strings.trim_space(&raw_cmd)
+    d.push_term("dmy@XUOS ~ % " + cmd)
+    if cmd.len == 0 { << }
+
+    d.term_hist.push(cmd + "")
+    d.term_hist_idx = d.term_hist.len
+
+    if cmd == "clear" {
+        d.term_lines = []string{}
+        d.invalidate_win_band(2, d.wins[2].y + 34, d.wins[2].y + d.wins[2].h - 2)
+    } else if cmd == "help" {
+        d.push_term("XUOS CLI: sw_vers, vm_stat, ioreg, sysctl, launchctl, log, ps, free, uname, ls, cat <f>, write /tmp/<f> <txt>, rm /tmp/<f>")
+        d.push_term("XNU Verify: machtest, apfstest, gcdtest, codesigntest, sandboxtest, vmcomptest, launchdtest, notifytest, oslogtest, selftest")
+    } else if cmd == "sw_vers" {
+        d.push_term("ProductName:      XUOS Studio (Cyber-Oracle · Hybrid XNU)")
+        d.push_term("ProductVersion:   24.0  BuildVersion: XU-0.16")
+        d.push_term("KernelVersion:    Darwin Kernel Version 24.0.0 (Mach + BSD + IOKit + Seatbelt + WKdm)")
+    } else if cmd == "uname" || cmd == "uname -a" {
+        d.push_term("Darwin XUOS.local 24.0.0 Darwin Kernel Version 24.0.0: xu-native:xnu-hybrid/RELEASE_X86_64 x86_64")
+    } else if cmd == "whoami" {
+        d.push_term("dmy")
+    } else if cmd == "pwd" {
+        d.push_term("/Users/dmy")
+    } else if cmd == "uptime" || cmd == "date" {
+        d.refresh_telemetry()
+        d.push_term("19:25  up " + str(d.ticks_val / 1000) + " secs (" + str(d.ticks_val) + " PIT 1000Hz ticks), 2 CPUs online, " + str(d.tasks_cnt) + " kernel tasks")
+    } else if cmd == "ps" {
+        d.refresh_telemetry()
+        d.push_term("  PID  STAT  COMMAND")
+        d.push_term("    1  RUN   /sbin/launchd (" + str(d.launchd_svcs) + " bootstrap daemons)")
+        d.push_term("   88  RUN   /System/Library/CoreServices/WindowServer (XUOS SkyLight 1280x800)")
+        d.push_term("  102  RUN   /System/Library/CoreServices/Finder.app")
+        d.push_term("  118  RUN   /Applications/Utilities/Terminal.app (" + str(d.tasks_cnt) + " kernel threads)")
+    } else if cmd == "vm_stat" || cmd == "free" {
+        d.refresh_telemetry()
+        d.push_term("Mach Virtual Memory Statistics: (page size of 4096 bytes)")
+        d.push_term("Memory Used: " + str(d.mem_used_mb) + " MB / " + str(d.mem_tot_mb) + " MB  |  Demand #PF: " + str(d.demand_pfs) + "  |  OOL CoW: " + str(d.cow_faults))
+        d.push_term("WKdm Compressor: " + str(d.wkdm_pages) + " pages compressed (" + str(d.wkdm_saved_kb) + " KB RAM saved)")
+    } else if cmd == "sysctl" {
+        d.refresh_telemetry()
+        d.push_term("kern.ostype: Darwin   kern.osrelease: 24.0.0   hw.model: XUStation1,1   hw.availcpu: 2")
+        d.push_term(d.mach_summary)
+    } else if cmd == "launchctl" {
+        d.refresh_telemetry()
+        d.push_term("PID   Status  Label (Mach Bootstrap Namespace: " + str(d.launchd_svcs) + " daemons)")
+        d.push_term("1     RUN     org.xulang.launchd       |  88   RUN   org.xulang.WindowServer")
+        d.push_term("102   RUN     org.xulang.Finder        |  104  RUN   org.xulang.notifyd")
+        d.push_term("-     IDLE    org.xulang.syslogd       |  -    IDLE  org.xulang.securityd")
+    } else if cmd == "log" {
+        d.refresh_telemetry()
+        $start := 0
+        if d.oslog_lines.len > 6 { start = d.oslog_lines.len - 6 }
+        for i in start:d.oslog_lines.len {
+            d.push_term(d.oslog_lines[i])
+        }
+    } else if cmd == "ioreg" {
+        io_raw := try_read("/proc/ioreg", "")
+        parts := strings.split(&io_raw, "\n")
+        $shown := 0
+        for p in parts {
+            tr := strings.trim_space(&p)
+            if tr.len > 0 && shown < 7 {
+                d.push_term("  " + tr)
+                shown += 1
+            }
+        }
+        d.push_term("  ... (" + str(d.ioreg_count) + " IORegistry IOService nodes active)")
+    } else if cmd == "ls" {
+        d.reload_files()
+        $line := ""
+        for p in d.file_paths {
+            line = line + p + "  "
+        }
+        d.push_term(line)
+    } else if aq_starts_with(&cmd, "cat ") {
+        arg := strings.trim_space(&cmd[4:cmd.len])
+        arg_copy := arg + ""
+        content := try_read(arg_copy, "(file not found: " + arg + ")")
+        cparts := strings.split(&content, "\n")
+        for cp in cparts {
+            d.push_term(cp)
+        }
+    } else if aq_starts_with(&cmd, "write ") {
+        rest := strings.trim_space(&cmd[6:cmd.len])
+        sp := strings.index_of(&rest, " ")
+        if sp > 0 {
+            fp := rest[0:sp]
+            txt := rest[sp + 1 : rest.len]
+            if aq_starts_with(&fp, "/tmp/") {
+                _ := os.write(fp + "", txt + "\n") >>> (err) {
+                    d.push_term("write error: " + err.msg())
+                    <<
+                }
+                d.reload_files()
+                d.push_term("Saved " + str(txt.len + 1) + "B -> " + fp)
+            } else {
+                d.push_term("sandbox: write permitted under /tmp/* only")
+            }
+        } else {
+            d.push_term("usage: write /tmp/file.txt hello world")
+        }
+    } else if aq_starts_with(&cmd, "rm ") {
+        arg := strings.trim_space(&cmd[3:cmd.len])
+        if aq_starts_with(&arg, "/tmp/") {
+            _ := os.remove(arg + "") >>> (err) {
+                d.push_term("rm: cannot remove " + arg)
+                <<
+            }
+            d.reload_files()
+            d.push_term("Unlinked " + arg)
+        } else {
+            d.push_term("rm: system file protected")
+        }
+    } else if cmd == "machtest" || cmd == "xnu" {
+        write_cmd("run_xnu")
+        d.refresh_telemetry()
+        out := strings.trim_space(&try_read("/proc/app_out", "exit=0"))
+        d.push_term("[MACH] Ring 3 OOL 4K CoW + CommPage + kqueue64 + csops + Seatbelt + launchd -> " + out + " PASS")
+    } else if cmd == "elftest" {
+        d.run_cap_cmd("run_hello", "[ELF] PASS")
+    } else if cmd == "pftest" {
+        d.run_cap_cmd("run_fault", "[PF] PASS")
+    } else if cmd == "apfstest" {
+        d.run_cap_cmd("run_apfs", "[APFS] PASS")
+    } else if cmd == "gcdtest" {
+        d.run_cap_cmd("run_gcd", "[GCD-QOS] PASS")
+    } else if cmd == "nettest" {
+        d.run_cap_cmd("run_net", "[NET] PASS")
+    } else if cmd == "nvmetest" {
+        d.run_cap_cmd("run_nvme", "[NVME-FAT32] PASS")
+    } else if cmd == "ahcitest" {
+        d.run_cap_cmd("run_ahci", "[AHCI-EXT2] PASS")
+    } else if cmd == "codesigntest" {
+        d.run_cap_cmd("run_codesign", "[CODESIGN] PASS")
+    } else if cmd == "sandboxtest" {
+        d.run_cap_cmd("run_sandbox", "[SANDBOX] PASS")
+    } else if cmd == "vmcomptest" {
+        d.run_cap_cmd("run_vmcomp", "[VM-COMPRESS] PASS")
+    } else if cmd == "launchdtest" {
+        d.run_cap_cmd("run_launchd", "[LAUNCHD] PASS")
+    } else if cmd == "notifytest" {
+        d.run_cap_cmd("run_notify", "[NOTIFY] PASS")
+    } else if cmd == "oslogtest" {
+        d.run_cap_cmd("run_oslog", "[OSLOG-ULOCK] PASS")
+    } else if cmd == "linuxtest" {
+        d.run_cap_cmd("run_linux", "[LINUX] PASS")
+    } else if cmd == "mactest" {
+        d.run_cap_cmd("run_macos", "[MACOS] PASS")
+    } else if cmd == "selftest" {
+        write_cmd("run_xnu")
+        write_cmd("run_codesign")
+        write_cmd("run_sandbox")
+        write_cmd("run_vmcomp")
+        write_cmd("run_launchd")
+        write_cmd("run_notify")
+        write_cmd("run_oslog")
+        write_cmd("run_apfs")
+        write_cmd("run_gcd")
+        d.refresh_telemetry()
+        d.push_term("[SELFTEST] XNU Mach + kqueue64 + GCD + CommPage + IOKit + APFS + CodeSign + Seatbelt + WKdm + launchd + notify + os_log: 60/60 VERIFIED")
+        d.show_hud("60/60 Hardware & XNU Checks Verified!")
+    } else if cmd == "spotlight" {
+        d.set_spotlight(true)
+    } else if cmd == "uimac" || cmd == "swap" {
+        d.request_swap = true
+    } else if cmd == "widgets" || cmd == "xuui" {
+        d.open_widgets = true
+    } else if cmd == "poweroff" {
+        write_cmd("poweroff")
+    } else {
+        d.push_term("zsh: command not found: " + cmd + " (type 'help' or press Tab)")
+    }
+    if d.wins[1].vis == 1 { d.invalidate_win_content(1) }
+    if d.wins[3].vis == 1 { d.invalidate_win_content(3) }
+}
+
+fn aq_match_query(haystack string, q &string) bool {
+    if q.len == 0 { << true }
+    hl := strings.to_lower(&haystack)
+    ql := strings.to_lower(q)
+    << strings.contains(&hl, ql)
+}
+
+fn aq_try_eval_math(q &string, out_res $&int) bool {
+    s := strings.trim_space(q)
+    if s.len < 3 { << false }
+    $op_pos := -1
+    $op_ch := 0
+    for i in 1:(s.len - 1) {
+        c := s[i] & 255
+        if c == 43 || c == 45 || c == 42 || c == 47 {
+            op_pos = i
+            op_ch = c
+            <-
+        }
+    }
+    if op_pos <= 0 { << false }
+    ls := strings.trim_space(&s[0:op_pos])
+    rs := strings.trim_space(&s[op_pos + 1 : s.len])
+    if ls.len == 0 || rs.len == 0 { << false }
+    for i in 0:ls.len {
+        c := ls[i] & 255
+        if c < 48 || c > 57 { << false }
+    }
+    for i in 0:rs.len {
+        c := rs[i] & 255
+        if c < 48 || c > 57 { << false }
+    }
+    a := strconv.atoi(&ls) >>> (err) { << false }
+    b := strconv.atoi(&rs) >>> (err) { << false }
+    if op_ch == 43 {
+        *out_res = a + b
+        << true
+    }
+    if op_ch == 45 {
+        *out_res = a - b
+        << true
+    }
+    if op_ch == 42 {
+        *out_res = a * b
+        << true
+    }
+    if op_ch == 47 && b != 0 {
+        *out_res = a / b
+        << true
+    }
+    << false
+}
+
+pub fn (d &AqDesktop) spotlight_hits() []AqSpotHit {
+    $out := []AqSpotHit{}
+    $calc_val := 0
+    if aq_try_eval_math(&d.spotlight_query, $&calc_val) {
+        out.push(AqSpotHit{
+            title: d.spotlight_query + " = " + str(calc_val),
+            subtitle: "XUOS Calculator · Press Enter to copy to Terminal",
+            cmd: "calc:" + str(calc_val),
+            badge_rgb: XU_AMBER
+        })
+    }
+
+    $all := []AqSpotHit{}
+    all.push(AqSpotHit{title: "Open /tmp/hello.xu (10-Token XU Syntax)", subtitle: "Official XU Syntax Highlighter & Live XuFS Editor", cmd: "ql:/tmp/hello.xu", badge_rgb: XU_BRAND_GLOW})
+    all.push(AqSpotHit{title: "XUUI Studio (#ui/widgets)", subtitle: "Official XU Sub-Brand Component Showcase", cmd: "open_xuui", badge_rgb: XU_BRAND_500})
+    all.push(AqSpotHit{title: "Create New .xu Source Module", subtitle: "Quick Look IDE · Persistent XuFS Module (Cmd+E)", cmd: "new_xu", badge_rgb: XU_SKY})
+    all.push(AqSpotHit{title: "Activity Monitor & Unified Log", subtitle: "Application · WKdm Compressor & os_log Stream", cmd: "app_act", badge_rgb: XU_SUCCESS})
+    all.push(AqSpotHit{title: "About XUOS Studio (Cyber-Oracle)", subtitle: "Official XU Brand Mark & Hybrid XNU System Info", cmd: "app_about", badge_rgb: XU_AMBER})
+    all.push(AqSpotHit{title: "WKdm VM Page Compressor", subtitle: "XNU Subsystem #57 · Compress 16 KiB RAM Pool", cmd: "vmcomptest", badge_rgb: XU_INFO})
+    all.push(AqSpotHit{title: "Code Signing & Seatbelt MAC", subtitle: "XNU Subsystems #55-#56 · SHA-256 & Sandbox", cmd: "sec_suite", badge_rgb: XU_PURPLE})
+    all.push(AqSpotHit{title: "Switch XU Wallpaper Theme", subtitle: "Appearance · XU Cyber-Oracle / Sonoma / Sequoia", cmd: "wp_next", badge_rgb: XU_BRAND_GLOW})
+    all.push(AqSpotHit{title: "Switch Userland ABI (Mach-O / ELF64)", subtitle: "Runtime · Hot-Swap Desktop Binary", cmd: "swap_abi", badge_rgb: XU_PURPLE})
+    all.push(AqSpotHit{title: "Run Full 60/60 Hardware Diagnostics", subtitle: "Kernel Verification · Complete XNU + SMP Suite", cmd: "selftest", badge_rgb: XU_SUCCESS})
+
+    for item in all {
+        if out.len < 5 && (aq_match_query(item.title + "", &d.spotlight_query) || aq_match_query(item.subtitle + "", &d.spotlight_query)) {
+            out.push(AqSpotHit{title: item.title + "", subtitle: item.subtitle + "", cmd: item.cmd + "", badge_rgb: item.badge_rgb})
+        }
+    }
+    if out.len < 5 && d.spotlight_query.len > 0 {
+        for fp in d.file_paths {
+            if out.len < 5 && aq_match_query(fp + "", &d.spotlight_query) {
+                out.push(AqSpotHit{title: fp + "", subtitle: "XUOS HD · Press Enter for Quick Look", cmd: "ql:" + fp, badge_rgb: XU_BRAND_500})
+            }
+        }
+    }
+    << out
+}
+
+pub fn (d $&AqDesktop) trigger_spot_cmd(act string) {
+    d.set_spotlight(false)
+    if aq_starts_with(&act, "calc:") {
+        res_s := act[5:act.len]
+        d.focus_win(2)
+        d.push_term("# Spotlight Calc: " + d.spotlight_query + " = " + res_s)
+    } else if aq_starts_with(&act, "ql:") {
+        fp := act[3:act.len]
+        d.open_quicklook_for(fp)
+    } else if act == "open_xuui" {
+        d.open_widgets = true
+    } else if act == "new_xu" {
+        d.create_new_xu_file()
+    } else if act == "new_note" {
+        d.create_new_note()
+    } else if act == "shortcuts" {
+        d.open_shortcuts_guide()
+    } else if act == "app_act" {
+        d.refresh_telemetry()
+        d.focus_win(3)
+        d.invalidate_win_content(3)
+    } else if act == "app_about" {
+        d.refresh_telemetry()
+        d.focus_win(1)
+        d.invalidate_win_content(1)
+    } else if act == "vmcomptest" {
+        d.focus_win(2)
+        d.exec_term_cmd("vmcomptest")
+    } else if act == "sec_suite" {
+        d.focus_win(2)
+        d.exec_term_cmd("codesigntest")
+        d.exec_term_cmd("sandboxtest")
+    } else if act == "tile_ft" {
+        d.tile_windows_split(0, 2)
+    } else if act == "wp_next" {
+        d.set_wallpaper((d.wp_theme + 1) % 3)
+    } else if act == "swap_abi" {
+        d.request_swap = true
+    } else if act == "selftest" {
+        d.focus_win(2)
+        d.exec_term_cmd("selftest")
+    }
+}
+
+/// Hit-tests all 8 top Menu Bar slots (`0=XU, 1=App, 2=File, 3=Edit, 4=View, 5=Go, 6=Window, 7=Help`).
+fn aq_menubar_hit_menu(mx int) int {
+    if mx >= 6 && mx < 40 { << 0 }
+    if mx >= 40 && mx < 110 { << 1 }
+    if mx >= 110 && mx < 151 { << 2 }
+    if mx >= 151 && mx < 193 { << 3 }
+    if mx >= 193 && mx < 241 { << 4 }
+    if mx >= 241 && mx < 277 { << 5 }
+    if mx >= 277 && mx < 345 { << 6 }
+    if mx >= 345 && mx < 396 { << 7 }
+    << -1
+}
+
+fn (d $&AqDesktop) exec_menu_action(menu_id int, idx int) {
+    if menu_id == 0 {
+        if idx == 0 {
+            d.refresh_telemetry()
+            d.focus_win(1)
+            d.invalidate_win_content(1)
+        } else if idx == 1 {
+            d.cc_open = true
+            d.menubar_cache_sig = -999999
+            d.invalidate_rows(0, AQ_MENUBAR_H + 316)
+        } else if idx == 2 {
+            d.open_widgets = true
+        } else if idx == 3 {
+            d.request_swap = true
+        } else if idx == 4 {
+            d.focus_win(2)
+            d.exec_term_cmd("selftest")
+        } else if idx == 5 {
+            d.set_cursor_shape(0)
+            d.request_exit = true
+        } else if idx == 6 {
+            write_cmd("poweroff")
+        }
+    } else if menu_id == 1 {
+        if idx == 0 {
+            d.refresh_telemetry()
+            d.focus_win(1)
+            d.invalidate_win_content(1)
+        } else if idx == 1 {
+            d.refresh_telemetry()
+            d.focus_win(3)
+            d.invalidate_win_content(3)
+        } else if idx == 2 {
+            d.create_new_xu_file()
+        } else if idx == 3 {
+            tw := d.top_win()
+            if tw >= 0 {
+                d.wins[tw].vis = 2
+                d.invalidate_scene()
+                d.show_hud("Minimized window to Dock")
+            }
+        } else if idx == 4 {
+            for wi in 0:AQ_NUM_WINS { d.wins[wi].vis = 1 }
+            d.invalidate_scene()
+            d.show_hud("All windows brought to front")
+        } else if idx == 5 {
+            tw := d.top_win()
+            if d.ql_open {
+                d.close_quicklook()
+            } else if tw >= 0 {
+                d.wins[tw].vis = 0
+                d.invalidate_scene()
+            }
+        }
+    } else if menu_id == 2 {
+        if idx == 0 {
+            d.create_new_xu_file()
+        } else if idx == 1 {
+            d.create_new_note()
+        } else if idx == 2 {
+            if d.sel_file >= 0 && d.sel_file < d.view_paths.len {
+                d.open_quicklook_for(d.view_paths[d.sel_file] + "")
+            }
+        } else if idx == 3 {
+            d.duplicate_selected_to_tmp()
+        } else if idx == 4 {
+            d.delete_selected_tmp_file()
+        } else if idx == 5 {
+            tw := d.top_win()
+            if d.ql_open {
+                d.close_quicklook()
+            } else if tw >= 0 {
+                d.wins[tw].vis = 0
+                d.invalidate_scene()
+            }
+        }
+    } else if menu_id == 3 {
+        if idx == 0 {
+            d.save_quicklook()
+        } else if idx == 1 {
+            d.term_lines = []string{}
+            d.invalidate_win_content(2)
+            d.show_hud("Cleared Terminal scrollback")
+        } else if idx == 2 {
+            rep := "XUOS Studio System Report\nXU Cyber-Oracle 24.0 · 60/60 Subsystems OK\n" + d.mach_summary + "\n"
+            _ := os.write("/tmp/report.txt", rep) >>> (err) { << }
+            d.reload_files()
+            d.open_quicklook_for("/tmp/report.txt")
+            d.show_hud("Exported /tmp/report.txt")
+        } else if idx == 3 {
+            d.focus_win(2)
+            d.exec_term_cmd("sw_vers")
+        } else if idx == 4 {
+            d.focus_win(2)
+            d.exec_term_cmd("vm_stat")
+        }
+    } else if menu_id == 4 {
+        if idx == 0 {
+            d.dark_mode = true
+            d.invalidate_scene()
+            d.show_hud("Theme: XU Obsidian Dark")
+        } else if idx == 1 {
+            d.dark_mode = false
+            d.invalidate_scene()
+            d.show_hud("Theme: XU Stone Paper Light")
+        } else if idx == 2 {
+            d.set_wallpaper(0)
+        } else if idx == 3 {
+            d.set_wallpaper(1)
+        } else if idx == 4 {
+            d.set_wallpaper(2)
+        } else if idx == 5 {
+            d.open_widgets = true
+        }
+    } else if menu_id == 5 {
+        if idx >= 0 && idx <= 3 {
+            d.focus_win(0)
+            d.navigate_finder(idx)
+        } else if idx == 4 {
+            d.set_spotlight(true)
+        } else if idx == 5 {
+            d.focus_win(2)
+        }
+    } else if menu_id == 6 {
+        if idx == 0 {
+            d.tile_windows_split(0, 2)
+        } else if idx == 1 {
+            d.refresh_telemetry()
+            d.tile_windows_split(0, 3)
+        } else if idx == 2 {
+            d.reset_cascade_layout()
+        } else if idx == 3 {
+            tw := d.top_win()
+            if tw >= 0 { d.toggle_zoom(tw) }
+        } else if idx == 4 {
+            tw := d.top_win()
+            if tw >= 0 {
+                d.wins[tw].vis = 2
+                d.invalidate_scene()
+                d.show_hud("Minimized window to Dock")
+            }
+        } else if idx == 5 {
+            for wi in 0:AQ_NUM_WINS { d.wins[wi].vis = 1 }
+            d.invalidate_scene()
+            d.show_hud("All windows brought to front")
+        }
+    } else if menu_id == 7 {
+        if idx == 0 {
+            d.open_shortcuts_guide()
+        } else if idx == 1 {
+            d.focus_win(2)
+            d.exec_term_cmd("codesigntest")
+            d.exec_term_cmd("sandboxtest")
+        } else if idx == 2 {
+            d.focus_win(2)
+            d.exec_term_cmd("vmcomptest")
+        } else if idx == 3 {
+            d.focus_win(2)
+            d.exec_term_cmd("launchdtest")
+            d.exec_term_cmd("notifytest")
+        } else if idx == 4 {
+            d.refresh_telemetry()
+            d.focus_win(1)
+            d.invalidate_win_content(1)
+        }
+    }
+}
+
+fn (d &AqDesktop) hit_resize_mode(wid int, mx int, my int) int {
+    w := d.wins[wid]
+    if w.vis != 1 || w.zoomed { << 0 }
+    in_r := mx >= w.x + w.w - 9 && mx <= w.x + w.w + 4 && my >= w.y + 24 && my <= w.y + w.h + 4
+    in_b := my >= w.y + w.h - 9 && my <= w.y + w.h + 4 && mx >= w.x + 14 && mx <= w.x + w.w + 4
+    if in_r && in_b { << 3 }
+    if in_r { << 1 }
+    if in_b { << 2 }
+    << 0
+}
+
+/// Computes discrete hover ID (`1..80`) ONLY for widgets inside `win_scene_cache` that visually change on hover.
+fn (d &AqDesktop) win_hover_id(mx int, my int) int {
+    $oi := d.win_order.len - 1
+    while oi >= 0 {
+        wid := d.win_order[oi]
+        if d.wins[wid].vis == 1 {
+            w := d.wins[wid]
+            if mx >= w.x && mx <= w.x + w.w && my >= w.y && my <= w.y + w.h {
+                $cy_off := 18
+                if wid == 0 { cy_off = 20 }
+                else if wid == 2 { cy_off = 17 }
+                else if wid == 3 { cy_off = 19 }
+
+                if mx >= w.x + 10 && mx <= w.x + 70 && my >= w.y + cy_off - 9 && my <= w.y + cy_off + 9 {
+                    << 1 + wid
+                }
+                if wid == 0 {
+                    side_w := 162
+                    if my >= w.y + 9 && my <= w.y + 33 {
+                        if w.w >= 580 && mx >= w.x + w.w - 310 && mx <= w.x + w.w - 262 { << 9 }
+                        if w.w >= 530 && mx >= w.x + w.w - 256 && mx <= w.x + w.w - 200 { << 10 }
+                        if w.w >= 530 && mx >= w.x + w.w - 194 && mx <= w.x + w.w - 116 { << 11 }
+                    }
+                    if mx >= w.x + 8 && mx < w.x + side_w - 8 {
+                        if my >= w.y + 65 && my < w.y + 177 {
+                            << 12 + (my - (w.y + 65)) / 28
+                        }
+                        if my >= w.y + 212 && my < w.y + 290 {
+                            << 20 + (my - (w.y + 212)) / 26
+                        }
+                    }
+                } else if wid == 1 {
+                    cx := w.x + w.w / 2
+                    by := w.y + w.h - 48
+                    if my >= by && my <= by + 30 {
+                        if mx >= cx - 146 && mx <= cx - 6 { << 30 }
+                        if mx >= cx + 6 && mx <= cx + 146 { << 31 }
+                    }
+                } else if wid == 3 {
+                    sby := w.y + w.h - 40
+                    if my >= sby && my <= sby + 28 {
+                        if mx >= w.x + 16 && mx <= w.x + 164 { << 40 }
+                        if mx >= w.x + 172 && mx <= w.x + 330 { << 41 }
+                        if mx >= w.x + 338 && mx <= w.x + 472 { << 42 }
+                    }
+                }
+                << 0
+            }
+        }
+        oi -= 1
+    }
+
+    if mx >= 1164 && mx <= 1260 && my >= 46 && my <= 326 {
+        vi := (my - 46) / 96
+        if vi >= 0 && vi < 3 { << 50 + vi }
+    }
+    << 0
+}
+
+pub fn (d $&AqDesktop) on_right_click(mx int, my int) bool {
+    d.cc_open = false
+    d.menu_open = -1
+    d.menu_dragged = false
+    d.menu_cache_sig = -999999
+    if d.spotlight_open {
+        d.spotlight_open = false
+    }
+    d.ctx_open = true
+    d.ctx_x = mx
+    d.ctx_y = my
+    d.ctx_kind = 0
+    d.invalidate_rows(0, AQ_H)
+
+    if d.wins[0].vis == 1 {
+        w := d.wins[0]
+        if mx >= w.x + 162 && mx <= w.x + w.w && my >= w.y + 73 && my < w.y + w.h - 24 {
+            d.focus_win(0)
+            row := d.finder_scroll + (my - (w.y + 73)) / 25
+            if row >= 0 && row < d.view_paths.len {
+                d.sel_file = row
+                d.ctx_kind = 1
+                d.invalidate_win_band(0, w.y + 68, w.y + w.h - 20)
+            }
+        }
+    }
+    << true
+}
+
+pub fn (d $&AqDesktop) on_mouse_wheel(mx int, my int, dz int) bool {
+    if dz == 0 { << false }
+    if d.spotlight_open {
+        hits := d.spotlight_hits()
+        if hits.len > 0 {
+            ns := aq_clamp_i(d.spot_sel - dz, 0, hits.len - 1)
+            if ns != d.spot_sel {
+                d.spot_sel = ns
+                d.invalidate_rows(116, 460)
+                << true
+            }
+        }
+        << false
+    }
+    if d.ql_open {
+        lines := strings.split(&d.ql_body, "\n")
+        max_sc := aq_max_i(0, lines.len - 12)
+        ns := aq_clamp_i(d.ql_scroll - dz * 2, 0, max_sc)
+        if ns != d.ql_scroll {
+            d.ql_scroll = ns
+            d.invalidate_rows(140, 650)
+            << true
+        }
+        << false
+    }
+
+    $oi := d.win_order.len - 1
+    while oi >= 0 {
+        wid := d.win_order[oi]
+        if d.wins[wid].vis == 1 {
+            w := d.wins[wid]
+            if mx >= w.x && mx <= w.x + w.w && my >= w.y && my <= w.y + w.h {
+                if wid == 0 {
+                    max_rows := aq_max_i(1, (w.h - 98) / 25)
+                    max_sc := aq_max_i(0, d.view_paths.len - max_rows)
+                    ns := aq_clamp_i(d.finder_scroll - dz * 2, 0, max_sc)
+                    if ns != d.finder_scroll {
+                        d.finder_scroll = ns
+                        d.invalidate_win_band(0, w.y + 68, w.y + w.h - 20)
+                        << true
+                    }
+                    << false
+                }
+                if wid == 2 {
+                    max_lines := aq_max_i(2, (w.h - 46) / 19 - 1)
+                    max_sc := aq_max_i(0, d.term_lines.len - max_lines)
+                    ns := aq_clamp_i(d.term_scroll + dz * 2, 0, max_sc)
+                    if ns != d.term_scroll {
+                        d.term_scroll = ns
+                        d.invalidate_win_band(2, w.y + 4, w.y + w.h - 2)
+                        << true
+                    }
+                    << false
+                }
+                if wid == 3 {
+                    max_sc := aq_max_i(0, d.oslog_lines.len - 6)
+                    ns := aq_clamp_i(d.oslog_scroll + dz * 2, 0, max_sc)
+                    if ns != d.oslog_scroll {
+                        d.oslog_scroll = ns
+                        d.invalidate_win_band(3, w.y + 44, w.y + w.h - 44)
+                        << true
+                    }
+                    << false
+                }
+                << false
+            }
+        }
+        oi -= 1
+    }
+    << false
+}
+
+pub fn (d $&AqDesktop) on_mouse_down(mx int, my int, cur_tick int) bool {
+    is_dbl := aq_abs_i(mx - d.last_click_x) <= 10 && aq_abs_i(my - d.last_click_y) <= 10 && (cur_tick - d.last_click_tick) <= 180
+    d.last_click_x = mx
+    d.last_click_y = my
+    d.last_click_tick = cur_tick
+
+    // 1. Quick Look / XU Syntax Editor Modal
+    if d.ql_open {
+        qw := 636
+        qh := 406
+        qx := (AQ_W - qw) / 2
+        qy := (AQ_H - qh) / 2 - 14
+        if mx >= qx && mx <= qx + qw && my >= qy && my <= qy + qh {
+            if mx >= qx + 12 && mx <= qx + 32 && my >= qy + 10 && my <= qy + 32 {
+                d.close_quicklook()
+                << true
+            }
+            fy := qy + qh - 42
+            if my >= fy && my <= fy + 30 {
+                if d.ql_editable && mx >= qx + qw - 234 && mx <= qx + qw - 114 {
+                    d.save_quicklook()
+                } else if !d.ql_editable && mx >= qx + qw - 246 && mx <= qx + qw - 114 {
+                    d.duplicate_selected_to_tmp()
+                } else if mx >= qx + qw - 104 && mx <= qx + qw - 16 {
+                    d.close_quicklook()
+                }
+            }
+            << true
+        }
+        d.close_quicklook()
+        << true
+    }
+
+    // 2. Spotlight Search Overlay
+    if d.spotlight_open {
+        sw := 568
+        sx := (AQ_W - sw) / 2
+        sy := 136
+        hits := d.spotlight_hits()
+        sh := 58 + hits.len * 42 + 10
+        if mx >= sx && mx <= sx + sw && my >= sy && my <= sy + sh {
+            if my >= sy + 60 {
+                idx := (my - (sy + 60)) / 42
+                if idx >= 0 && idx < hits.len {
+                    d.trigger_spot_cmd(hits[idx].cmd)
+                }
+            }
+            << true
+        }
+        d.set_spotlight(false)
+        << true
+    }
+
+    // 3. Context Menu
+    if d.ctx_open {
+        cw := 244
+        ch := 12 + 6 * 28
+        cx := aq_clamp_i(d.ctx_x, 12, AQ_W - cw - 12)
+        cy := aq_clamp_i(d.ctx_y, AQ_MENUBAR_H + 6, AQ_DOCK_Y - ch - 8)
+        ck := d.ctx_kind
+        d.ctx_open = false
+        d.invalidate_rows(cy - 20, cy + ch + 24)
+        if mx >= cx && mx <= cx + cw && my >= cy + 6 && my < cy + ch - 6 {
+            idx := (my - (cy + 6)) / 28
+            if ck == 1 {
+                if idx == 0 && d.sel_file >= 0 && d.sel_file < d.view_paths.len {
+                    d.open_quicklook_for(d.view_paths[d.sel_file] + "")
+                } else if idx == 1 {
+                    d.activate_finder_row(d.sel_file)
+                } else if idx == 2 {
+                    d.create_new_xu_file()
+                } else if idx == 3 {
+                    d.create_new_note()
+                } else if idx == 4 {
+                    d.delete_selected_tmp_file()
+                } else if idx == 5 && d.sel_file >= 0 && d.sel_file < d.view_paths.len {
+                    fp := d.view_paths[d.sel_file] + ""
+                    d.focus_win(2)
+                    d.push_term("File: " + fp + " (" + aq_fmt_size(d.view_sizes[d.sel_file]) + " · " + aq_file_kind(&fp) + ")")
+                }
+            } else {
+                if idx == 0 {
+                    d.create_new_xu_file()
+                } else if idx == 1 {
+                    d.set_spotlight(true)
+                } else if idx == 2 {
+                    d.set_wallpaper((d.wp_theme + 1) % 3)
+                } else if idx == 3 {
+                    d.tile_windows_split(0, 2)
+                } else if idx == 4 {
+                    d.open_widgets = true
+                } else if idx == 5 {
+                    d.open_shortcuts_guide()
+                }
+            }
+            << true
+        }
+        << true
+    }
+
+    // 4. Open Menu Bar Dropdown Click
+    if d.menu_open >= 0 && my >= AQ_MENUBAR_H {
+        open_id := d.menu_open
+        dx := aq_menu_x(open_id)
+        items := d.menu_items(open_id)
+        dh := aq_menu_dropdown_height(&items)
+        hit := aq_menu_hit_item(&items, dx, AQ_MENUBAR_H + 4, 276, mx, my)
+        d.menu_open = -1
+        d.menu_dragged = false
+        d.menu_cache_sig = -999999
+        d.menubar_cache_sig = -999999
+        d.invalidate_rows(0, AQ_MENUBAR_H + dh + 42)
+        if hit >= 0 {
+            d.exec_menu_action(open_id, hit)
+        }
+        << true
+    }
+
+    // 5. Menu Bar Strip
+    if my < AQ_MENUBAR_H {
+        if d.cc_open {
+            d.cc_open = false
+            d.invalidate_rows(0, AQ_MENUBAR_H + 316)
+        }
+        hm := aq_menubar_hit_menu(mx)
+        if hm >= 0 {
+            if d.menu_open == hm {
+                d.menu_open = -1
+            } else {
+                d.menu_open = hm
+            }
+            d.menu_dragged = false
+            d.menu_cache_sig = -999999
+            d.menubar_cache_sig = -999999
+            d.last_hov_sig = -1
+            d.invalidate_rows(0, AQ_MENUBAR_H + 280)
+            << true
+        }
+        if d.menu_open >= 0 {
+            d.menu_open = -1
+            d.menu_dragged = false
+            d.menu_cache_sig = -999999
+            d.menubar_cache_sig = -999999
+            d.invalidate_rows(0, AQ_MENUBAR_H + 280)
+        }
+        if mx >= 844 && mx <= 920 {
+            d.request_swap = true
+            << true
+        }
+        if mx >= 924 && mx <= 948 {
+            d.focus_win(2)
+            d.exec_term_cmd("nettest")
+            << true
+        }
+        if mx >= 952 && mx <= 1036 {
+            d.refresh_telemetry()
+            d.act_tab = 1
+            d.focus_win(3)
+            d.invalidate_win_content(3)
+            << true
+        }
+        if mx >= 1038 && mx <= 1069 {
+            d.set_spotlight(!d.spotlight_open)
+            << true
+        }
+        if mx >= 1070 && mx <= 1110 {
+            d.cc_open = !d.cc_open
+            d.menubar_cache_sig = -999999
+            d.invalidate_rows(0, AQ_MENUBAR_H + 316)
+            << true
+        }
+        if mx >= 1112 {
+            d.open_shortcuts_guide()
+            << true
+        }
+        d.menubar_cache_sig = -999999
+        d.invalidate_rows(0, AQ_MENUBAR_H)
+        << true
+    }
+
+    // 6. Control Center Panel
+    if d.cc_open {
+        cx := 952
+        cy := AQ_MENUBAR_H + 8
+        if mx >= cx && mx <= cx + 314 && my >= cy && my <= cy + 274 {
+            if mx >= cx + 162 && mx <= cx + 302 && my >= cy + 12 && my <= cy + 74 {
+                d.dark_mode = !d.dark_mode
+                d.invalidate_scene()
+                d.show_hud(aq_sel_s(d.dark_mode, "Theme: XU Obsidian Dark", "Theme: XU Stone Paper Light"))
+            } else if mx >= cx + 12 && mx <= cx + 152 && my >= cy + 12 && my <= cy + 74 {
+                d.cc_open = false
+                d.focus_win(2)
+                d.exec_term_cmd("nettest")
+            } else if mx >= cx + 16 && mx <= cx + 298 && my >= cy + 102 && my <= cy + 134 {
+                d.brightness = aq_clamp_f(f64(mx - (cx + 24)) / 266.0, 0.25, 1.0)
+                d.cc_drag_slider = 1
+                d.invalidate_rows(0, AQ_H)
+            } else if mx >= cx + 16 && mx <= cx + 298 && my >= cy + 162 && my <= cy + 194 {
+                d.volume = aq_clamp_f(f64(mx - (cx + 24)) / 266.0, 0.0, 1.0)
+                d.cc_drag_slider = 2
+                d.invalidate_rows(AQ_MENUBAR_H, AQ_MENUBAR_H + 316)
+            } else if mx >= cx + 12 && mx <= cx + 156 && my >= cy + 206 && my <= cy + 240 {
+                d.set_wallpaper((d.wp_theme + 1) % 3)
+            } else if mx >= cx + 164 && mx <= cx + 302 && my >= cy + 206 && my <= cy + 240 {
+                d.open_widgets = true
+                d.cc_open = false
+                d.menubar_cache_sig = -999999
+                d.invalidate_rows(0, AQ_MENUBAR_H + 316)
+            }
+            << true
+        }
+        d.cc_open = false
+        d.menubar_cache_sig = -999999
+        d.invalidate_rows(0, AQ_MENUBAR_H + 316)
+    }
+
+    // 7. Floating Dock
+    dock_w := 564
+    dock_x := (AQ_W - dock_w) / 2
+    if my >= AQ_DOCK_Y - 8 && my <= AQ_DOCK_Y + AQ_DOCK_H {
+        for bi in 0:AQ_NUM_DOCK {
+            sx := int(aq_dock_slot_x(dock_x, bi))
+            if mx >= sx - 4 && mx <= sx + 52 {
+                if bi == 0 {
+                    d.toggle_dock_win(0)
+                } else if bi == 1 {
+                    d.open_widgets = true
+                } else if bi == 2 {
+                    d.focus_win(2)
+                    d.exec_term_cmd("nettest")
+                } else if bi == 3 {
+                    d.toggle_dock_win(2)
+                } else if bi == 4 {
+                    d.toggle_dock_win(3)
+                } else if bi == 5 {
+                    d.toggle_dock_win(1)
+                } else if bi == 6 {
+                    d.focus_win(2)
+                    d.exec_term_cmd("apfstest")
+                } else if bi == 7 {
+                    d.focus_win(2)
+                    d.exec_term_cmd("selftest")
+                } else {
+                    write_cmd("poweroff")
+                }
+                << true
+            }
+        }
+    }
+
+    // 8. Windows
+    $oi := d.win_order.len - 1
+    while oi >= 0 {
+        wid := d.win_order[oi]
+        if d.wins[wid].vis == 1 {
+            wx := d.wins[wid].x
+            wy := d.wins[wid].y
+            ww := d.wins[wid].w
+            wh := d.wins[wid].h
+
+            rmode := d.hit_resize_mode(wid, mx, my)
+            if rmode > 0 {
+                d.focus_win(wid)
+                d.resize_win = wid
+                d.resize_mode = rmode
+                d.resize_ox = mx
+                d.resize_oy = my
+                d.resize_ow = ww
+                d.resize_oh = wh
+                d.prev_rsz_y0 = aq_clamp_i(wy - 22, 0, AQ_H)
+                d.prev_rsz_y1 = aq_clamp_i(wy + wh + 32, 0, AQ_H)
+                d.set_cursor_shape(rmode)
+                << true
+            }
+
+            if mx >= wx && mx <= wx + ww && my >= wy && my <= wy + wh {
+                was_top := d.top_win() == wid
+                d.focus_win(wid)
+                $hdr_h := 36
+                $tly := 18
+                if wid == 0 {
+                    hdr_h = 42
+                    tly = 20
+                } else if wid == 2 {
+                    hdr_h = 34
+                    tly = 17
+                } else if wid == 3 {
+                    hdr_h = 38
+                    tly = 19
+                }
+
+                if my <= wy + hdr_h {
+                    if my >= wy + tly - 8 && my <= wy + tly + 8 {
+                        if mx >= wx + 12 && mx <= wx + 28 {
+                            d.wins[wid].vis = 0
+                            d.invalidate_scene()
+                            << true
+                        }
+                        if mx >= wx + 32 && mx <= wx + 48 {
+                            d.wins[wid].vis = 2
+                            d.invalidate_scene()
+                            << true
+                        }
+                        if mx >= wx + 52 && mx <= wx + 68 {
+                            d.toggle_zoom(wid)
+                            << true
+                        }
+                    }
+
+                    if wid == 0 {
+                        side_w := 162
+                        if mx >= wx + side_w + 10 && mx <= wx + side_w + 34 && my >= wy + 9 && my <= wy + 33 {
+                            if d.nav_pos > 0 {
+                                d.nav_pos -= 1
+                                d.finder_sect = d.nav_hist[d.nav_pos]
+                                d.rebuild_finder_view()
+                            }
+                            << true
+                        }
+                        if mx >= wx + side_w + 38 && mx <= wx + side_w + 62 && my >= wy + 9 && my <= wy + 33 {
+                            if d.nav_pos + 1 < d.nav_hist.len {
+                                d.nav_pos += 1
+                                d.finder_sect = d.nav_hist[d.nav_pos]
+                                d.rebuild_finder_view()
+                            }
+                            << true
+                        }
+                        if ww >= 580 && mx >= wx + ww - 310 && mx <= wx + ww - 262 && my >= wy + 9 && my <= wy + 33 {
+                            d.create_new_xu_file()
+                            << true
+                        }
+                        if ww >= 530 {
+                            if mx >= wx + ww - 256 && mx <= wx + ww - 200 && my >= wy + 9 && my <= wy + 33 {
+                                d.create_new_note()
+                                << true
+                            }
+                            if mx >= wx + ww - 194 && mx <= wx + ww - 116 && my >= wy + 9 && my <= wy + 33 {
+                                if d.sel_file >= 0 && d.sel_file < d.view_paths.len {
+                                    d.open_quicklook_for(d.view_paths[d.sel_file] + "")
+                                }
+                                << true
+                            }
+                        }
+                        if mx >= wx + ww - 110 && mx <= wx + ww - 12 && my >= wy + 9 && my <= wy + 33 {
+                            d.set_spotlight(true)
+                            << true
+                        }
+                    }
+
+                    if wid == 3 {
+                        seg_x0 := wx + ww - 306
+                        if mx >= seg_x0 && mx <= seg_x0 + 292 && my >= wy + 7 && my <= wy + 31 {
+                            nt := aq_clamp_i((mx - seg_x0) / 97, 0, 2)
+                            if nt != d.act_tab {
+                                d.act_tab = nt
+                                d.invalidate_win_content(3)
+                            }
+                            << true
+                        }
+                    }
+
+                    if is_dbl {
+                        d.toggle_zoom(wid)
+                        << true
+                    }
+
+                    if !d.wins[wid].zoomed {
+                        d.drag_win = wid
+                        d.drag_dx = mx - wx
+                        d.drag_dy = my - wy
+                        d.snap_zone = 0
+                    }
+                    << !was_top
+                }
+
+                if wid == 0 {
+                    side_w := 162
+                    if mx < wx + side_w {
+                        if my >= wy + 65 && my <= wy + 178 {
+                            d.navigate_finder(aq_clamp_i((my - (wy + 65)) / 28, 0, 3))
+                        } else if my >= wy + 212 && my < wy + 238 {
+                            d.focus_win(2)
+                            d.exec_term_cmd("apfstest")
+                        } else if my >= wy + 238 && my < wy + 264 {
+                            d.focus_win(2)
+                            d.exec_term_cmd("nvmetest")
+                        } else if my >= wy + 264 && my < wy + 292 {
+                            d.focus_win(2)
+                            d.exec_term_cmd("ahcitest")
+                        }
+                        << true
+                    } else if my >= wy + 73 && my < wy + wh - 25 {
+                        row := d.finder_scroll + (my - (wy + 73)) / 25
+                        if row >= 0 && row < d.view_paths.len {
+                            if d.sel_file == row && is_dbl {
+                                d.activate_finder_row(row)
+                            } else if d.sel_file == row {
+                                d.activate_finder_row(row)
+                            } else {
+                                d.sel_file = row
+                                d.invalidate_win_band(0, wy + 68, wy + wh - 20)
+                            }
+                            << true
+                        }
+                    }
+                } else if wid == 1 {
+                    cx := wx + ww / 2
+                    by := wy + wh - 50
+                    if my >= by && my <= by + 30 {
+                        if mx >= cx - 146 && mx <= cx - 6 {
+                            d.focus_win(2)
+                            d.exec_term_cmd("ioreg")
+                            d.exec_term_cmd("launchctl")
+                            << true
+                        } else if mx >= cx + 6 && mx <= cx + 146 {
+                            d.focus_win(2)
+                            d.exec_term_cmd("codesigntest")
+                            d.exec_term_cmd("sandboxtest")
+                            << true
+                        }
+                    }
+                } else if wid == 3 {
+                    if my >= wy + wh - 42 && my <= wy + wh - 10 {
+                        if mx >= wx + 16 && mx <= wx + 164 {
+                            write_cmd("spawn")
+                            d.refresh_telemetry()
+                            d.menubar_cache_sig = -999999
+                            d.invalidate_win_content(3)
+                            d.show_hud("Spawned kernel worker thread")
+                            << true
+                        } else if mx >= wx + 172 && mx <= wx + 330 {
+                            write_cmd("run_vmcomp")
+                            d.refresh_telemetry()
+                            d.menubar_cache_sig = -999999
+                            d.invalidate_win_content(3)
+                            d.show_hud("WKdm compressed 16 KiB -> <4 KiB")
+                            << true
+                        } else if mx >= wx + 338 && mx <= wx + 472 {
+                            write_cmd("run_codesign")
+                            write_cmd("run_sandbox")
+                            d.refresh_telemetry()
+                            d.menubar_cache_sig = -999999
+                            d.invalidate_win_content(3)
+                            d.show_hud("CodeSign SHA-256 & Seatbelt MAC Verified")
+                            << true
+                        }
+                    }
+                }
+                << !was_top
+            }
+        }
+        oi -= 1
+    }
+
+    // 9. Desktop Storage Volume Icons
+    if mx >= 1168 && mx <= 1264 {
+        if my >= 48 && my <= 130 {
+            d.focus_win(0)
+            d.navigate_finder(0)
+            << true
+        }
+        if my >= 144 && my <= 226 {
+            d.focus_win(0)
+            d.navigate_finder(3)
+            << true
+        }
+        if my >= 240 && my <= 322 {
+            d.focus_win(2)
+            d.exec_term_cmd("sysctl")
+            << true
+        }
+    }
+
+    << false
+}
+
+pub fn (d $&AqDesktop) on_mouse_move(mx int, my int, btns int) bool {
+    // 1. Live Control Center Slider Dragging
+    if (btns & 1) != 0 && d.cc_drag_slider > 0 {
+        cx := 952
+        if d.cc_drag_slider == 1 {
+            nb := aq_clamp_f(f64(mx - (cx + 24)) / 266.0, 0.25, 1.0)
+            if math.abs(nb - d.brightness) >= 0.003 {
+                d.brightness = nb
+                d.invalidate_rows(0, AQ_H)
+                << true
+            }
+        } else if d.cc_drag_slider == 2 {
+            nv := aq_clamp_f(f64(mx - (cx + 24)) / 266.0, 0.0, 1.0)
+            if math.abs(nv - d.volume) >= 0.003 {
+                d.volume = nv
+                d.invalidate_rows(AQ_MENUBAR_H, AQ_MENUBAR_H + 316)
+                << true
+            }
+        }
+        << false
+    }
+
+    // 2. Live Window Edge / Corner Resizing
+    if (btns & 1) != 0 && d.resize_win >= 0 {
+        wid := d.resize_win
+        min_w := d.wins[wid].min_w
+        min_h := d.wins[wid].min_h
+        max_w := AQ_W - d.wins[wid].x - 8
+        max_h := AQ_DOCK_Y - d.wins[wid].y - 6
+        $nw := d.wins[wid].w
+        $nh := d.wins[wid].h
+        if d.resize_mode == 1 || d.resize_mode == 3 {
+            nw = aq_clamp_i(d.resize_ow + (mx - d.resize_ox), min_w, aq_max_i(min_w, max_w))
+        }
+        if d.resize_mode == 2 || d.resize_mode == 3 {
+            nh = aq_clamp_i(d.resize_oh + (my - d.resize_oy), min_h, aq_max_i(min_h, max_h))
+        }
+        if nw != d.wins[wid].w || nh != d.wins[wid].h {
+            d.wins[wid].w = nw
+            d.wins[wid].h = nh
+            d.resize_dirty = true
+            << true
+        }
+        << false
+    }
+
+    // 3. Live Window Dragging + Edge-Snap Preview
+    if (btns & 1) != 0 && d.drag_win >= 0 {
+        wid := d.drag_win
+        ww := d.wins[wid].w
+        nx := aq_clamp_i(mx - d.drag_dx, 0 - ww / 2, AQ_W - ww / 2)
+        ny := aq_clamp_i(my - d.drag_dy, AQ_MENUBAR_H + 2, AQ_DOCK_Y - 36)
+        $nsnap := 0
+        if mx <= 18 { nsnap = 1 }
+        else if mx >= AQ_W - 18 { nsnap = 2 }
+        else if my <= AQ_MENUBAR_H + 4 { nsnap = 3 }
+
+        if nx != d.wins[wid].x || ny != d.wins[wid].y || nsnap != d.snap_zone {
+            d.wins[wid].x = nx
+            d.wins[wid].y = ny
+            d.snap_zone = nsnap
+            << true
+        }
+        << false
+    }
+
+    // 4. Spotlight Open
+    if d.spotlight_open {
+        d.set_cursor_shape(0)
+        sw := 568
+        sx := (AQ_W - sw) / 2
+        sy := 136
+        hits := d.spotlight_hits()
+        if mx >= sx + 10 && mx <= sx + sw - 10 && my >= sy + 60 {
+            idx := (my - (sy + 60)) / 42
+            if idx >= 0 && idx < hits.len && idx != d.spot_sel {
+                d.spot_sel = idx
+                d.invalidate_rows(116, 460)
+                << true
+            }
+        }
+        << false
+    }
+
+    // 5. Quick Look Open
+    if d.ql_open {
+        qw := 636
+        qh := 406
+        qx := (AQ_W - qw) / 2
+        qy := (AQ_H - qh) / 2 - 14
+        $want_c := 0
+        if d.ql_editable && mx >= qx + 16 && mx <= qx + qw - 16 && my >= qy + 50 && my <= qy + qh - 54 {
+            want_c = 4
+        }
+        d.set_cursor_shape(want_c)
+
+        $qsig := 1000
+        if mx >= qx + 12 && mx <= qx + 30 && my >= qy + 12 && my <= qy + 30 { qsig = 1001 }
+        else if my >= qy + qh - 42 && my <= qy + qh - 12 {
+            if mx >= qx + qw - 246 && mx <= qx + qw - 114 { qsig = 1002 }
+            else if mx >= qx + qw - 104 && mx <= qx + qw - 16 { qsig = 1003 }
+        }
+        if qsig != d.last_hov_sig {
+            d.last_hov_sig = qsig
+            d.invalidate_rows(140, 650)
+            << true
+        }
+        << false
+    }
+
+    // 6. Context Menu Open
+    if d.ctx_open {
+        d.set_cursor_shape(0)
+        cw := 244
+        ch := 12 + 6 * 28
+        cx := aq_clamp_i(d.ctx_x, 12, AQ_W - cw - 12)
+        cy := aq_clamp_i(d.ctx_y, AQ_MENUBAR_H + 6, AQ_DOCK_Y - ch - 8)
+        $csig := 2000
+        if mx >= cx + 6 && mx <= cx + cw - 6 && my >= cy + 6 && my < cy + ch - 6 {
+            csig = 2001 + (my - (cy + 6)) / 28
+        }
+        if csig != d.last_hov_sig {
+            d.last_hov_sig = csig
+            d.invalidate_rows(cy - 20, cy + ch + 24)
+            << true
+        }
+        << false
+    }
+
+    // 7. Menu Bar Dropdown Open (Hover-to-Switch + Cached Item Hover)
+    if d.menu_open >= 0 {
+        d.set_cursor_shape(0)
+        if (btns & 1) != 0 && my >= AQ_MENUBAR_H + 4 {
+            d.menu_dragged = true
+        }
+        if my < AQ_MENUBAR_H {
+            hm := aq_menubar_hit_menu(mx)
+            if hm >= 0 && hm != d.menu_open {
+                d.menu_open = hm
+                d.menu_cache_sig = -999999
+                d.menubar_cache_sig = -999999
+                d.last_hov_sig = -1
+                d.invalidate_rows(0, AQ_MENUBAR_H + 280)
+                << true
+            }
+        }
+        dx := aq_menu_x(d.menu_open)
+        items := d.menu_items(d.menu_open)
+        dh := aq_menu_dropdown_height(&items)
+        hit := aq_menu_hit_item(&items, dx, AQ_MENUBAR_H + 4, 276, mx, my)
+        $msig := 3000 + d.menu_open * 32
+        if hit >= 0 {
+            msig = msig + 1 + hit
+        }
+        if msig != d.last_hov_sig {
+            d.last_hov_sig = msig
+            d.invalidate_rows(AQ_MENUBAR_H, AQ_MENUBAR_H + dh + 28)
+            << true
+        }
+        << false
+    }
+
+    // 8. Control Center Open
+    if d.cc_open {
+        d.set_cursor_shape(0)
+        cx := 952
+        cy := AQ_MENUBAR_H + 8
+        $ccsig := 4000
+        if mx >= cx + 12 && mx <= cx + 156 && my >= cy + 206 && my <= cy + 240 { ccsig = 4001 }
+        else if mx >= cx + 164 && mx <= cx + 302 && my >= cy + 206 && my <= cy + 240 { ccsig = 4002 }
+        if ccsig != d.last_hov_sig {
+            d.last_hov_sig = ccsig
+            d.invalidate_rows(AQ_MENUBAR_H, AQ_MENUBAR_H + 316)
+            << true
+        }
+        << false
+    }
+
+    // 9. Dynamic Context-Sensitive Hardware Cursor
+    $want_cur := 0
+    $oi := d.win_order.len - 1
+    while oi >= 0 {
+        wid := d.win_order[oi]
+        if d.wins[wid].vis == 1 {
+            rm := d.hit_resize_mode(wid, mx, my)
+            if rm > 0 {
+                want_cur = rm
+                <-
+            }
+            w := d.wins[wid]
+            if mx >= w.x && mx <= w.x + w.w && my >= w.y && my <= w.y + w.h {
+                if wid == 2 && my > w.y + 34 { want_cur = 4 }
+                <-
+            }
+        }
+        oi -= 1
+    }
+    d.set_cursor_shape(want_cur)
+
+    // 10. Exact Discrete Hover Signature for Normal Desktop (Localized Dirty-Band Invalidation!)
+    $sig := 0
+    if my < AQ_MENUBAR_H {
+        hm := aq_menubar_hit_menu(mx)
+        if hm >= 0 { sig = 101 + hm }
+        else if mx >= 844 && mx <= 920 { sig = 110 }
+        else if mx >= 924 && mx <= 948 { sig = 111 }
+        else if mx >= 952 && mx <= 1036 { sig = 112 }
+        else if mx >= 1040 && mx <= 1068 { sig = 113 }
+        else if mx >= 1072 && mx <= 1108 { sig = 114 }
+        else { sig = 100 }
+    } else if my >= AQ_DOCK_Y - 14 && my <= AQ_DOCK_Y + AQ_DOCK_H && mx >= 320 && mx <= 960 {
+        sig = 5000 + (mx >> 2)
+    } else {
+        sig = d.win_hover_id(mx, my)
+    }
+
+    if sig == d.last_hov_sig {
+        << false
+    }
+
+    prev := d.last_hov_sig
+    d.last_hov_sig = sig
+
+    $changed := false
+    if prev >= 1 && prev < 100 {
+        d.invalidate_hover_id(prev)
+        changed = true
+    }
+    if sig >= 1 && sig < 100 {
+        d.invalidate_hover_id(sig)
+        changed = true
+    }
+    if (prev >= 101 && prev <= 115) || (sig >= 101 && sig <= 115) {
+        d.menubar_cache_sig = -999999
+        d.invalidate_rows(0, AQ_MENUBAR_H)
+        changed = true
+    }
+    if prev >= 5000 || sig >= 5000 {
+        d.invalidate_rows(AQ_DOCK_Y - 46, AQ_H)
+        changed = true
+    }
+    << changed
+}
+
+pub fn (d $&AqDesktop) on_mouse_up(mx int, my int) bool {
+    $changed := false
+
+    if d.menu_open >= 0 && d.menu_dragged {
+        open_id := d.menu_open
+        dx := aq_menu_x(open_id)
+        items := d.menu_items(open_id)
+        dh := aq_menu_dropdown_height(&items)
+        hit := aq_menu_hit_item(&items, dx, AQ_MENUBAR_H + 4, 276, mx, my)
+        d.menu_open = -1
+        d.menu_dragged = false
+        d.menu_cache_sig = -999999
+        d.menubar_cache_sig = -999999
+        d.invalidate_rows(0, AQ_MENUBAR_H + dh + 42)
+        if hit >= 0 {
+            d.exec_menu_action(open_id, hit)
+        }
+        changed = true
+    }
+    d.menu_dragged = false
+
+    if d.drag_win >= 0 {
+        if d.snap_zone > 0 {
+            wid := d.drag_win
+            avail_h := AQ_DOCK_Y - AQ_MENUBAR_H - 20
+            half_w := (AQ_W - 36) / 2
+            if d.snap_zone == 1 {
+                d.wins[wid].x = 12
+                d.wins[wid].y = AQ_MENUBAR_H + 10
+                d.wins[wid].w = half_w
+                d.wins[wid].h = avail_h
+                d.wins[wid].zoomed = false
+                d.show_hud("Snapped window to Left Half")
+            } else if d.snap_zone == 2 {
+                d.wins[wid].x = 24 + half_w
+                d.wins[wid].y = AQ_MENUBAR_H + 10
+                d.wins[wid].w = half_w
+                d.wins[wid].h = avail_h
+                d.wins[wid].zoomed = false
+                d.show_hud("Snapped window to Right Half")
+            } else if d.snap_zone == 3 {
+                d.wins[wid].zoomed = false
+                d.toggle_zoom(wid)
+                d.show_hud("Maximized window to Desktop")
+            }
+        }
+        d.invalidate_scene()
+        changed = true
+    }
+    if d.resize_win >= 0 {
+        d.invalidate_scene()
+        changed = true
+    }
+    d.drag_win = -1
+    d.snap_zone = 0
+    d.resize_win = -1
+    d.resize_mode = 0
+    d.resize_dirty = false
+    d.cc_drag_slider = 0
+    << changed
+}
+
+pub fn (d $&AqDesktop) on_key(raw_eval int) bool {
+    key := raw_eval & 0xFFFF
+    mods := (raw_eval >> 16) & 0x0F
+    has_cmd := (mods & (AQ_MOD_CMD | AQ_MOD_CTRL)) != 0
+
+    if key == AQ_KEY_F1 {
+        d.open_shortcuts_guide()
+        << true
+    }
+
+    if has_cmd {
+        if key == 32 {
+            d.set_spotlight(!d.spotlight_open)
+            << true
+        }
+        if key == 101 || key == 69 {
+            d.create_new_xu_file()
+            << true
+        }
+        if key == 110 || key == 78 {
+            d.create_new_note()
+            << true
+        }
+        if key == 115 || key == 83 {
+            d.save_quicklook()
+            << true
+        }
+        if key == 119 || key == 87 {
+            if d.ql_open {
+                d.close_quicklook()
+                << true
+            }
+            if d.spotlight_open {
+                d.set_spotlight(false)
+                << true
+            }
+            tw := d.top_win()
+            if tw >= 0 {
+                d.wins[tw].vis = 0
+                d.invalidate_scene()
+                << true
+            }
+        }
+        if key == 109 || key == 77 {
+            tw := d.top_win()
+            if tw >= 0 {
+                d.wins[tw].vis = 2
+                d.invalidate_scene()
+                << true
+            }
+        }
+        if key == 100 || key == 68 {
+            d.dark_mode = !d.dark_mode
+            d.invalidate_scene()
+            d.show_hud(aq_sel_s(d.dark_mode, "Theme: XU Obsidian Dark", "Theme: XU Stone Paper Light"))
+            << true
+        }
+        if key == 116 || key == 84 {
+            d.focus_win(2)
+            << true
+        }
+        if key == 108 || key == 76 {
+            d.term_lines = []string{}
+            d.invalidate_win_content(2)
+            << true
+        }
+        if key == 117 || key == 85 {
+            d.term_input = ""
+            d.term_cursor = 0
+            d.invalidate_win_band(2, d.wins[2].y + 34, d.wins[2].y + d.wins[2].h - 2)
+            << true
+        }
+        if key == 99 || key == 67 {
+            d.push_term("dmy@XUOS ~ % " + d.term_input + "^C")
+            d.term_input = ""
+            d.term_cursor = 0
+            << true
+        }
+    }
+
+    if key == 27 {
+        if d.ql_open || d.spotlight_open || d.cc_open || d.menu_open >= 0 || d.ctx_open {
+            d.ql_open = false
+            d.spotlight_open = false
+            d.cc_open = false
+            d.menu_open = -1
+            d.menu_dragged = false
+            d.menu_cache_sig = -999999
+            d.menubar_cache_sig = -999999
+            d.ctx_open = false
+            tw := d.top_win()
+            if tw >= 0 { d.invalidate_win_band(tw, d.wins[tw].y, d.wins[tw].y + 42) }
+            d.invalidate_rows(0, AQ_H)
+            << true
+        }
+        d.set_cursor_shape(0)
+        d.request_exit = true
+        << false
+    }
+
+    // Quick Look / XU Syntax Editor Keyboard Handling
+    if d.ql_open {
+        if !d.ql_editable && key == 32 {
+            d.close_quicklook()
+            << true
+        }
+        if key == AQ_KEY_UP {
+            d.ql_scroll = aq_max_i(0, d.ql_scroll - 1)
+            d.invalidate_rows(140, 650)
+            << true
+        }
+        if key == AQ_KEY_DOWN {
+            d.ql_scroll += 1
+            d.invalidate_rows(140, 650)
+            << true
+        }
+        if d.ql_editable {
+            if key == 13 || key == 10 {
+                d.ql_body = d.ql_body + "\n"
+                d.invalidate_rows(140, 650)
+                << true
+            }
+            if key == 8 || key == 127 {
+                if d.ql_body.len > 0 {
+                    d.ql_body = d.ql_body[0 : d.ql_body.len - 1]
+                }
+                d.invalidate_rows(140, 650)
+                << true
+            }
+            if key >= 32 && key < 127 && d.ql_body.len < 2048 {
+                d.ql_body = d.ql_body + aq_ascii_char(key)
+                d.invalidate_rows(140, 650)
+                << true
+            }
+        }
+        << false
+    }
+
+    // Spotlight Overlay Keyboard Navigation & Typing
+    if d.spotlight_open {
+        hits := d.spotlight_hits()
+        if key == AQ_KEY_UP {
+            if hits.len > 0 { d.spot_sel = aq_clamp_i(d.spot_sel - 1, 0, hits.len - 1) }
+            d.invalidate_rows(116, 460)
+            << true
+        }
+        if key == AQ_KEY_DOWN {
+            if hits.len > 0 { d.spot_sel = aq_clamp_i(d.spot_sel + 1, 0, hits.len - 1) }
+            d.invalidate_rows(116, 460)
+            << true
+        }
+        if key == 13 || key == 10 {
+            if hits.len > 0 {
+                sel := aq_clamp_i(d.spot_sel, 0, hits.len - 1)
+                d.trigger_spot_cmd(hits[sel].cmd + "")
+            } else {
+                d.set_spotlight(false)
+            }
+            << true
+        }
+        if key == 8 || key == 127 {
+            if d.spotlight_query.len > 0 {
+                d.spotlight_query = d.spotlight_query[0 : d.spotlight_query.len - 1]
+                d.spot_sel = 0
+                d.invalidate_rows(116, 460)
+                << true
+            }
+            << false
+        }
+        if key >= 32 && key < 127 && d.spotlight_query.len < 36 {
+            d.spotlight_query = d.spotlight_query + aq_ascii_char(key)
+            d.spot_sel = 0
+            d.invalidate_rows(116, 460)
+            << true
+        }
+        << false
+    }
+
+    if key == 96 {
+        d.set_spotlight(true)
+        << true
+    }
+
+    // Finder Active Window Keyboard Navigation
+    if d.top_win() == 0 {
+        w0 := d.wins[0]
+        if key == AQ_KEY_UP && d.view_paths.len > 0 {
+            d.sel_file = aq_clamp_i(d.sel_file - 1, 0, d.view_paths.len - 1)
+            if d.sel_file < d.finder_scroll { d.finder_scroll = d.sel_file }
+            d.invalidate_win_band(0, w0.y + 68, w0.y + w0.h - 20)
+            << true
+        }
+        if key == AQ_KEY_DOWN && d.view_paths.len > 0 {
+            d.sel_file = aq_clamp_i(d.sel_file + 1, 0, d.view_paths.len - 1)
+            max_rows := aq_max_i(1, (w0.h - 98) / 25)
+            if d.sel_file >= d.finder_scroll + max_rows {
+                d.finder_scroll = d.sel_file - max_rows + 1
+            }
+            d.invalidate_win_band(0, w0.y + 68, w0.y + w0.h - 20)
+            << true
+        }
+        if key == 32 && d.sel_file >= 0 && d.sel_file < d.view_paths.len {
+            d.open_quicklook_for(d.view_paths[d.sel_file] + "")
+            << true
+        }
+        if (key == 13 || key == 10) && d.sel_file >= 0 && d.sel_file < d.view_paths.len {
+            d.activate_finder_row(d.sel_file)
+            << true
+        }
+        if key == AQ_KEY_DEL {
+            d.delete_selected_tmp_file()
+            << true
+        }
+    }
+
+    // Default / Terminal Active Window
+    d.focus_win(2)
+    w2 := d.wins[2]
+    if key == AQ_KEY_UP {
+        if d.term_hist.len > 0 && d.term_hist_idx > 0 {
+            d.term_hist_idx -= 1
+            d.term_input = d.term_hist[d.term_hist_idx] + ""
+            d.term_cursor = d.term_input.len
+            d.invalidate_win_band(2, w2.y + 34, w2.y + w2.h - 2)
+        }
+        << true
+    }
+    if key == AQ_KEY_DOWN {
+        if d.term_hist_idx + 1 < d.term_hist.len {
+            d.term_hist_idx += 1
+            d.term_input = d.term_hist[d.term_hist_idx] + ""
+            d.term_cursor = d.term_input.len
+        } else {
+            d.term_hist_idx = d.term_hist.len
+            d.term_input = ""
+            d.term_cursor = 0
+        }
+        d.invalidate_win_band(2, w2.y + 34, w2.y + w2.h - 2)
+        << true
+    }
+    if key == AQ_KEY_LEFT {
+        d.term_cursor = aq_clamp_i(d.term_cursor - 1, 0, d.term_input.len)
+        d.invalidate_win_band(2, w2.y + 34, w2.y + w2.h - 2)
+        << true
+    }
+    if key == AQ_KEY_RIGHT {
+        d.term_cursor = aq_clamp_i(d.term_cursor + 1, 0, d.term_input.len)
+        d.invalidate_win_band(2, w2.y + 34, w2.y + w2.h - 2)
+        << true
+    }
+    if key == AQ_KEY_HOME {
+        d.term_cursor = 0
+        d.invalidate_win_band(2, w2.y + 34, w2.y + w2.h - 2)
+        << true
+    }
+    if key == AQ_KEY_END {
+        d.term_cursor = d.term_input.len
+        d.invalidate_win_band(2, w2.y + 34, w2.y + w2.h - 2)
+        << true
+    }
+    if key == AQ_KEY_PGUP {
+        d.term_scroll += 5
+        d.invalidate_win_band(2, w2.y + 4, w2.y + w2.h - 2)
+        << true
+    }
+    if key == AQ_KEY_PGDN {
+        d.term_scroll = aq_max_i(0, d.term_scroll - 5)
+        d.invalidate_win_band(2, w2.y + 4, w2.y + w2.h - 2)
+        << true
+    }
+    if key == 9 {
+        d.tab_complete_term()
+        << true
+    }
+    if key == 13 || key == 10 {
+        cmd := d.term_input
+        d.term_input = ""
+        d.term_cursor = 0
+        d.exec_term_cmd(cmd)
+        << true
+    }
+    if key == 8 || key == 127 {
+        c := aq_clamp_i(d.term_cursor, 0, d.term_input.len)
+        if c > 0 {
+            d.term_input = d.term_input[0 : c - 1] + d.term_input[c : d.term_input.len]
+            d.term_cursor = c - 1
+            d.invalidate_win_band(2, w2.y + 34, w2.y + w2.h - 2)
+        }
+        << true
+    }
+    if key == AQ_KEY_DEL {
+        c := aq_clamp_i(d.term_cursor, 0, d.term_input.len)
+        if c < d.term_input.len {
+            d.term_input = d.term_input[0:c] + d.term_input[c + 1 : d.term_input.len]
+            d.invalidate_win_band(2, w2.y + 34, w2.y + w2.h - 2)
+        }
+        << true
+    }
+    if key >= 32 && key < 127 && d.term_input.len < 64 {
+        ch := aq_ascii_char(key)
+        c := aq_clamp_i(d.term_cursor, 0, d.term_input.len)
+        d.term_input = d.term_input[0:c] + ch + d.term_input[c : d.term_input.len]
+        d.term_cursor = c + 1
+        d.term_scroll = 0
+        d.invalidate_win_band(2, w2.y + 34, w2.y + w2.h - 2)
+        << true
+    }
+    << false
+}

@@ -1,0 +1,4204 @@
+@main
+
+#math
+#os
+#strconv
+#strings
+#time
+#ui/font
+#unicode/utf8
+
+const AQ_W = 1280
+const AQ_H = 800
+const AQ_MENUBAR_H = 28
+const AQ_DOCK_Y = 716
+const AQ_DOCK_H = 70
+const AQ_NUM_WINS = 4
+const AQ_NUM_DOCK = 9
+
+// Special key codes & modifier bits from input.xu
+const AQ_KEY_UP = 256
+const AQ_KEY_DOWN = 257
+const AQ_KEY_LEFT = 258
+const AQ_KEY_RIGHT = 259
+const AQ_KEY_HOME = 260
+const AQ_KEY_END = 261
+const AQ_KEY_PGUP = 262
+const AQ_KEY_PGDN = 263
+const AQ_KEY_DEL = 264
+const AQ_KEY_F1 = 270
+
+const AQ_MOD_SHIFT = 1
+const AQ_MOD_CTRL = 2
+const AQ_MOD_ALT = 4
+const AQ_MOD_CMD = 8
+
+// Official XU Brand Master Manual v2.6.0 Tokens (`brand/VI_MANUAL.md`)
+const XU_BRAND_500 = 0xE11D48
+const XU_BRAND_600 = 0xBE123C
+const XU_BRAND_700 = 0x881337
+const XU_BRAND_GLOW = 0xFF385C
+const XU_AMBER = 0xF59E0B
+const XU_GOLD = 0xFBBF24
+const XU_SUCCESS = 0x10B981
+const XU_MINT = 0x34D399
+const XU_INFO = 0x06B6D4
+const XU_SKY = 0x38BDF8
+const XU_BLUE = 0x60A5FA
+const XU_PURPLE = 0xA855F7
+const XU_PINK = 0xEC4899
+
+const XU_DARK_VOID = 0x050508
+const XU_DARK_CANVAS = 0x0A090D
+const XU_DARK_SURFACE = 0x121018
+const XU_DARK_ELEVATED = 0x1A1824
+const XU_DARK_BORDER = 0x2A2738
+const XU_DARK_TEXT = 0xF8FAFC
+const XU_DARK_MUTED = 0x94A3B8
+
+const XU_LIGHT_CANVAS = 0xF1F3F5
+const XU_LIGHT_SURFACE = 0xFFFFFF
+const XU_LIGHT_ELEVATED = 0xFAF9F6
+const XU_LIGHT_BORDER = 0xE2E5EA
+const XU_LIGHT_TEXT = 0x111827
+const XU_LIGHT_MUTED = 0x78716C
+
+struct XuRgbaSample {
+    r int
+    g int
+    b int
+    a int
+}
+
+struct AqBand {
+    y0 int
+    y1 int
+}
+
+pub struct AqMenuItem {
+    pub label string
+    pub shortcut string
+    pub active bool
+    pub sep_after bool
+}
+
+// Window IDs: 0 = Finder, 1 = About XUOS Studio, 2 = Terminal, 3 = Activity Monitor
+pub struct AqWin {
+    pub x int
+    pub y int
+    pub w int
+    pub h int
+    pub sx int
+    pub sy int
+    pub sw int
+    pub sh int
+    pub min_w int
+    pub min_h int
+    pub vis int      // 0 = closed, 1 = visible, 2 = minimized
+    pub zoomed bool
+}
+
+pub struct AqSpotHit {
+    pub title string
+    pub subtitle string
+    pub cmd string
+    pub badge_rgb int
+}
+
+pub struct AqDesktop {
+    pub is_macos bool
+    pub dark_mode bool
+    pub cc_open bool
+    pub cc_drag_slider int // 0 = none, 1 = brightness, 2 = volume
+    pub spotlight_open bool
+    pub spotlight_query string
+    pub spot_sel int
+    pub menu_open int      // -1 = none, 0=XU, 1=App, 2=File, 3=Edit, 4=View, 5=Go, 6=Window, 7=Help
+    pub menu_dragged bool
+    pub ctx_open bool
+    pub ctx_kind int       // 0 = desktop, 1 = finder file
+    pub ctx_x int
+    pub ctx_y int
+    pub ql_open bool
+    pub ql_editable bool
+    pub ql_path string
+    pub ql_kind string
+    pub ql_body string
+    pub ql_scroll int
+    pub wp_theme int       // 0 = XU Cyber-Oracle, 1 = Sonoma Horizon, 2 = Sequoia Sunset
+    pub open_widgets bool
+    pub request_swap bool
+    pub request_exit bool
+    pub drag_win int
+    pub drag_dx int
+    pub drag_dy int
+    pub snap_zone int      // 0 = none, 1 = left half, 2 = right half, 3 = full desktop
+    pub resize_win int
+    pub resize_mode int    // 0 = none, 1 = right, 2 = bottom, 3 = corner
+    pub resize_ox int
+    pub resize_oy int
+    pub resize_ow int
+    pub resize_oh int
+    pub cur_shape int      // 0 = arrow, 1 = EW, 2 = NS, 3 = NWSE, 4 = I-Beam
+    pub last_click_x int
+    pub last_click_y int
+    pub last_click_tick int
+    pub note_seq int
+    pub sel_file int
+    pub finder_sect int    // 0 = All, 1 = /bin, 2 = /etc, 3 = /tmp
+    pub finder_scroll int
+    pub nav_hist []int
+    pub nav_pos int
+    pub view_paths []string
+    pub view_sizes []int
+    pub win_order []int
+    pub wins []AqWin
+    pub wp_pixels []u32
+    pub win_scene_cache []u32
+    pub drag_bg_cache []u32
+    pub top_bg_cache []u32
+    pub top_bg_wid int
+    pub win_glass_0 []u32
+    pub win_glass_1 []u32
+    pub win_glass_2 []u32
+    pub win_glass_3 []u32
+    pub win_glass_valid []bool
+    pub menubar_cache []u32
+    pub menubar_cache_sig int
+    pub menu_box_cache []u32
+    pub menu_cache_sig int
+    pub blur_tmp []u32
+    pub xu_logo_96 []u32
+    pub xu_menu_brand []u32
+    pub xu_mono_24 []int
+    pub xu_src_icon []u32
+    pub xu_bin_icon []u32
+    pub xu_src_icon_lg []u32
+    pub xu_bin_icon_lg []u32
+    pub dock_sprites []u32
+    pub scene_valid bool
+    pub win_dirty_mask int
+    pub vol_dirty bool
+    pub resize_dirty bool
+    pub prev_rsz_y0 int
+    pub prev_rsz_y1 int
+    pub drag_cache_wid int
+    pub prev_drag_y0 int
+    pub prev_drag_y1 int
+    pub prev_ov_y0 int
+    pub prev_ov_y1 int
+    pub dirty_y0 int
+    pub dirty_y1 int
+    pub present_y0 int
+    pub present_y1 int
+    pub last_hov_sig int
+    pub last_sec int
+    pub file_paths []string
+    pub file_sizes []int
+    pub term_lines []string
+    pub term_input string
+    pub term_cursor int
+    pub term_scroll int
+    pub term_hist []string
+    pub term_hist_idx int
+    pub act_tab int        // 0 = CPU & QoS, 1 = Memory & WKdm, 2 = Unified Log
+    pub oslog_scroll int
+    pub oslog_lines []string
+    pub hud_msg string
+    pub hud_ttl int
+    pub cpu_hist []f64
+    pub mem_used_mb int
+    pub mem_tot_mb int
+    pub cow_faults int
+    pub demand_pfs int
+    pub wkdm_pages int
+    pub wkdm_saved_kb int
+    pub cs_pages int
+    pub sbx_denials int
+    pub launchd_svcs int
+    pub tasks_cnt int
+    pub ticks_val int
+    pub mach_summary string
+    pub ioreg_count int
+    pub brightness f64
+    pub volume f64
+}
+
+fn aq_sel_i(cond bool, t int, f int) int {
+    if cond { << t }
+    << f
+}
+
+fn aq_sel_s(cond bool, t string, f string) string {
+    if cond { << t }
+    << f
+}
+
+fn aq_ascii_char(key int) string {
+    tbl := " !\"#\$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    if key >= 32 && key < 127 {
+        idx := key - 32
+        << tbl[idx : idx + 1]
+    }
+    << ""
+}
+
+fn aq_clamp_i(v int, lo int, hi int) int {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn aq_clamp_f(v f64, lo f64, hi f64) f64 {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn aq_abs_i(v int) int {
+    if v < 0 { << 0 - v }
+    << v
+}
+
+fn aq_min_i(a int, b int) int {
+    if a < b { << a }
+    << b
+}
+
+fn aq_max_i(a int, b int) int {
+    if a > b { << a }
+    << b
+}
+
+/// Unrolled integer square root for Q8 squared distances (`0 <= v <= 1048576`, accuracy <= 1/16 px).
+fn aq_isqrt_q4(v int) int {
+    if v <= 0 { << 0 }
+    $g := 8
+    if v >= 262144 { g = 768 }
+    else if v >= 65536 { g = 384 }
+    else if v >= 16384 { g = 192 }
+    else if v >= 4096 { g = 96 }
+    else if v >= 1024 { g = 48 }
+    else if v >= 256 { g = 24 }
+    if g <= 0 { << 0 }
+    g = (g + v / g) >> 1
+    if g <= 0 { << 0 }
+    g = (g + v / g) >> 1
+    if g <= 0 { << 0 }
+    g = (g + v / g) >> 1
+    << g
+}
+
+fn aq_starts_with(s &string, pref string) bool {
+    if s.len < pref.len { << false }
+    << (*s)[0:pref.len] == pref
+}
+
+fn aq_ends_with(s &string, suf string) bool {
+    if s.len < suf.len { << false }
+    << (*s)[s.len - suf.len : s.len] == suf
+}
+
+fn aq_smoothstep(e0 f64, e1 f64, x f64) f64 {
+    if e1 <= e0 {
+        if x >= e1 { << 1.0 }
+        << 0.0
+    }
+    t := aq_clamp_f((x - e0) / (e1 - e0), 0.0, 1.0)
+    << t * t * (3.0 - 2.0 * t)
+}
+
+fn aq_pack_rgb(r int, g int, b int) u32 {
+    << u32(0xFF000000) | u32((r & 255) << 16) | u32((g & 255) << 8) | u32(b & 255)
+}
+
+fn aq_pack_rgba(r int, g int, b int, a int) u32 {
+    << (u32(a & 255) << u32(24)) | u32((r & 255) << 16) | u32((g & 255) << 8) | u32(b & 255)
+}
+
+fn aq_lerp_rgb(c0 int, c1 int, t f64) int {
+    u := aq_clamp_f(t, 0.0, 1.0)
+    r0 := (c0 >> 16) & 255
+    g0 := (c0 >> 8) & 255
+    b0 := c0 & 255
+    r1 := (c1 >> 16) & 255
+    g1 := (c1 >> 8) & 255
+    b1 := c1 & 255
+    r := int(f64(r0) + f64(r1 - r0) * u + 0.5)
+    g := int(f64(g0) + f64(g1 - g0) * u + 0.5)
+    b := int(f64(b0) + f64(b1 - b0) * u + 0.5)
+    << (aq_clamp_i(r, 0, 255) << 16) | (aq_clamp_i(g, 0, 255) << 8) | aq_clamp_i(b, 0, 255)
+}
+
+fn aq_lerp_rgb_q8(c0 int, c1 int, t256 int) int {
+    u := aq_clamp_i(t256, 0, 256)
+    r0 := (c0 >> 16) & 255
+    g0 := (c0 >> 8) & 255
+    b0 := c0 & 255
+    r1 := (c1 >> 16) & 255
+    g1 := (c1 >> 8) & 255
+    b1 := c1 & 255
+    r := r0 + (((r1 - r0) * u + 128) >> 8)
+    g := g0 + (((g1 - g0) * u + 128) >> 8)
+    b := b0 + (((b1 - b0) * u + 128) >> 8)
+    << (aq_clamp_i(r, 0, 255) << 16) | (aq_clamp_i(g, 0, 255) << 8) | aq_clamp_i(b, 0, 255)
+}
+
+fn aq_blend_at(base *raw u32, idx int, rgb int, alpha int) {
+    if alpha <= 0 { << }
+    sr := (rgb >> 16) & 255
+    sg := (rgb >> 8) & 255
+    sb := rgb & 255
+    unsafe {
+        p := ((base as usize) + usize(idx * 4)) as *raw u32
+        if alpha >= 255 {
+            *p = u32(0xFF000000) | u32(sr << 16) | u32(sg << 8) | u32(sb)
+            <<
+        }
+        dst := int(*p)
+        dr := (dst >> 16) & 255
+        dg := (dst >> 8) & 255
+        db := dst & 255
+        ia := 255 - alpha
+        nr := (sr * alpha + dr * ia + 127) >> 8
+        ng := (sg * alpha + dg * ia + 127) >> 8
+        nb := (sb * alpha + db * ia + 127) >> 8
+        *p = u32(0xFF000000) | u32(nr << 16) | u32(ng << 8) | u32(nb)
+    }
+}
+
+/// Fast horizontal alpha-blend burst over `row + [x0 .. x1)` with pre-multiplied RGB terms.
+fn aq_blend_span(base *raw u32, row int, x0 int, x1 int, rgb int, alpha int) {
+    if alpha <= 0 || x0 >= x1 { << }
+    sr := (rgb >> 16) & 255
+    sg := (rgb >> 8) & 255
+    sb := rgb & 255
+    if alpha >= 255 {
+        packed := aq_pack_rgb(sr, sg, sb)
+        pair := (u64(packed) << u64(32)) | u64(packed)
+        unsafe {
+            $x := x0
+            if (x & 1) != 0 && x < x1 {
+                *(((base as usize) + usize((row + x) * 4)) as *raw u32) = packed
+                x += 1
+            }
+            while x + 8 <= x1 {
+                p0 := (base as usize) + usize((row + x) * 4)
+                *(p0 as *raw u64) = pair
+                *((p0 + usize(8)) as *raw u64) = pair
+                *((p0 + usize(16)) as *raw u64) = pair
+                *((p0 + usize(24)) as *raw u64) = pair
+                x += 8
+            }
+            while x + 2 <= x1 {
+                *(((base as usize) + usize((row + x) * 4)) as *raw u64) = pair
+                x += 2
+            }
+            if x < x1 {
+                *(((base as usize) + usize((row + x) * 4)) as *raw u32) = packed
+            }
+        }
+        <<
+    }
+    sra := sr * alpha + 127
+    sga := sg * alpha + 127
+    sba := sb * alpha + 127
+    ia := 255 - alpha
+    unsafe {
+        $p := (base as usize) + usize((row + x0) * 4)
+        end_p := (base as usize) + usize((row + x1) * 4)
+        while p < end_p {
+            dst := int(*(p as *raw u32))
+            dr := (dst >> 16) & 255
+            dg := (dst >> 8) & 255
+            db := dst & 255
+            nr := (sra + dr * ia) >> 8
+            ng := (sga + dg * ia) >> 8
+            nb := (sba + db * ia) >> 8
+            *(p as *raw u32) = u32(0xFF000000) | u32(nr << 16) | u32(ng << 8) | u32(nb)
+            p += usize(4)
+        }
+    }
+}
+
+fn aq_slice_ptr(buf &[]u32) *raw u32 {
+    unsafe {
+        desc := (buf as *raw u64)
+        << (*desc) as *raw u32
+    }
+}
+
+fn aq_copy_rows_ptr(dst *raw u32, src *raw u32, y0 int, y1 int) {
+    cy0 := aq_clamp_i(y0, 0, AQ_H)
+    cy1 := aq_clamp_i(y1, 0, AQ_H)
+    if cy0 >= cy1 { << }
+    byte_off := usize(cy0 * AQ_W * 4)
+    qwords := ((cy1 - cy0) * AQ_W) / 2
+    unsafe {
+        dp := (dst as usize) + byte_off
+        sp := (src as usize) + byte_off
+        $qi := 0
+        while qi + 4 <= qwords {
+            o := usize(qi * 8)
+            *((dp + o) as *raw u64) = *((sp + o) as *raw u64)
+            *((dp + o + usize(8)) as *raw u64) = *((sp + o + usize(8)) as *raw u64)
+            *((dp + o + usize(16)) as *raw u64) = *((sp + o + usize(16)) as *raw u64)
+            *((dp + o + usize(24)) as *raw u64) = *((sp + o + usize(24)) as *raw u64)
+            qi += 4
+        }
+        while qi < qwords {
+            o := usize(qi * 8)
+            *((dp + o) as *raw u64) = *((sp + o) as *raw u64)
+            qi += 1
+        }
+    }
+}
+
+fn aq_copy_subrect_ptr(dst *raw u32, src *raw u32, rx int, ry int, rw int, rh int) {
+    x0 := aq_clamp_i(rx, 0, AQ_W)
+    y0 := aq_clamp_i(ry, 0, AQ_H)
+    x1 := aq_clamp_i(rx + rw, 0, AQ_W)
+    y1 := aq_clamp_i(ry + rh, 0, AQ_H)
+    if x0 >= x1 || y0 >= y1 { << }
+    unsafe {
+        $py := y0
+        while py < y1 {
+            $px := x0
+            row_off := py * AQ_W
+            while px + 2 <= x1 {
+                off := usize((row_off + px) * 4)
+                *(((dst as usize) + off) as *raw u64) = *(((src as usize) + off) as *raw u64)
+                px += 2
+            }
+            if px < x1 {
+                off := usize((row_off + px) * 4)
+                *(((dst as usize) + off) as *raw u32) = *(((src as usize) + off) as *raw u32)
+            }
+            py += 1
+        }
+    }
+}
+
+fn aq_save_rect_cache(src *raw u32, cache $&[]u32, rx int, ry int, rw int, rh int) {
+    x0 := aq_clamp_i(rx, 0, AQ_W)
+    y0 := aq_clamp_i(ry, 0, AQ_H)
+    x1 := aq_clamp_i(rx + rw, 0, AQ_W)
+    y1 := aq_clamp_i(ry + rh, 0, AQ_H)
+    bw := x1 - x0
+    bh := y1 - y0
+    if bw <= 0 || bh <= 0 { << }
+    need := bw * bh
+    while cache.len < need { cache.push(u32(0)) }
+    c_ptr := aq_slice_ptr(cache)
+    unsafe {
+        $sy := 0
+        while sy < bh {
+            sp := (src as usize) + usize(((y0 + sy) * AQ_W + x0) * 4)
+            dp := (c_ptr as usize) + usize((sy * bw) * 4)
+            $sx := 0
+            while sx + 2 <= bw {
+                o := usize(sx * 4)
+                *((dp + o) as *raw u64) = *((sp + o) as *raw u64)
+                sx += 2
+            }
+            if sx < bw {
+                o := usize(sx * 4)
+                *((dp + o) as *raw u32) = *((sp + o) as *raw u32)
+            }
+            sy += 1
+        }
+    }
+}
+
+fn aq_restore_rect_cache(dst *raw u32, cache &[]u32, rx int, ry int, rw int, rh int) {
+    x0 := aq_clamp_i(rx, 0, AQ_W)
+    y0 := aq_clamp_i(ry, 0, AQ_H)
+    x1 := aq_clamp_i(rx + rw, 0, AQ_W)
+    y1 := aq_clamp_i(ry + rh, 0, AQ_H)
+    bw := x1 - x0
+    bh := y1 - y0
+    if bw <= 0 || bh <= 0 || cache.len < bw * bh { << }
+    c_ptr := aq_slice_ptr(cache)
+    unsafe {
+        $sy := 0
+        while sy < bh {
+            dp := (dst as usize) + usize(((y0 + sy) * AQ_W + x0) * 4)
+            sp := (c_ptr as usize) + usize((sy * bw) * 4)
+            $sx := 0
+            while sx + 2 <= bw {
+                o := usize(sx * 4)
+                *((dp + o) as *raw u64) = *((sp + o) as *raw u64)
+                sx += 2
+            }
+            if sx < bw {
+                o := usize(sx * 4)
+                *((dp + o) as *raw u32) = *((sp + o) as *raw u32)
+            }
+            sy += 1
+        }
+    }
+}
+
+fn aq_seg_dist2(px f64, py f64, x0 f64, y0 f64, x1 f64, y1 f64) f64 {
+    dx := x1 - x0
+    dy := y1 - y0
+    len2 := dx * dx + dy * dy
+    $t := 0.0
+    if len2 > 0.00001 {
+        t = aq_clamp_f(((px - x0) * dx + (py - y0) * dy) / len2, 0.0, 1.0)
+    }
+    ex := px - (x0 + t * dx)
+    ey := py - (y0 + t * dy)
+    << ex * ex + ey * ey
+}
+
+/// Exact SDF of Official XU Oracle Glyph (`xu_app_logo.svg`, `viewBox="0 0 512 512"`, `stroke-width="26"`).
+fn aq_xu_oracle_sdf512(sx f64, sy f64) f64 {
+    $best := aq_seg_dist2(sx, sy, 120.0, 145.0, 105.0, 290.0)
+    d1 := aq_seg_dist2(sx, sy, 105.0, 290.0, 256.0, 365.0)
+    if d1 < best { best = d1 }
+    d2 := aq_seg_dist2(sx, sy, 256.0, 365.0, 407.0, 290.0)
+    if d2 < best { best = d2 }
+    d3 := aq_seg_dist2(sx, sy, 407.0, 290.0, 392.0, 145.0)
+    if d3 < best { best = d3 }
+
+    d4 := aq_seg_dist2(sx, sy, 175.0, 160.0, 236.0, 220.0)
+    if d4 < best { best = d4 }
+    d5 := aq_seg_dist2(sx, sy, 236.0, 220.0, 175.0, 280.0)
+    if d5 < best { best = d5 }
+
+    d6 := aq_seg_dist2(sx, sy, 337.0, 160.0, 276.0, 220.0)
+    if d6 < best { best = d6 }
+    d7 := aq_seg_dist2(sx, sy, 276.0, 220.0, 337.0, 280.0)
+    if d7 < best { best = d7 }
+
+    << math.sqrt(best) - 13.0
+}
+
+fn aq_xu_glyph_grad_rgb(sx f64, sy f64) int {
+    gx := aq_clamp_f((sx - 105.0) / 302.0, 0.0, 1.0)
+    gy := aq_clamp_f((sy - 145.0) / 220.0, 0.0, 1.0)
+    gt := (gx + gy) * 0.5
+    if gt < 0.5 {
+        << aq_lerp_rgb(XU_BRAND_GLOW, XU_BRAND_500, gt * 2.0)
+    }
+    << aq_lerp_rgb(XU_BRAND_500, XU_AMBER, (gt - 0.5) * 2.0)
+}
+
+/// Evaluates one sample of `xu_app_logo.svg` at `(sx, sy)` in `512x512` coordinates.
+fn aq_eval_xu_app_logo_sample(sx f64, sy f64, px_scale f64) XuRgbaSample {
+    ax := math.abs(sx - 256.0) - 132.0
+    ay := math.abs(sy - 256.0) - 132.0
+    $d_box := 0.0
+    if ax <= 0.0 && ay <= 0.0 {
+        d_box = math.max(ax, ay) - 108.0
+    } else {
+        dx := math.max(ax, 0.0)
+        dy := math.max(ay, 0.0)
+        d_box = math.sqrt(dx * dx + dy * dy) - 108.0
+    }
+    cov_box := aq_clamp_f(0.5 - d_box / px_scale, 0.0, 1.0)
+    if cov_box <= 0.001 {
+        << XuRgbaSample{r: 0, g: 0, b: 0, a: 0}
+    }
+
+    u := aq_clamp_f(((sx - 16.0) + (sy - 16.0)) / 960.0, 0.0, 1.0)
+    $bg_rgb := 0
+    if u < 0.4 {
+        bg_rgb = aq_lerp_rgb(0x1C1917, 0x0F0E13, u / 0.4)
+    } else {
+        bg_rgb = aq_lerp_rgb(0x0F0E13, 0x050508, (u - 0.4) / 0.6)
+    }
+    $r := f64((bg_rgb >> 16) & 255)
+    $g := f64((bg_rgb >> 8) & 255)
+    $b := f64(bg_rgb & 255)
+
+    dcx := sx - 256.0
+    dcy := sy - 256.0
+    dc2 := dcx * dcx + dcy * dcy
+    if dc2 < 46000.0 {
+        t_amb := (1.0 - dc2 / 46000.0)
+        amb := t_amb * t_amb * 0.14
+        r += (225.0 - r) * amb
+        g += (29.0 - g) * amb
+        b += (72.0 - b) * amb
+    }
+
+    if sx < 256.0 && sy < 256.0 {
+        qx := 256.0 - sx
+        qy := 256.0 - sy
+        qd := math.sqrt(qx * qx + qy * qy) - 240.0
+        arc_cov := aq_clamp_f(0.5 + qd / px_scale, 0.0, 1.0)
+        if arc_cov > 0.0 {
+            gl := 0.048 * arc_cov
+            r += (255.0 - r) * gl
+            g += (255.0 - g) * gl
+            b += (255.0 - b) * gl
+        }
+    }
+
+    dg := aq_xu_oracle_sdf512(sx, sy)
+    gcol := aq_xu_glyph_grad_rgb(sx, sy)
+    gr := f64((gcol >> 16) & 255)
+    gg := f64((gcol >> 8) & 255)
+    gb := f64(gcol & 255)
+
+    pos_d := math.max(dg, 0.0)
+    if pos_d < 72.0 {
+        uw := 1.0 - pos_d / 72.0
+        w_glow := uw * uw * uw * 0.34
+        r = math.min(255.0, r + gr * w_glow)
+        g = math.min(255.0, g + gg * w_glow)
+        b = math.min(255.0, b + gb * w_glow)
+    }
+    if pos_d < 22.0 {
+        ut := 1.0 - pos_d / 22.0
+        t_glow := ut * ut * 0.46
+        r = math.min(255.0, r + gr * t_glow)
+        g = math.min(255.0, g + gg * t_glow)
+        b = math.min(255.0, b + gb * t_glow)
+    }
+
+    cov_g := aq_clamp_f(0.5 - dg / px_scale, 0.0, 1.0)
+    if cov_g > 0.0 {
+        core := aq_clamp_f((0.0 - dg) / 11.0, 0.0, 1.0) * 0.16
+        cr := math.min(255.0, gr + (255.0 - gr) * core)
+        cg := math.min(255.0, gg + (245.0 - gg) * core)
+        cb := math.min(255.0, gb + (235.0 - gb) * core)
+        r = r + (cr - r) * cov_g
+        g = g + (cg - g) * cov_g
+        b = b + (cb - b) * cov_g
+    }
+
+    rim_d := math.abs(d_box + px_scale * 0.7) / px_scale
+    if rim_d < 1.1 {
+        rim_a := (1.1 - rim_d) * 0.13
+        r += (255.0 - r) * rim_a
+        g += (255.0 - g) * rim_a
+        b += (255.0 - b) * rim_a
+    }
+
+    << XuRgbaSample{
+        r: aq_clamp_i(int(r + 0.5), 0, 255),
+        g: aq_clamp_i(int(g + 0.5), 0, 255),
+        b: aq_clamp_i(int(b + 0.5), 0, 255),
+        a: aq_clamp_i(int(cov_box * 255.0 + 0.5), 0, 255)
+    }
+}
+
+/// Bakes the Official XU App Logo at arbitrary square size `sz` with 2x2 supersampling.
+fn aq_bake_xu_logo_sprite(sz int) []u32 {
+    $out := []u32{}
+    if sz <= 0 { << out }
+    px_scale := 512.0 / f64(sz)
+    for py in 0:sz {
+        for px in 0:sz {
+            $sr := 0
+            $sg := 0
+            $sb := 0
+            $sa := 0
+            for sy_i in 0:2 {
+                for sx_i in 0:2 {
+                    u512 := (f64(px) + 0.25 + f64(sx_i) * 0.5) * px_scale
+                    v512 := (f64(py) + 0.25 + f64(sy_i) * 0.5) * px_scale
+                    smp := aq_eval_xu_app_logo_sample(u512, v512, px_scale)
+                    sr += smp.r * smp.a
+                    sg += smp.g * smp.a
+                    sb += smp.b * smp.a
+                    sa += smp.a
+                }
+            }
+            a_avg := (sa + 2) >> 2
+            if a_avg <= 0 || sa <= 0 {
+                out.push(u32(0))
+            } else {
+                denom := f64(sa)
+                r_avg := aq_clamp_i(int(f64(sr) / denom + 0.5), 0, 255)
+                g_avg := aq_clamp_i(int(f64(sg) / denom + 0.5), 0, 255)
+                b_avg := aq_clamp_i(int(f64(sb) / denom + 0.5), 0, 255)
+                out.push(aq_pack_rgba(r_avg, g_avg, b_avg, a_avg))
+            }
+        }
+    }
+    << out
+}
+
+/// Evaluates Official `xu_file_icon.svg` (`.xu` source) & `xu_file_xubin_icon.svg` (`xubin` binary) in `512x512` space.
+fn aq_eval_xu_doc_sample(sx f64, sy f64, px_scale f64, is_bin bool) XuRgbaSample {
+    ax := math.abs(sx - 256.0) - 140.0
+    ay := math.abs(sy - 256.0) - 180.0
+    $d_rect := 0.0
+    if ax <= 0.0 && ay <= 0.0 {
+        d_rect = math.max(ax, ay) - 44.0
+    } else {
+        dx := math.max(ax, 0.0)
+        dy := math.max(ay, 0.0)
+        d_rect = math.sqrt(dx * dx + dy * dy) - 44.0
+    }
+    d_cut := (sx - sy - 292.0) * 0.70710678
+    d_doc := math.max(d_rect, d_cut)
+    cov := aq_clamp_f(0.5 - d_doc / px_scale, 0.0, 1.0)
+    if cov <= 0.001 {
+        << XuRgbaSample{r: 0, g: 0, b: 0, a: 0}
+    }
+
+    u := aq_clamp_f((sy - 32.0) / 448.0, 0.0, 1.0)
+    $sheet_rgb := aq_lerp_rgb(0x191724, 0x0C0B12, u)
+    $flap_rgb := 0x332F4A
+    $rim_rgb := 0x4C4668
+    if is_bin {
+        sheet_rgb = aq_lerp_rgb(0x0E201C, 0x07110F, u)
+        flap_rgb = 0x1E463C
+        rim_rgb = 0x2D6A5B
+    }
+
+    $r := f64((sheet_rgb >> 16) & 255)
+    $g := f64((sheet_rgb >> 8) & 255)
+    $b := f64(sheet_rgb & 255)
+
+    if sx >= 320.0 && sy <= 152.0 {
+        fx := 324.0 - sx
+        fy := sy - 148.0
+        d_flap := math.max(fx, fy)
+        cov_f := aq_clamp_f(0.5 - d_flap / px_scale, 0.0, 1.0)
+        if cov_f > 0.0 {
+            fr := f64((flap_rgb >> 16) & 255)
+            fg := f64((flap_rgb >> 8) & 255)
+            fb := f64(flap_rgb & 255)
+            r += (fr - r) * cov_f
+            g += (fg - g) * cov_f
+            b += (fb - b) * cov_f
+        }
+    }
+
+    if !is_bin {
+        gx512 := (sx - 256.0) / 0.66 + 256.0
+        gy512 := (sy - 238.0) / 0.66 + 252.0
+        dg := (aq_xu_oracle_sdf512(gx512, gy512) - 8.0) * 0.66
+        gcol := aq_xu_glyph_grad_rgb(gx512, gy512)
+        gr := f64((gcol >> 16) & 255)
+        gg := f64((gcol >> 8) & 255)
+        gb := f64(gcol & 255)
+        if dg < 28.0 {
+            gl := aq_clamp_f(1.0 - math.max(dg, 0.0) / 28.0, 0.0, 1.0)
+            r = math.min(255.0, r + gr * gl * gl * 0.36)
+            g = math.min(255.0, g + gg * gl * gl * 0.36)
+            b = math.min(255.0, b + gb * gl * gl * 0.36)
+        }
+        cg := aq_clamp_f(0.5 - dg / px_scale, 0.0, 1.0)
+        if cg > 0.0 {
+            r += (gr - r) * cg
+            g += (gg - g) * cg
+            b += (gb - b) * cg
+        }
+        bx := math.abs(sx - 256.0) - 98.0
+        by := math.abs(sy - 410.0) - 8.0
+        db := math.max(bx, by) - 14.0
+        cb := aq_clamp_f(0.5 - db / px_scale, 0.0, 1.0)
+        if cb > 0.0 {
+            r += (255.0 - r) * cb * 0.88
+            g += (56.0 - g) * cb * 0.88
+            b += (92.0 - b) * cb * 0.88
+        }
+    } else {
+        $d_bolt := aq_seg_dist2(sx, sy, 286.0, 134.0, 204.0, 248.0)
+        b1 := aq_seg_dist2(sx, sy, 204.0, 248.0, 276.0, 248.0)
+        if b1 < d_bolt { d_bolt = b1 }
+        b2 := aq_seg_dist2(sx, sy, 236.0, 248.0, 308.0, 248.0)
+        if b2 < d_bolt { d_bolt = b2 }
+        b3 := aq_seg_dist2(sx, sy, 308.0, 248.0, 226.0, 356.0)
+        if b3 < d_bolt { d_bolt = b3 }
+        db_s := math.sqrt(d_bolt) - 18.0
+        if db_s < 28.0 {
+            gl := aq_clamp_f(1.0 - math.max(db_s, 0.0) / 28.0, 0.0, 1.0)
+            r = math.min(255.0, r + 52.0 * gl * gl * 0.40)
+            g = math.min(255.0, g + 211.0 * gl * gl * 0.40)
+            b = math.min(255.0, b + 153.0 * gl * gl * 0.40)
+        }
+        cb := aq_clamp_f(0.5 - db_s / px_scale, 0.0, 1.0)
+        if cb > 0.0 {
+            r += (52.0 - r) * cb
+            g += (235.0 - g) * cb
+            b += (172.0 - b) * cb
+        }
+        bx := math.abs(sx - 256.0) - 98.0
+        by := math.abs(sy - 410.0) - 8.0
+        db_bar := math.max(bx, by) - 14.0
+        cbar := aq_clamp_f(0.5 - db_bar / px_scale, 0.0, 1.0)
+        if cbar > 0.0 {
+            r += (16.0 - r) * cbar * 0.85
+            g += (185.0 - g) * cbar * 0.85
+            b += (129.0 - b) * cbar * 0.85
+        }
+    }
+
+    rim_d := math.abs(d_doc + px_scale * 0.65) / px_scale
+    if rim_d < 1.1 {
+        ra := (1.1 - rim_d) * 0.55
+        r += (f64((rim_rgb >> 16) & 255) - r) * ra
+        g += (f64((rim_rgb >> 8) & 255) - g) * ra
+        b += (f64(rim_rgb & 255) - b) * ra
+    }
+
+    << XuRgbaSample{
+        r: aq_clamp_i(int(r + 0.5), 0, 255),
+        g: aq_clamp_i(int(g + 0.5), 0, 255),
+        b: aq_clamp_i(int(b + 0.5), 0, 255),
+        a: aq_clamp_i(int(cov * 255.0 + 0.5), 0, 255)
+    }
+}
+
+fn aq_bake_xu_file_icon(w int, h int, is_bin bool) []u32 {
+    $out := []u32{}
+    if w <= 0 || h <= 0 { << out }
+    sx_scale := 400.0 / f64(w)
+    sy_scale := 464.0 / f64(h)
+    px_scale := (sx_scale + sy_scale) * 0.5
+    for py in 0:h {
+        for px in 0:w {
+            $sr := 0
+            $sg := 0
+            $sb := 0
+            $sa := 0
+            for sy_i in 0:2 {
+                for sx_i in 0:2 {
+                    u512 := 56.0 + (f64(px) + 0.25 + f64(sx_i) * 0.5) * sx_scale
+                    v512 := 24.0 + (f64(py) + 0.25 + f64(sy_i) * 0.5) * sy_scale
+                    smp := aq_eval_xu_doc_sample(u512, v512, px_scale, is_bin)
+                    sr += smp.r * smp.a
+                    sg += smp.g * smp.a
+                    sb += smp.b * smp.a
+                    sa += smp.a
+                }
+            }
+            a_avg := (sa + 2) >> 2
+            if a_avg <= 0 || sa <= 0 {
+                out.push(u32(0))
+            } else {
+                denom := f64(sa)
+                out.push(aq_pack_rgba(
+                    aq_clamp_i(int(f64(sr) / denom + 0.5), 0, 255),
+                    aq_clamp_i(int(f64(sg) / denom + 0.5), 0, 255),
+                    aq_clamp_i(int(f64(sb) / denom + 0.5), 0, 255),
+                    a_avg
+                ))
+            }
+        }
+    }
+    << out
+}
+
+fn aq_bake_xu_menu_brand(sz int) []u32 {
+    $out := []u32{}
+    if sz <= 0 { << out }
+    span := 352.0
+    ox := 80.0
+    oy := 92.0
+    px_scale := span / f64(sz)
+    for py in 0:sz {
+        for px in 0:sz {
+            $sr := 0.0
+            $sg := 0.0
+            $sb := 0.0
+            $sa := 0.0
+            for sy_i in 0:4 {
+                for sx_i in 0:4 {
+                    u512 := ox + (f64(px) + 0.125 + f64(sx_i) * 0.25) * px_scale
+                    v512 := oy + (f64(py) + 0.125 + f64(sy_i) * 0.25) * px_scale
+                    dg := aq_xu_oracle_sdf512(u512, v512) - 3.5
+                    gcol := aq_xu_glyph_grad_rgb(u512, v512)
+                    gr := f64((gcol >> 16) & 255)
+                    gg := f64((gcol >> 8) & 255)
+                    gb := f64(gcol & 255)
+                    cov := aq_clamp_f(0.5 - dg / px_scale, 0.0, 1.0)
+                    $a_s := cov
+                    if dg > 0.0 && dg < 26.0 {
+                        ug := 1.0 - dg / 26.0
+                        gl := ug * ug * 0.32
+                        if gl > a_s { a_s = gl }
+                    }
+                    sr += gr * a_s
+                    sg += gg * a_s
+                    sb += gb * a_s
+                    sa += a_s
+                }
+            }
+            a_avg := aq_clamp_i(int((sa / 16.0) * 255.0 + 0.5), 0, 255)
+            if a_avg <= 0 || sa <= 0.001 {
+                out.push(u32(0))
+            } else {
+                out.push(aq_pack_rgba(
+                    aq_clamp_i(int(sr / sa + 0.5), 0, 255),
+                    aq_clamp_i(int(sg / sa + 0.5), 0, 255),
+                    aq_clamp_i(int(sb / sa + 0.5), 0, 255),
+                    a_avg
+                ))
+            }
+        }
+    }
+    << out
+}
+
+fn aq_bake_xu_mono_mask(sz int) []int {
+    $out := []int{}
+    if sz <= 0 { << out }
+    span := 352.0
+    ox := 80.0
+    oy := 92.0
+    px_scale := span / f64(sz)
+    for py in 0:sz {
+        for px in 0:sz {
+            $acc := 0.0
+            for sy_i in 0:4 {
+                for sx_i in 0:4 {
+                    u512 := ox + (f64(px) + 0.125 + f64(sx_i) * 0.25) * px_scale
+                    v512 := oy + (f64(py) + 0.125 + f64(sy_i) * 0.25) * px_scale
+                    dg := aq_xu_oracle_sdf512(u512, v512) - 3.0
+                    acc += aq_clamp_f(0.5 - dg / px_scale, 0.0, 1.0)
+                }
+            }
+            out.push(aq_clamp_i(int((acc / 16.0) * 255.0 + 0.5), 0, 255))
+        }
+    }
+    << out
+}
+
+fn aq_blit_rgba_sprite(base *raw u32, spr &[]u32, sw int, sh int, dx int, dy int) {
+    for sy in 0:sh {
+        py := dy + sy
+        if py >= 0 && py < AQ_H {
+            row := py * AQ_W
+            srow := sy * sw
+            for sx in 0:sw {
+                px := dx + sx
+                if px >= 0 && px < AQ_W {
+                    c := spr[srow + sx]
+                    a := int((c >> u32(24)) & u32(255))
+                    if a > 0 {
+                        aq_blend_at(base, row + px, int(c & u32(0xFFFFFF)), a)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn aq_blit_mono_mask(base *raw u32, mask &[]int, mw int, mh int, dx int, dy int, rgb int, alpha int) {
+    for sy in 0:mh {
+        py := dy + sy
+        if py >= 0 && py < AQ_H {
+            row := py * AQ_W
+            mrow := sy * mw
+            for sx in 0:mw {
+                px := dx + sx
+                if px >= 0 && px < AQ_W {
+                    m := mask[mrow + sx]
+                    if m > 0 {
+                        ea := (m * alpha + 127) >> 8
+                        aq_blend_at(base, row + px, rgb, ea)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 16.16 fixed-point bilinear Dock sprite scaler — zero floating-point ops in inner pixel loop.
+fn aq_blit_dock_sprite_scaled(base *raw u32, sprites &[]u32, idx int, dx f64, dy f64, dsz f64) {
+    x0 := aq_clamp_i(int(math.floor(dx)), 0, AQ_W)
+    y0 := aq_clamp_i(int(math.floor(dy)), 0, AQ_H)
+    x1 := aq_clamp_i(int(math.ceil(dx + dsz)), 0, AQ_W)
+    y1 := aq_clamp_i(int(math.ceil(dy + dsz)), 0, AQ_H)
+    if x0 >= x1 || y0 >= y1 || dsz <= 1.0 { << }
+
+    spr_off := idx * 4096
+    inv_s := 64.0 / dsz
+    step_q16 := int(inv_s * 65536.0 + 0.5)
+    u0_q16 := int((((f64(x0) + 0.5) - dx) * inv_s - 0.5) * 65536.0)
+    $v_q16 := int((((f64(y0) + 0.5) - dy) * inv_s - 0.5) * 65536.0)
+
+    $py := y0
+    while py < y1 {
+        $v0 := v_q16 >> 16
+        $fy := (v_q16 >> 8) & 255
+        if v0 < 0 {
+            v0 = 0
+            fy = 0
+        } else if v0 >= 63 {
+            v0 = 63
+            fy = 0
+        }
+        v1 := aq_min_i(v0 + 1, 63)
+        ify := 256 - fy
+        row := py * AQ_W
+        r0 := spr_off + v0 * 64
+        r1 := spr_off + v1 * 64
+
+        $u_q16 := u0_q16
+        $px := x0
+        while px < x1 {
+            $u0 := u_q16 >> 16
+            $fx := (u_q16 >> 8) & 255
+            if u0 < 0 {
+                u0 = 0
+                fx = 0
+            } else if u0 >= 63 {
+                u0 = 63
+                fx = 0
+            }
+            u1 := aq_min_i(u0 + 1, 63)
+            ifx := 256 - fx
+
+            c00 := sprites[r0 + u0]
+            c10 := sprites[r0 + u1]
+            c01 := sprites[r1 + u0]
+            c11 := sprites[r1 + u1]
+
+            if (c00 | c10 | c01 | c11) >= u32(0x01000000) {
+                w00 := (ifx * ify) >> 8
+                w10 := (fx * ify) >> 8
+                w01 := (ifx * fy) >> 8
+                w11 := (fx * fy) >> 8
+
+                a := (int((c00 >> u32(24)) & u32(255)) * w00 +
+                      int((c10 >> u32(24)) & u32(255)) * w10 +
+                      int((c01 >> u32(24)) & u32(255)) * w01 +
+                      int((c11 >> u32(24)) & u32(255)) * w11 + 128) >> 8
+                if a > 0 {
+                    cr := (int((c00 >> u32(16)) & u32(255)) * w00 +
+                           int((c10 >> u32(16)) & u32(255)) * w10 +
+                           int((c01 >> u32(16)) & u32(255)) * w01 +
+                           int((c11 >> u32(16)) & u32(255)) * w11 + 128) >> 8
+                    cg := (int((c00 >> u32(8)) & u32(255)) * w00 +
+                           int((c10 >> u32(8)) & u32(255)) * w10 +
+                           int((c01 >> u32(8)) & u32(255)) * w01 +
+                           int((c11 >> u32(8)) & u32(255)) * w11 + 128) >> 8
+                    cb := (int(c00 & u32(255)) * w00 +
+                           int(c10 & u32(255)) * w10 +
+                           int(c01 & u32(255)) * w01 +
+                           int(c11 & u32(255)) * w11 + 128) >> 8
+                    aq_blend_at(base, row + px, (cr << 16) | (cg << 8) | cb, a)
+                }
+            }
+            u_q16 += step_q16
+            px += 1
+        }
+        v_q16 += step_q16
+        py += 1
+    }
+}
+
+fn aq_spr_blend(buf $&[]u32, off int, px int, py int, rgb int, alpha int) {
+    if px < 0 || px >= 64 || py < 0 || py >= 64 || alpha <= 0 { << }
+    idx := off + py * 64 + px
+    cur := buf[idx]
+    da := int((cur >> u32(24)) & u32(255))
+    dr := int((cur >> u32(16)) & u32(255))
+    dg := int((cur >> u32(8)) & u32(255))
+    db := int(cur & u32(255))
+    sr := (rgb >> 16) & 255
+    sg := (rgb >> 8) & 255
+    sb := rgb & 255
+    if alpha >= 255 || da == 0 {
+        na := aq_max_i(da, alpha)
+        buf[idx] = aq_pack_rgba(sr, sg, sb, na)
+        <<
+    }
+    ia := 255 - alpha
+    nr := (sr * alpha + dr * ia + 127) >> 8
+    ng := (sg * alpha + dg * ia + 127) >> 8
+    nb := (sb * alpha + db * ia + 127) >> 8
+    na := da + ((alpha * (255 - da) + 127) >> 8)
+    buf[idx] = aq_pack_rgba(nr, ng, nb, aq_clamp_i(na, 0, 255))
+}
+
+fn aq_spr_squircle(buf $&[]u32, off int, top_rgb int, bot_rgb int) {
+    rad := 29.0
+    cx := 32.0
+    cy := 32.0
+    for py in 0:64 {
+        fy := f64(py) + 0.5
+        ny := math.abs(fy - cy) / rad
+        ny4 := ny * ny * ny * ny
+        gt := aq_clamp_f((fy - 3.0) / 58.0, 0.0, 1.0)
+        base_rgb := aq_lerp_rgb(top_rgb, bot_rgb, gt)
+        for px in 0:64 {
+            nx := math.abs((f64(px) + 0.5) - cx) / rad
+            nx4 := nx * nx * nx * nx
+            d_px := (math.sqrt(math.sqrt(nx4 + ny4)) - 1.0) * rad
+            if d_px < 0.5 {
+                $cov := 1.0
+                if d_px > -0.5 { cov = 0.5 - d_px }
+                $rgb := base_rgb
+                if d_px > -1.6 && fy < cy {
+                    rim_t := (1.0 - (fy - 3.0) / rad) * 0.28
+                    rgb = aq_lerp_rgb(rgb, 0xFFFFFF, rim_t)
+                }
+                buf[off + py * 64 + px] = aq_pack_rgba((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, int(cov * 255.0 + 0.5))
+            }
+        }
+    }
+}
+
+fn aq_spr_seg(buf $&[]u32, off int, x0 f64, y0 f64, x1 f64, y1 f64, lw f64, rgb int, alpha int) {
+    half := lw * 0.5
+    for py in 0:64 {
+        fy := f64(py) + 0.5
+        for px in 0:64 {
+            fx := f64(px) + 0.5
+            d := math.sqrt(aq_seg_dist2(fx, fy, x0, y0, x1, y1)) - half
+            if d < 0.5 {
+                $cov := 1.0
+                if d > -0.5 { cov = 0.5 - d }
+                aq_spr_blend(buf, off, px, py, rgb, int(f64(alpha) * cov + 0.5))
+            }
+        }
+    }
+}
+
+fn aq_spr_circle(buf $&[]u32, off int, cx f64, cy f64, rad f64, lw f64, fill bool, rgb int, alpha int) {
+    half := lw * 0.5
+    for py in 0:64 {
+        dy := (f64(py) + 0.5) - cy
+        for px in 0:64 {
+            dx := (f64(px) + 0.5) - cx
+            dist := math.sqrt(dx * dx + dy * dy)
+            $d := dist - rad
+            if !fill {
+                d = math.abs(dist - rad) - half
+            }
+            if d < 0.5 {
+                $cov := 1.0
+                if d > -0.5 { cov = 0.5 - d }
+                aq_spr_blend(buf, off, px, py, rgb, int(f64(alpha) * cov + 0.5))
+            }
+        }
+    }
+}
+
+fn aq_bake_dock_sprites() []u32 {
+    $sp := []u32{}
+    total := AQ_NUM_DOCK * 4096
+    for i in 0:total { sp.push(u32(0)) }
+
+    aq_spr_squircle($&sp, 0, 0x38BDF8, 0x0284C7)
+    for py in 5:59 {
+        for px in 31:59 {
+            c := sp[py * 64 + px]
+            a := int((c >> u32(24)) & u32(255))
+            if a > 0 {
+                aq_spr_blend($&sp, 0, px, py, 0xF1F5F9, 235)
+            }
+        }
+    }
+    aq_spr_seg($&sp, 0, 33.0, 14.0, 29.5, 33.5, 2.7, 0x1E3A8A, 240)
+    aq_spr_seg($&sp, 0, 29.5, 33.5, 35.5, 34.5, 2.7, 0x1E3A8A, 240)
+    aq_spr_seg($&sp, 0, 20.0, 22.0, 20.0, 27.5, 3.4, 0x0F172A, 250)
+    aq_spr_seg($&sp, 0, 44.0, 22.0, 44.0, 27.5, 3.4, 0x0F172A, 250)
+    aq_spr_seg($&sp, 0, 18.5, 42.0, 26.0, 46.5, 2.8, 0x0F172A, 245)
+    aq_spr_seg($&sp, 0, 26.0, 46.5, 38.0, 46.5, 2.8, 0x0F172A, 245)
+    aq_spr_seg($&sp, 0, 38.0, 46.5, 45.5, 42.0, 2.8, 0x0F172A, 245)
+
+    xu64 := aq_bake_xu_logo_sprite(64)
+    for i in 0:4096 {
+        sp[4096 + i] = xu64[i]
+    }
+
+    o2 := 2 * 4096
+    aq_spr_squircle($&sp, o2, 0x162032, 0x090D16)
+    aq_spr_circle($&sp, o2, 32.0, 32.0, 20.5, 2.2, false, XU_SKY, 235)
+    aq_spr_circle($&sp, o2, 32.0, 32.0, 12.0, 1.8, false, XU_INFO, 195)
+    aq_spr_seg($&sp, o2, 12.0, 32.0, 52.0, 32.0, 1.6, XU_INFO, 160)
+    aq_spr_seg($&sp, o2, 32.0, 12.0, 32.0, 52.0, 1.6, XU_INFO, 160)
+    aq_spr_seg($&sp, o2, 32.0, 32.0, 44.5, 19.5, 3.2, XU_BRAND_GLOW, 255)
+    aq_spr_circle($&sp, o2, 32.0, 32.0, 3.4, 1.0, true, 0xFFFFFF, 255)
+
+    o3 := 3 * 4096
+    aq_spr_squircle($&sp, o3, 0x221F2E, 0x09080E)
+    aq_spr_seg($&sp, o3, 16.0, 21.0, 26.0, 29.0, 3.6, XU_BRAND_GLOW, 255)
+    aq_spr_seg($&sp, o3, 26.0, 29.0, 16.0, 37.0, 3.6, XU_AMBER, 255)
+    aq_spr_seg($&sp, o3, 30.0, 38.0, 44.0, 38.0, 3.6, XU_SUCCESS, 255)
+
+    o4 := 4 * 4096
+    aq_spr_squircle($&sp, o4, 0x1B2230, 0x0A0E17)
+    aq_spr_seg($&sp, o4, 10.0, 34.0, 21.0, 34.0, 3.0, XU_SUCCESS, 255)
+    aq_spr_seg($&sp, o4, 21.0, 34.0, 27.0, 16.0, 3.0, 0x34D399, 255)
+    aq_spr_seg($&sp, o4, 27.0, 16.0, 34.0, 46.0, 3.0, XU_SKY, 255)
+    aq_spr_seg($&sp, o4, 34.0, 46.0, 40.0, 26.0, 3.0, 0x34D399, 255)
+    aq_spr_seg($&sp, o4, 40.0, 26.0, 45.0, 34.0, 3.0, XU_SUCCESS, 255)
+    aq_spr_seg($&sp, o4, 45.0, 34.0, 54.0, 34.0, 3.0, XU_SUCCESS, 255)
+
+    o5 := 5 * 4096
+    aq_spr_squircle($&sp, o5, 0x64748B, 0x334155)
+    aq_spr_circle($&sp, o5, 32.0, 32.0, 17.0, 4.2, false, 0xF8FAFC, 245)
+    for k in 0:6 {
+        ang := f64(k) * 1.04719755
+        dx := math.cos(ang)
+        dy := math.sin(ang)
+        aq_spr_seg($&sp, o5, 32.0 + dx * 10.0, 32.0 + dy * 10.0, 32.0 + dx * 21.5, 32.0 + dy * 21.5, 3.4, 0xF8FAFC, 240)
+    }
+    aq_spr_circle($&sp, o5, 32.0, 32.0, 7.5, 1.0, true, XU_BRAND_500, 255)
+    aq_spr_circle($&sp, o5, 32.0, 32.0, 3.2, 1.0, true, 0xFFFFFF, 245)
+
+    o6 := 6 * 4096
+    aq_spr_squircle($&sp, o6, 0x34D399, 0x059669)
+    aq_spr_circle($&sp, o6, 32.0, 32.0, 18.5, 3.4, false, 0xFFFFFF, 250)
+    aq_spr_seg($&sp, o6, 32.0, 32.0, 32.0, 20.0, 3.2, 0xFFFFFF, 255)
+    aq_spr_seg($&sp, o6, 32.0, 32.0, 42.0, 36.5, 3.2, 0xFFFFFF, 255)
+
+    o7 := 7 * 4096
+    aq_spr_squircle($&sp, o7, 0x4F46E5, 0x1E1B4B)
+    aq_spr_circle($&sp, o7, 32.0, 32.0, 19.0, 2.8, false, XU_AMBER, 240)
+    aq_spr_seg($&sp, o7, 22.0, 32.5, 29.0, 40.0, 4.0, 0x4ADE80, 255)
+    aq_spr_seg($&sp, o7, 29.0, 40.0, 43.0, 24.0, 4.0, 0x4ADE80, 255)
+
+    o8 := 8 * 4096
+    aq_spr_squircle($&sp, o8, XU_BRAND_GLOW, XU_BRAND_600)
+    for py in 0:64 {
+        dy := (f64(py) + 0.5) - 34.0
+        for px in 0:64 {
+            dx := (f64(px) + 0.5) - 32.0
+            if !(dy < 0.0 && math.abs(dx) < 6.2) {
+                d := math.abs(math.sqrt(dx * dx + dy * dy) - 15.0) - 1.8
+                if d < 0.5 {
+                    $cov := 1.0
+                    if d > -0.5 { cov = 0.5 - d }
+                    aq_spr_blend($&sp, o8, px, py, 0xFFFFFF, int(cov * 250.0 + 0.5))
+                }
+            }
+        }
+    }
+    aq_spr_seg($&sp, o8, 32.0, 13.5, 32.0, 32.5, 3.6, 0xFFFFFF, 255)
+
+    << sp
+}
+
+fn aq_bayer4(x int, y int) f64 {
+    ix := x & 3
+    iy := y & 3
+    $m := 0
+    if iy == 0 {
+        if ix == 0 { m = 0 } else if ix == 1 { m = 8 } else if ix == 2 { m = 2 } else { m = 10 }
+    } else if iy == 1 {
+        if ix == 0 { m = 12 } else if ix == 1 { m = 4 } else if ix == 2 { m = 14 } else { m = 6 }
+    } else if iy == 2 {
+        if ix == 0 { m = 3 } else if ix == 1 { m = 11 } else if ix == 2 { m = 1 } else { m = 9 }
+    } else {
+        if ix == 0 { m = 15 } else if ix == 1 { m = 7 } else if ix == 2 { m = 13 } else { m = 5 }
+    }
+    << (f64(m) / 16.0) - 0.46875
+}
+
+fn aq_build_wallpaper(theme int) []u32 {
+    $wp := []u32{}
+    total := AQ_W * AQ_H
+    for i in 0:total { wp.push(u32(0xFF0A090D)) }
+
+    $y := 0
+    while y < AQ_H {
+        ny := f64(y) / f64(AQ_H)
+        $x := 0
+        while x < AQ_W {
+            nx := f64(x) / f64(AQ_W)
+            $r := 0.0
+            $g := 0.0
+            $b := 0.0
+
+            if theme == 0 {
+                r = 10.0 + 18.0 * (1.0 - ny) + 14.0 * nx
+                g = 9.0 + 15.0 * (1.0 - ny * 0.7)
+                b = 18.0 + 38.0 * (1.0 - ny * 0.55)
+
+                dx_c := (nx - 0.34) * 1.15
+                dy_c := (ny - 0.42) * 1.45
+                bl_c := math.max(0.0, 1.0 - math.sqrt(dx_c * dx_c + dy_c * dy_c))
+                b_c2 := bl_c * bl_c
+                r += 168.0 * b_c2
+                g += 24.0 * b_c2
+                b += 66.0 * b_c2
+
+                dx_a := (nx - 0.76) * 1.25
+                dy_a := (ny - 0.52) * 1.55
+                bl_a := math.max(0.0, 1.0 - math.sqrt(dx_a * dx_a + dy_a * dy_a))
+                b_a2 := bl_a * bl_a
+                r += 152.0 * b_a2
+                g += 86.0 * b_a2
+                b += 18.0 * b_a2
+
+                y_w1 := 0.36 + 0.095 * math.sin(nx * 4.1 + 0.45) - 0.04 * nx
+                f1 := aq_smoothstep(y_w1 - 0.022, y_w1 + 0.022, ny) * (1.0 - aq_smoothstep(y_w1 + 0.04, y_w1 + 0.34, ny))
+                if f1 > 0.0 {
+                    wr := 235.0 + (245.0 - 235.0) * nx
+                    wg := 34.0 + (148.0 - 34.0) * nx
+                    wb := 82.0 + (24.0 - 82.0) * nx
+                    r += (wr - r) * f1 * 0.78
+                    g += (wg - g) * f1 * 0.78
+                    b += (wb - b) * f1 * 0.78
+                }
+
+                y_w2 := 0.58 + 0.08 * math.cos(nx * 3.7 - 0.75)
+                f2 := aq_smoothstep(y_w2 - 0.02, y_w2 + 0.02, ny)
+                if f2 > 0.0 {
+                    d2 := aq_clamp_f((ny - y_w2) / 0.38, 0.0, 1.0)
+                    wr2 := 26.0 * (1.0 - d2) + 8.0 * d2
+                    wg2 := 82.0 * (1.0 - d2) + 12.0 * d2
+                    wb2 := 138.0 * (1.0 - d2) + 24.0 * d2
+                    r = r + (wr2 - r) * f2 * 0.82
+                    g = g + (wg2 - g) * f2 * 0.82
+                    b = b + (wb2 - b) * f2 * 0.82
+                }
+
+                if x >= 440 && x <= 840 && y >= 76 && y <= 436 {
+                    sx512 := (f64(x - 440) / 360.0) * 512.0
+                    sy512 := (f64(y - 60) / 360.0) * 512.0
+                    dg := aq_xu_oracle_sdf512(sx512, sy512)
+                    if dg < 18.0 {
+                        wm := aq_clamp_f(1.0 - math.max(dg, 0.0) / 18.0, 0.0, 1.0)
+                        edge := aq_clamp_f(0.5 - dg / 1.4, 0.0, 1.0)
+                        boost := wm * wm * 0.10 + edge * 0.14
+                        r = math.min(255.0, r + 245.0 * boost)
+                        g = math.min(255.0, g + 85.0 * boost)
+                        b = math.min(255.0, b + 95.0 * boost)
+                    }
+                }
+            } else if theme == 1 {
+                r = 14.0 + 34.0 * ny + 26.0 * (1.0 - nx)
+                g = 94.0 + 58.0 * (1.0 - ny) * (1.0 - 0.35 * nx)
+                b = 158.0 + 56.0 * (1.0 - 0.55 * ny)
+                y_w1 := 0.28 + 0.085 * math.sin(nx * 4.2 + 0.55) - 0.05 * nx
+                f1 := aq_smoothstep(y_w1 - 0.018, y_w1 + 0.018, ny)
+                if f1 > 0.0 {
+                    d1 := aq_clamp_f((ny - y_w1) / 0.28, 0.0, 1.0)
+                    r += ((42.0 + 35.0 * nx) - r) * f1
+                    g += ((188.0 - 89.0 * d1) - g) * f1
+                    b += ((246.0 - 11.0 * d1) - b) * f1
+                }
+                y_w2 := 0.48 + 0.10 * math.cos(nx * 3.6 - 0.85)
+                f2 := aq_smoothstep(y_w2 - 0.016, y_w2 + 0.016, ny)
+                if f2 > 0.0 {
+                    d2 := aq_clamp_f((ny - y_w2) / 0.30, 0.0, 1.0)
+                    r += ((245.0 - 165.0 * d2) - r) * f2
+                    g += ((124.0 - 84.0 * d2) - g) * f2
+                    b += ((98.0 + 72.0 * d2) - b) * f2
+                }
+            } else {
+                r = 38.0 + 135.0 * (1.0 - ny * 0.65)
+                g = 34.0 + 78.0 * (1.0 - ny)
+                b = 88.0 + 68.0 * (1.0 - nx * 0.5)
+                y_w1 := 0.32 + 0.075 * math.sin(nx * 4.4 + 0.8)
+                f1 := aq_smoothstep(y_w1 - 0.02, y_w1 + 0.02, ny)
+                if f1 > 0.0 {
+                    d1 := aq_clamp_f((ny - y_w1) / 0.28, 0.0, 1.0)
+                    r = r + ((249.0 - 95.0 * d1) - r) * f1
+                    g = g + ((142.0 - 68.0 * d1) - g) * f1
+                    b = b + ((84.0 + 52.0 * d1) - b) * f1
+                }
+                y_w2 := 0.56 + 0.08 * math.cos(nx * 3.5 - 0.5)
+                f2 := aq_smoothstep(y_w2 - 0.02, y_w2 + 0.02, ny)
+                if f2 > 0.0 {
+                    d2 := aq_clamp_f((ny - y_w2) / 0.35, 0.0, 1.0)
+                    r = r + ((44.0 - 26.0 * d2) - r) * f2
+                    g = g + ((48.0 - 30.0 * d2) - g) * f2
+                    b = b + ((96.0 - 52.0 * d2) - b) * f2
+                }
+            }
+
+            dith := aq_bayer4(x, y)
+            ir := aq_clamp_i(int(r + dith + 0.5), 0, 255)
+            ig := aq_clamp_i(int(g + dith + 0.5), 0, 255)
+            ib := aq_clamp_i(int(b + dith + 0.5), 0, 255)
+            wp[y * AQ_W + x] = aq_pack_rgb(ir, ig, ib)
+            x += 1
+        }
+        y += 1
+    }
+    << wp
+}
+
+fn aq_blur_rect(base *raw u32, tmp $&[]u32, rx int, ry int, rw int, rh int, rad int) {
+    if rw <= 4 || rh <= 4 || rad <= 0 { << }
+    x0 := aq_clamp_i(rx, 0, AQ_W)
+    y0 := aq_clamp_i(ry, 0, AQ_H)
+    x1 := aq_clamp_i(rx + rw, 0, AQ_W)
+    y1 := aq_clamp_i(ry + rh, 0, AQ_H)
+    bw := x1 - x0
+    bh := y1 - y0
+    if bw <= 4 || bh <= 4 { << }
+
+    hw := (bw + 1) / 2
+    hh := (bh + 1) / 2
+    if hw < 2 || hh < 2 { << }
+
+    hcap := hw * hh
+    need := hcap * 2
+    while tmp.len < need { tmp.push(u32(0)) }
+
+    $hrad := (rad + 1) / 2
+    if hrad < 2 { hrad = 2 }
+    diam := hrad * 2 + 1
+    if diam <= 0 { << }
+    inv_diam := (65536 + (diam >> 1)) / diam
+
+    unsafe {
+        $hy := 0
+        while hy < hh {
+            sy0 := y0 + hy * 2
+            sy1 := aq_clamp_i(sy0 + 1, y0, y1 - 1)
+            r0_off := sy0 * AQ_W
+            r1_off := sy1 * AQ_W
+            $hx := 0
+            while hx < hw {
+                sx0 := x0 + hx * 2
+                sx1 := aq_clamp_i(sx0 + 1, x0, x1 - 1)
+                c00 := int(*(((base as usize) + usize((r0_off + sx0) * 4)) as *raw u32))
+                c01 := int(*(((base as usize) + usize((r0_off + sx1) * 4)) as *raw u32))
+                c10 := int(*(((base as usize) + usize((r1_off + sx0) * 4)) as *raw u32))
+                c11 := int(*(((base as usize) + usize((r1_off + sx1) * 4)) as *raw u32))
+                ar := (((c00 >> 16) & 255) + ((c01 >> 16) & 255) + ((c10 >> 16) & 255) + ((c11 >> 16) & 255) + 2) >> 2
+                ag := (((c00 >> 8) & 255) + ((c01 >> 8) & 255) + ((c10 >> 8) & 255) + ((c11 >> 8) & 255) + 2) >> 2
+                ab := ((c00 & 255) + (c01 & 255) + (c10 & 255) + (c11 & 255) + 2) >> 2
+                tmp[hy * hw + hx] = u32((ar << 16) | (ag << 8) | ab)
+                hx += 1
+            }
+            hy += 1
+        }
+
+        $py := 0
+        while py < hh {
+            row_i := py * hw
+            $sr := 0
+            $sg := 0
+            $sb := 0
+            $k := 0 - hrad
+            while k <= hrad {
+                sx := aq_clamp_i(k, 0, hw - 1)
+                c := int(tmp[row_i + sx])
+                sr += (c >> 16) & 255
+                sg += (c >> 8) & 255
+                sb += c & 255
+                k += 1
+            }
+            $px := 0
+            while px < hw {
+                rr := (sr * inv_diam) >> 16
+                gg := (sg * inv_diam) >> 16
+                bb := (sb * inv_diam) >> 16
+                tmp[hcap + row_i + px] = u32((rr << 16) | (gg << 8) | bb)
+                out_x := aq_clamp_i(px - hrad, 0, hw - 1)
+                in_x := aq_clamp_i(px + hrad + 1, 0, hw - 1)
+                c_out := int(tmp[row_i + out_x])
+                c_in := int(tmp[row_i + in_x])
+                sr += ((c_in >> 16) & 255) - ((c_out >> 16) & 255)
+                sg += ((c_in >> 8) & 255) - ((c_out >> 8) & 255)
+                sb += (c_in & 255) - (c_out & 255)
+                px += 1
+            }
+            py += 1
+        }
+
+        $px2 := 0
+        while px2 < hw {
+            $sr := 0
+            $sg := 0
+            $sb := 0
+            $k := 0 - hrad
+            while k <= hrad {
+                sy := aq_clamp_i(k, 0, hh - 1)
+                c := int(tmp[hcap + sy * hw + px2])
+                sr += (c >> 16) & 255
+                sg += (c >> 8) & 255
+                sb += c & 255
+                k += 1
+            }
+            $py2 := 0
+            while py2 < hh {
+                rr := (sr * inv_diam) >> 16
+                gg := (sg * inv_diam) >> 16
+                bb := (sb * inv_diam) >> 16
+                tmp[py2 * hw + px2] = u32((rr << 16) | (gg << 8) | bb)
+                out_y := aq_clamp_i(py2 - hrad, 0, hh - 1)
+                in_y := aq_clamp_i(py2 + hrad + 1, 0, hh - 1)
+                c_out := int(tmp[hcap + out_y * hw + px2])
+                c_in := int(tmp[hcap + in_y * hw + px2])
+                sr += ((c_in >> 16) & 255) - ((c_out >> 16) & 255)
+                sg += ((c_in >> 8) & 255) - ((c_out >> 8) & 255)
+                sb += (c_in & 255) - (c_out & 255)
+                py2 += 1
+            }
+            px2 += 1
+        }
+
+        $dy := 0
+        while dy < bh {
+            hy0 := aq_clamp_i(dy >> 1, 0, hh - 1)
+            hy1 := aq_clamp_i(hy0 + (dy & 1), 0, hh - 1)
+            dst_row := (y0 + dy) * AQ_W + x0
+            $dx := 0
+            while dx < bw {
+                hx0 := aq_clamp_i(dx >> 1, 0, hw - 1)
+                hx1 := aq_clamp_i(hx0 + (dx & 1), 0, hw - 1)
+                c00 := int(tmp[hy0 * hw + hx0])
+                c01 := int(tmp[hy0 * hw + hx1])
+                c10 := int(tmp[hy1 * hw + hx0])
+                c11 := int(tmp[hy1 * hw + hx1])
+                rr := (((c00 >> 16) & 255) + ((c01 >> 16) & 255) + ((c10 >> 16) & 255) + ((c11 >> 16) & 255) + 2) >> 2
+                gg := (((c00 >> 8) & 255) + ((c01 >> 8) & 255) + ((c10 >> 8) & 255) + ((c11 >> 8) & 255) + 2) >> 2
+                bb := ((c00 & 255) + (c01 & 255) + (c10 & 255) + (c11 & 255) + 2) >> 2
+                *(((base as usize) + usize((dst_row + dx) * 4)) as *raw u32) = aq_pack_rgb(rr, gg, bb)
+                dx += 1
+            }
+            dy += 1
+        }
+    }
+}
+
+/// Frosted rounded-rect blur with Q4 fixed-point corner masking — zero `math.sqrt`.
+fn aq_blur_rrect(base *raw u32, tmp $&[]u32, rx int, ry int, rw int, rh int, rad_corner f64, blur_rad int) {
+    if rw <= 4 || rh <= 4 || blur_rad <= 0 { << }
+    x0 := aq_clamp_i(rx, 0, AQ_W)
+    y0 := aq_clamp_i(ry, 0, AQ_H)
+    x1 := aq_clamp_i(rx + rw, 0, AQ_W)
+    y1 := aq_clamp_i(ry + rh, 0, AQ_H)
+    bw := x1 - x0
+    bh := y1 - y0
+    if bw <= 4 || bh <= 4 { << }
+
+    orig_off := bw * bh
+    need := orig_off * 2
+    while tmp.len < need { tmp.push(u32(0)) }
+    ic := int(math.ceil(rad_corner + 1.5))
+
+    unsafe {
+        $sy := 0
+        while sy < bh {
+            in_y_corner := (y0 + sy - ry) < ic || (ry + rh - 1 - (y0 + sy)) < ic
+            if in_y_corner {
+                row := (y0 + sy) * AQ_W
+                $sx := 0
+                while sx < bw {
+                    in_x_corner := (x0 + sx - rx) < ic || (rx + rw - 1 - (x0 + sx)) < ic
+                    if in_x_corner {
+                        tmp[orig_off + sy * bw + sx] = *(((base as usize) + usize((row + x0 + sx) * 4)) as *raw u32)
+                    }
+                    sx += 1
+                }
+            }
+            sy += 1
+        }
+    }
+
+    aq_blur_rect(base, tmp, x0, y0, bw, bh, blur_rad)
+
+    cx_q4 := rx * 16 + rw * 8
+    cy_q4 := ry * 16 + rh * 8
+    cr_q4 := int(rad_corner * 16.0 + 0.5)
+    hx_q4 := aq_max_i(0, rw * 8 - cr_q4)
+    hy_q4 := aq_max_i(0, rh * 8 - cr_q4)
+    r_in := aq_max_i(0, cr_q4 - 8)
+    r_out := cr_q4 + 8
+    r_in2 := r_in * r_in
+    r_out2 := r_out * r_out
+    $band := r_out2 - r_in2
+    if band < 1 { band = 1 }
+
+    unsafe {
+        $py := y0
+        while py < y1 {
+            in_y_corner := (py - ry) < ic || (ry + rh - 1 - py) < ic
+            if in_y_corner {
+                dy_q4 := aq_max_i(aq_abs_i((py * 16 + 8) - cy_q4) - hy_q4, 0)
+                dy2 := dy_q4 * dy_q4
+                $px := x0
+                while px < x1 {
+                    in_x_corner := (px - rx) < ic || (rx + rw - 1 - px) < ic
+                    if in_x_corner {
+                        dx_q4 := aq_max_i(aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4, 0)
+                        d2 := dx_q4 * dx_q4 + dy2
+                        if d2 >= r_out2 {
+                            p := ((base as usize) + usize((py * AQ_W + px) * 4)) as *raw u32
+                            *p = tmp[orig_off + (py - y0) * bw + (px - x0)]
+                        } else if d2 > r_in2 {
+                            cov := ((r_out2 - d2) * 255 + (band >> 1)) / band
+                            p := ((base as usize) + usize((py * AQ_W + px) * 4)) as *raw u32
+                            blur_c := int(*p)
+                            orig_c := tmp[orig_off + (py - y0) * bw + (px - x0)]
+                            *p = orig_c
+                            aq_blend_at(base, py * AQ_W + px, blur_c & 0xFFFFFF, cov)
+                        }
+                    }
+                    px += 1
+                }
+            }
+            py += 1
+        }
+    }
+}
+
+/// Fixed-point Q4 drop shadow with span-burst straight edges and integer `aq_isqrt_q4` corners (zero `math.sqrt`).
+fn aq_drop_shadow(base *raw u32, x f64, y f64, w f64, h f64, r f64, blur f64, max_alpha int) {
+    if max_alpha <= 0 || blur <= 0.5 || w <= 0.0 || h <= 0.0 { << }
+    x0 := aq_clamp_i(int(math.floor(x - blur)), 0, AQ_W)
+    y0 := aq_clamp_i(int(math.floor(y - blur)), 0, AQ_H)
+    x1 := aq_clamp_i(int(math.ceil(x + w + blur)), 0, AQ_W)
+    y1 := aq_clamp_i(int(math.ceil(y + h + blur)), 0, AQ_H)
+    if x0 >= x1 || y0 >= y1 { << }
+
+    cx_q4 := int((x + w * 0.5) * 16.0 + 0.5)
+    cy_q4 := int((y + h * 0.5) * 16.0 + 0.5)
+    r_q4 := int(r * 16.0 + 0.5)
+    $blur_q4 := int(blur * 16.0 + 0.5)
+    if blur_q4 < 8 { blur_q4 = 8 }
+    hx_q4 := aq_max_i(0, int(w * 8.0 + 0.5) - r_q4)
+    hy_q4 := aq_max_i(0, int(h * 8.0 + 0.5) - r_q4)
+    rmax_q4 := r_q4 + blur_q4
+    rmax2 := rmax_q4 * rmax_q4
+
+    skip_x0 := aq_clamp_i(int(math.ceil(x + r)), x0, x1)
+    skip_x1 := aq_clamp_i(int(math.floor(x + w - r)), x0, x1)
+    skip_y0 := int(math.ceil(y + r))
+    skip_y1 := int(math.floor(y + h - r))
+
+    mid_x0 := aq_clamp_i((cx_q4 - hx_q4 + 7) >> 4, x0, x1)
+    mid_x1 := aq_clamp_i((cx_q4 + hx_q4 - 8) >> 4, x0, x1)
+
+    $py := y0
+    while py < y1 {
+        ay_q4 := aq_abs_i((py * 16 + 8) - cy_q4) - hy_q4
+        row := py * AQ_W
+        can_skip_mid := py >= skip_y0 && py < skip_y1 && skip_x1 > skip_x0
+
+        if ay_q4 <= 0 {
+            if can_skip_mid {
+                $px := x0
+                while px < skip_x0 {
+                    ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                    d_q4 := aq_max_i(ax_q4, ay_q4) - r_q4
+                    if d_q4 < blur_q4 {
+                        $a := max_alpha
+                        if d_q4 > 0 {
+                            u := ((blur_q4 - d_q4) << 8) / blur_q4
+                            u3 := (u * u * u) >> 16
+                            a = (max_alpha * u3 + 128) >> 8
+                        }
+                        if a > 0 { aq_blend_at(base, row + px, 0x02040A, a) }
+                    }
+                    px += 1
+                }
+                px = skip_x1
+                while px < x1 {
+                    ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                    d_q4 := aq_max_i(ax_q4, ay_q4) - r_q4
+                    if d_q4 < blur_q4 {
+                        $a := max_alpha
+                        if d_q4 > 0 {
+                            u := ((blur_q4 - d_q4) << 8) / blur_q4
+                            u3 := (u * u * u) >> 16
+                            a = (max_alpha * u3 + 128) >> 8
+                        }
+                        if a > 0 { aq_blend_at(base, row + px, 0x02040A, a) }
+                    }
+                    px += 1
+                }
+            } else {
+                d_row := ay_q4 - r_q4
+                if mid_x1 > mid_x0 {
+                    $px := x0
+                    while px < mid_x0 {
+                        ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                        d_q4 := aq_max_i(ax_q4, ay_q4) - r_q4
+                        if d_q4 < blur_q4 {
+                            $a := max_alpha
+                            if d_q4 > 0 {
+                                u := ((blur_q4 - d_q4) << 8) / blur_q4
+                                u3 := (u * u * u) >> 16
+                                a = (max_alpha * u3 + 128) >> 8
+                            }
+                            if a > 0 { aq_blend_at(base, row + px, 0x02040A, a) }
+                        }
+                        px += 1
+                    }
+                    if d_row < blur_q4 {
+                        $a_m := max_alpha
+                        if d_row > 0 {
+                            um := ((blur_q4 - d_row) << 8) / blur_q4
+                            um3 := (um * um * um) >> 16
+                            a_m = (max_alpha * um3 + 128) >> 8
+                        }
+                        aq_blend_span(base, row, mid_x0, mid_x1, 0x02040A, a_m)
+                    }
+                    px = mid_x1
+                    while px < x1 {
+                        ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                        d_q4 := aq_max_i(ax_q4, ay_q4) - r_q4
+                        if d_q4 < blur_q4 {
+                            $a := max_alpha
+                            if d_q4 > 0 {
+                                u := ((blur_q4 - d_q4) << 8) / blur_q4
+                                u3 := (u * u * u) >> 16
+                                a = (max_alpha * u3 + 128) >> 8
+                            }
+                            if a > 0 { aq_blend_at(base, row + px, 0x02040A, a) }
+                        }
+                        px += 1
+                    }
+                } else {
+                    $px := x0
+                    while px < x1 {
+                        ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                        d_q4 := aq_max_i(ax_q4, ay_q4) - r_q4
+                        if d_q4 < blur_q4 {
+                            $a := max_alpha
+                            if d_q4 > 0 {
+                                u := ((blur_q4 - d_q4) << 8) / blur_q4
+                                u3 := (u * u * u) >> 16
+                                a = (max_alpha * u3 + 128) >> 8
+                            }
+                            if a > 0 { aq_blend_at(base, row + px, 0x02040A, a) }
+                        }
+                        px += 1
+                    }
+                }
+            }
+        } else {
+            dy2 := ay_q4 * ay_q4
+            if dy2 < rmax2 {
+                d_mid := ay_q4 - r_q4
+                if mid_x1 > mid_x0 {
+                    $px := x0
+                    while px < mid_x0 {
+                        ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                        $d_q4 := d_mid
+                        if ax_q4 > 0 {
+                            d2 := ax_q4 * ax_q4 + dy2
+                            if d2 >= rmax2 {
+                                px += 1
+                                ->
+                            }
+                            d_q4 = aq_isqrt_q4(d2) - r_q4
+                        }
+                        if d_q4 < blur_q4 {
+                            $a := max_alpha
+                            if d_q4 > 0 {
+                                u := ((blur_q4 - d_q4) << 8) / blur_q4
+                                u3 := (u * u * u) >> 16
+                                a = (max_alpha * u3 + 128) >> 8
+                            }
+                            if a > 0 { aq_blend_at(base, row + px, 0x02040A, a) }
+                        }
+                        px += 1
+                    }
+                    if d_mid < blur_q4 {
+                        $a_m := max_alpha
+                        if d_mid > 0 {
+                            um := ((blur_q4 - d_mid) << 8) / blur_q4
+                            um3 := (um * um * um) >> 16
+                            a_m = (max_alpha * um3 + 128) >> 8
+                        }
+                        aq_blend_span(base, row, mid_x0, mid_x1, 0x02040A, a_m)
+                    }
+                    px = mid_x1
+                    while px < x1 {
+                        ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                        $d_q4 := d_mid
+                        if ax_q4 > 0 {
+                            d2 := ax_q4 * ax_q4 + dy2
+                            if d2 >= rmax2 {
+                                px += 1
+                                ->
+                            }
+                            d_q4 = aq_isqrt_q4(d2) - r_q4
+                        }
+                        if d_q4 < blur_q4 {
+                            $a := max_alpha
+                            if d_q4 > 0 {
+                                u := ((blur_q4 - d_q4) << 8) / blur_q4
+                                u3 := (u * u * u) >> 16
+                                a = (max_alpha * u3 + 128) >> 8
+                            }
+                            if a > 0 { aq_blend_at(base, row + px, 0x02040A, a) }
+                        }
+                        px += 1
+                    }
+                } else {
+                    $px := x0
+                    while px < x1 {
+                        ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                        $d_q4 := d_mid
+                        if ax_q4 > 0 {
+                            d2 := ax_q4 * ax_q4 + dy2
+                            if d2 >= rmax2 {
+                                px += 1
+                                ->
+                            }
+                            d_q4 = aq_isqrt_q4(d2) - r_q4
+                        }
+                        if d_q4 < blur_q4 {
+                            $a := max_alpha
+                            if d_q4 > 0 {
+                                u := ((blur_q4 - d_q4) << 8) / blur_q4
+                                u3 := (u * u * u) >> 16
+                                a = (max_alpha * u3 + 128) >> 8
+                            }
+                            if a > 0 { aq_blend_at(base, row + px, 0x02040A, a) }
+                        }
+                        px += 1
+                    }
+                }
+            }
+        }
+        py += 1
+    }
+}
+
+/// Fixed-point Q4 gradient rounded rectangle with span-burst interiors — zero `math.sqrt` & zero per-pixel float ops.
+fn aq_fill_rrect_grad(base *raw u32, x f64, y f64, w f64, h f64, r f64, top_rgb int, bot_rgb int, alpha int) {
+    if w <= 0.0 || h <= 0.0 || alpha <= 0 { << }
+    cr := math.min(r, math.min(w * 0.5, h * 0.5))
+    x0 := aq_clamp_i(int(math.floor(x - 1.0)), 0, AQ_W)
+    y0 := aq_clamp_i(int(math.floor(y - 1.0)), 0, AQ_H)
+    x1 := aq_clamp_i(int(math.ceil(x + w + 1.0)), 0, AQ_W)
+    y1 := aq_clamp_i(int(math.ceil(y + h + 1.0)), 0, AQ_H)
+    if x0 >= x1 || y0 >= y1 { << }
+
+    cx_q4 := int((x + w * 0.5) * 16.0 + 0.5)
+    cy_q4 := int((y + h * 0.5) * 16.0 + 0.5)
+    y_q4 := int(y * 16.0 + 0.5)
+    $h_q4 := int(h * 16.0 + 0.5)
+    if h_q4 < 16 { h_q4 = 16 }
+    cr_q4 := int(cr * 16.0 + 0.5)
+    hx_q4 := aq_max_i(0, int(w * 8.0 + 0.5) - cr_q4)
+    hy_q4 := aq_max_i(0, int(h * 8.0 + 0.5) - cr_q4)
+    r_in := aq_max_i(0, cr_q4 - 8)
+    r_out := cr_q4 + 8
+    r_in2 := r_in * r_in
+    r_out2 := r_out * r_out
+    $band := r_out2 - r_in2
+    if band < 1 { band = 1 }
+
+    ix_in0 := aq_clamp_i(int(math.ceil(x + cr + 0.5)), x0, x1)
+    ix_in1 := aq_clamp_i(int(math.floor(x + w - cr - 0.5)), x0, x1)
+
+    $py := y0
+    while py < y1 {
+        fy_q4 := py * 16 + 8
+        $rgb := top_rgb
+        if top_rgb != bot_rgb {
+            t256 := ((fy_q4 - y_q4) * 256) / h_q4
+            rgb = aq_lerp_rgb_q8(top_rgb, bot_rgb, t256)
+        }
+        ay_q4 := aq_abs_i(fy_q4 - cy_q4) - hy_q4
+        row := py * AQ_W
+
+        if ay_q4 <= -8 && ix_in1 > ix_in0 {
+            $px := x0
+            while px < ix_in0 {
+                ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                d_q4 := aq_max_i(ax_q4, ay_q4) - cr_q4
+                if d_q4 <= -8 {
+                    aq_blend_at(base, row + px, rgb, alpha)
+                } else if d_q4 < 8 {
+                    aq_blend_at(base, row + px, rgb, (alpha * (8 - d_q4) + 8) >> 4)
+                }
+                px += 1
+            }
+            aq_blend_span(base, row, ix_in0, ix_in1, rgb, alpha)
+            px = ix_in1
+            while px < x1 {
+                ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                d_q4 := aq_max_i(ax_q4, ay_q4) - cr_q4
+                if d_q4 <= -8 {
+                    aq_blend_at(base, row + px, rgb, alpha)
+                } else if d_q4 < 8 {
+                    aq_blend_at(base, row + px, rgb, (alpha * (8 - d_q4) + 8) >> 4)
+                }
+                px += 1
+            }
+        } else {
+            dy_q4 := aq_max_i(ay_q4, 0)
+            dy2 := dy_q4 * dy_q4
+            $px := x0
+            while px < x1 {
+                ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                if ax_q4 <= 0 {
+                    d_q4 := aq_max_i(ax_q4, ay_q4) - cr_q4
+                    if d_q4 <= -8 {
+                        aq_blend_at(base, row + px, rgb, alpha)
+                    } else if d_q4 < 8 {
+                        aq_blend_at(base, row + px, rgb, (alpha * (8 - d_q4) + 8) >> 4)
+                    }
+                } else {
+                    d2 := ax_q4 * ax_q4 + dy2
+                    if d2 <= r_in2 {
+                        aq_blend_at(base, row + px, rgb, alpha)
+                    } else if d2 < r_out2 {
+                        ea := ((r_out2 - d2) * alpha + (band >> 1)) / band
+                        aq_blend_at(base, row + px, rgb, ea)
+                    }
+                }
+                px += 1
+            }
+        }
+        py += 1
+    }
+}
+
+fn aq_fill_rrect(base *raw u32, x f64, y f64, w f64, h f64, r f64, rgb int, alpha int) {
+    aq_fill_rrect_grad(base, x, y, w, h, r, rgb, rgb, alpha)
+}
+
+/// Fixed-point Q4 stroked rounded rectangle — zero `math.sqrt` & fast horizontal top/bottom spans.
+fn aq_stroke_rrect(base *raw u32, x f64, y f64, w f64, h f64, r f64, lw f64, rgb int, alpha int) {
+    if w <= 0.0 || h <= 0.0 || alpha <= 0 { << }
+    cr := math.min(r, math.min(w * 0.5, h * 0.5))
+    half := lw * 0.5
+    x0 := aq_clamp_i(int(math.floor(x - half - 1.5)), 0, AQ_W)
+    y0 := aq_clamp_i(int(math.floor(y - half - 1.5)), 0, AQ_H)
+    x1 := aq_clamp_i(int(math.ceil(x + w + half + 1.5)), 0, AQ_W)
+    y1 := aq_clamp_i(int(math.ceil(y + h + half + 1.5)), 0, AQ_H)
+    if x0 >= x1 || y0 >= y1 { << }
+
+    cx_q4 := int((x + w * 0.5) * 16.0 + 0.5)
+    cy_q4 := int((y + h * 0.5) * 16.0 + 0.5)
+    cr_q4 := int(cr * 16.0 + 0.5)
+    half_q4 := aq_max_i(4, int(half * 16.0 + 0.5))
+    hx_q4 := aq_max_i(0, int(w * 8.0 + 0.5) - cr_q4)
+    hy_q4 := aq_max_i(0, int(h * 8.0 + 0.5) - cr_q4)
+
+    r0 := aq_max_i(0, cr_q4 - half_q4 - 8)
+    r1 := aq_max_i(0, cr_q4 - half_q4 + 8)
+    r2 := aq_max_i(0, cr_q4 + half_q4 - 8)
+    r3 := cr_q4 + half_q4 + 8
+    r0_2 := r0 * r0
+    r1_2 := r1 * r1
+    r2_2 := r2 * r2
+    r3_2 := r3 * r3
+    $b_in := r1_2 - r0_2
+    if b_in < 1 { b_in = 1 }
+    $b_out := r3_2 - r2_2
+    if b_out < 1 { b_out = 1 }
+
+    skip_l := aq_clamp_i(int(x + half + 2.5), x0, x1)
+    skip_r := aq_clamp_i(int(x + w - half - 2.5), x0, x1)
+    mid_x0 := aq_clamp_i((cx_q4 - hx_q4 + 7) >> 4, x0, x1)
+    mid_x1 := aq_clamp_i((cx_q4 + hx_q4 - 8) >> 4, x0, x1)
+
+    $py := y0
+    while py < y1 {
+        ay_q4 := aq_abs_i((py * 16 + 8) - cy_q4) - hy_q4
+        dy_q4 := aq_max_i(ay_q4, 0)
+        dy2 := dy_q4 * dy_q4
+        row := py * AQ_W
+        skip_mid := ay_q4 < (0 - cr_q4 - half_q4 - 16) && skip_r > skip_l
+
+        if ay_q4 >= 0 && mid_x1 > mid_x0 {
+            $px := x0
+            while px < mid_x0 {
+                ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                if ax_q4 <= 0 {
+                    sd := aq_abs_i(ay_q4 - cr_q4) - half_q4
+                    if sd <= -8 { aq_blend_at(base, row + px, rgb, alpha) }
+                    else if sd < 8 { aq_blend_at(base, row + px, rgb, (alpha * (8 - sd) + 8) >> 4) }
+                } else {
+                    d2 := ax_q4 * ax_q4 + dy2
+                    if d2 > r0_2 && d2 < r3_2 {
+                        if d2 >= r1_2 && d2 <= r2_2 {
+                            aq_blend_at(base, row + px, rgb, alpha)
+                        } else if d2 < r1_2 {
+                            aq_blend_at(base, row + px, rgb, ((d2 - r0_2) * alpha + (b_in >> 1)) / b_in)
+                        } else {
+                            aq_blend_at(base, row + px, rgb, ((r3_2 - d2) * alpha + (b_out >> 1)) / b_out)
+                        }
+                    }
+                }
+                px += 1
+            }
+            sd_m := aq_abs_i(ay_q4 - cr_q4) - half_q4
+            if sd_m <= -8 {
+                aq_blend_span(base, row, mid_x0, mid_x1, rgb, alpha)
+            } else if sd_m < 8 {
+                aq_blend_span(base, row, mid_x0, mid_x1, rgb, (alpha * (8 - sd_m) + 8) >> 4)
+            }
+            px = mid_x1
+            while px < x1 {
+                ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                if ax_q4 <= 0 {
+                    sd := aq_abs_i(ay_q4 - cr_q4) - half_q4
+                    if sd <= -8 { aq_blend_at(base, row + px, rgb, alpha) }
+                    else if sd < 8 { aq_blend_at(base, row + px, rgb, (alpha * (8 - sd) + 8) >> 4) }
+                } else {
+                    d2 := ax_q4 * ax_q4 + dy2
+                    if d2 > r0_2 && d2 < r3_2 {
+                        if d2 >= r1_2 && d2 <= r2_2 {
+                            aq_blend_at(base, row + px, rgb, alpha)
+                        } else if d2 < r1_2 {
+                            aq_blend_at(base, row + px, rgb, ((d2 - r0_2) * alpha + (b_in >> 1)) / b_in)
+                        } else {
+                            aq_blend_at(base, row + px, rgb, ((r3_2 - d2) * alpha + (b_out >> 1)) / b_out)
+                        }
+                    }
+                }
+                px += 1
+            }
+        } else {
+            $px := x0
+            while px < x1 {
+                if skip_mid && px == skip_l {
+                    px = skip_r
+                    if px >= x1 { <- }
+                }
+                ax_q4 := aq_abs_i((px * 16 + 8) - cx_q4) - hx_q4
+                if ax_q4 <= 0 {
+                    sd := aq_abs_i(aq_max_i(ax_q4, ay_q4) - cr_q4) - half_q4
+                    if sd <= -8 {
+                        aq_blend_at(base, row + px, rgb, alpha)
+                    } else if sd < 8 {
+                        aq_blend_at(base, row + px, rgb, (alpha * (8 - sd) + 8) >> 4)
+                    }
+                } else {
+                    d2 := ax_q4 * ax_q4 + dy2
+                    if d2 > r0_2 && d2 < r3_2 {
+                        if d2 >= r1_2 && d2 <= r2_2 {
+                            aq_blend_at(base, row + px, rgb, alpha)
+                        } else if d2 < r1_2 {
+                            aq_blend_at(base, row + px, rgb, ((d2 - r0_2) * alpha + (b_in >> 1)) / b_in)
+                        } else {
+                            aq_blend_at(base, row + px, rgb, ((r3_2 - d2) * alpha + (b_out >> 1)) / b_out)
+                        }
+                    }
+                }
+                px += 1
+            }
+        }
+        py += 1
+    }
+}
+
+/// Fixed-point Q4 filled circle — zero `math.sqrt`.
+fn aq_fill_circle(base *raw u32, cx f64, cy f64, rad f64, rgb int, alpha int) {
+    if rad <= 0.0 || alpha <= 0 { << }
+    x0 := aq_clamp_i(int(math.floor(cx - rad - 1.5)), 0, AQ_W)
+    y0 := aq_clamp_i(int(math.floor(cy - rad - 1.5)), 0, AQ_H)
+    x1 := aq_clamp_i(int(math.ceil(cx + rad + 1.5)), 0, AQ_W)
+    y1 := aq_clamp_i(int(math.ceil(cy + rad + 1.5)), 0, AQ_H)
+    if x0 >= x1 || y0 >= y1 { << }
+
+    cx_q4 := int(cx * 16.0 + 0.5)
+    cy_q4 := int(cy * 16.0 + 0.5)
+    rad_q4 := int(rad * 16.0 + 0.5)
+    r_in := aq_max_i(0, rad_q4 - 8)
+    r_out := rad_q4 + 8
+    r_in2 := r_in * r_in
+    r_out2 := r_out * r_out
+    $band := r_out2 - r_in2
+    if band < 1 { band = 1 }
+
+    $py := y0
+    while py < y1 {
+        dy := (py * 16 + 8) - cy_q4
+        dy2 := dy * dy
+        if dy2 < r_out2 {
+            row := py * AQ_W
+            $px := x0
+            while px < x1 {
+                dx := (px * 16 + 8) - cx_q4
+                d2 := dx * dx + dy2
+                if d2 <= r_in2 {
+                    aq_blend_at(base, row + px, rgb, alpha)
+                } else if d2 < r_out2 {
+                    aq_blend_at(base, row + px, rgb, ((r_out2 - d2) * alpha + (band >> 1)) / band)
+                }
+                px += 1
+            }
+        }
+        py += 1
+    }
+}
+
+/// Fixed-point Q4 stroked circle — zero `math.sqrt`.
+fn aq_stroke_circle(base *raw u32, cx f64, cy f64, rad f64, lw f64, rgb int, alpha int) {
+    if rad <= 0.0 || alpha <= 0 { << }
+    half := lw * 0.5
+    x0 := aq_clamp_i(int(math.floor(cx - rad - half - 1.5)), 0, AQ_W)
+    y0 := aq_clamp_i(int(math.floor(cy - rad - half - 1.5)), 0, AQ_H)
+    x1 := aq_clamp_i(int(math.ceil(cx + rad + half + 1.5)), 0, AQ_W)
+    y1 := aq_clamp_i(int(math.ceil(cy + rad + half + 1.5)), 0, AQ_H)
+    if x0 >= x1 || y0 >= y1 { << }
+
+    cx_q4 := int(cx * 16.0 + 0.5)
+    cy_q4 := int(cy * 16.0 + 0.5)
+    rad_q4 := int(rad * 16.0 + 0.5)
+    half_q4 := aq_max_i(4, int(half * 16.0 + 0.5))
+    r0 := aq_max_i(0, rad_q4 - half_q4 - 8)
+    r1 := aq_max_i(0, rad_q4 - half_q4 + 8)
+    r2 := aq_max_i(0, rad_q4 + half_q4 - 8)
+    r3 := rad_q4 + half_q4 + 8
+    r0_2 := r0 * r0
+    r1_2 := r1 * r1
+    r2_2 := r2 * r2
+    r3_2 := r3 * r3
+    $b_in := r1_2 - r0_2
+    if b_in < 1 { b_in = 1 }
+    $b_out := r3_2 - r2_2
+    if b_out < 1 { b_out = 1 }
+
+    $py := y0
+    while py < y1 {
+        dy := (py * 16 + 8) - cy_q4
+        dy2 := dy * dy
+        if dy2 < r3_2 {
+            row := py * AQ_W
+            $px := x0
+            while px < x1 {
+                dx := (px * 16 + 8) - cx_q4
+                d2 := dx * dx + dy2
+                if d2 > r0_2 && d2 < r3_2 {
+                    if d2 >= r1_2 && d2 <= r2_2 {
+                        aq_blend_at(base, row + px, rgb, alpha)
+                    } else if d2 < r1_2 {
+                        aq_blend_at(base, row + px, rgb, ((d2 - r0_2) * alpha + (b_in >> 1)) / b_in)
+                    } else {
+                        aq_blend_at(base, row + px, rgb, ((r3_2 - d2) * alpha + (b_out >> 1)) / b_out)
+                    }
+                }
+                px += 1
+            }
+        }
+        py += 1
+    }
+}
+
+/// Squared-distance AA line segment — zero `math.sqrt`.
+fn aq_draw_seg(base *raw u32, x0 f64, y0 f64, x1 f64, y1 f64, lw f64, rgb int, alpha int) {
+    if alpha <= 0 || lw <= 0.0 { << }
+    half := lw * 0.5
+    bx0 := aq_clamp_i(int(math.floor(math.min(x0, x1) - half - 1.5)), 0, AQ_W)
+    by0 := aq_clamp_i(int(math.floor(math.min(y0, y1) - half - 1.5)), 0, AQ_H)
+    bx1 := aq_clamp_i(int(math.ceil(math.max(x0, x1) + half + 1.5)), 0, AQ_W)
+    by1 := aq_clamp_i(int(math.ceil(math.max(y0, y1) + half + 1.5)), 0, AQ_H)
+    if bx0 >= bx1 || by0 >= by1 { << }
+
+    dx := x1 - x0
+    dy := y1 - y0
+    len2 := dx * dx + dy * dy
+    inv_len2 := 1.0 / math.max(0.00001, len2)
+    r_in := math.max(0.0, half - 0.5)
+    r_out := half + 0.5
+    r_in2 := r_in * r_in
+    r_out2 := r_out * r_out
+    inv_band := 1.0 / math.max(0.0001, r_out2 - r_in2)
+
+    $py := by0
+    while py < by1 {
+        fy := f64(py) + 0.5
+        dy_p := (fy - y0) * dy
+        row := py * AQ_W
+        $px := bx0
+        while px < bx1 {
+            fx := f64(px) + 0.5
+            $t := 0.0
+            if len2 > 0.00001 {
+                t = aq_clamp_f(((fx - x0) * dx + dy_p) * inv_len2, 0.0, 1.0)
+            }
+            ex := fx - (x0 + t * dx)
+            ey := fy - (y0 + t * dy)
+            d2 := ex * ex + ey * ey
+            if d2 <= r_in2 {
+                aq_blend_at(base, row + px, rgb, alpha)
+            } else if d2 < r_out2 {
+                aq_blend_at(base, row + px, rgb, int(f64(alpha) * (r_out2 - d2) * inv_band + 0.5))
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+fn aq_utf8_cp(text &string, pos int) int {
+    << utf8.decode(text, pos) >>> (err) { << 63 }
+}
+
+fn aq_utf8_w(text &string, pos int) int {
+    << utf8.decode_width(text, pos) >>> (err) { << 1 }
+}
+
+fn aq_text_width(fstack &font.FontStack, atl $&font.GlyphAtlas, size f64, text &string) f64 {
+    if text.len == 0 || size <= 0.0 { << 0.0 }
+    $w := 0.0
+    $pos := 0
+    while pos < text.len {
+        cp := aq_utf8_cp(text, pos)
+        $step := aq_utf8_w(text, pos)
+        if step < 1 { step = 1 }
+        if cp >= 32 {
+            entry := atl.get_codepoint(fstack, cp, size) >>> (err) {
+                pos += step
+                ->
+            }
+            w += entry.advance_x
+        }
+        pos += step
+    }
+    << w
+}
+
+fn aq_draw_text_span_clipped(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas,
+                             x f64, y f64, size f64, rgb int, alpha int, bold bool,
+                             text &string, cx0 int, cy0 int, cx1 int, cy1 int) f64 {
+    if alpha <= 0 || text.len == 0 || size <= 0.0 { << x }
+    lm := fstack.line_metrics(size) >>> (err) { << x }
+    $pen_x := x
+    baseline_y := y + lm.ascent
+    lx0 := aq_clamp_i(cx0, 0, AQ_W)
+    ly0 := aq_clamp_i(cy0, 0, AQ_H)
+    lx1 := aq_clamp_i(cx1, 0, AQ_W)
+    ly1 := aq_clamp_i(cy1, 0, AQ_H)
+
+    $pos := 0
+    while pos < text.len {
+        cp := aq_utf8_cp(text, pos)
+        $step := aq_utf8_w(text, pos)
+        if step < 1 { step = 1 }
+        if cp < 32 {
+            pos += step
+            ->
+        }
+        entry := atl.get_codepoint(fstack, cp, size) >>> (err) {
+            pos += step
+            ->
+        }
+        if entry.has_ink {
+            gx0 := int(pen_x + 0.5) + entry.offset_x
+            gy0 := int(baseline_y + 0.5) + entry.offset_y
+            if gx0 + entry.w + 1 > lx0 && gx0 < lx1 && gy0 + entry.h > ly0 && gy0 < ly1 {
+                $gy := 0
+                while gy < entry.h {
+                    py := gy0 + gy
+                    if py >= ly0 && py < ly1 {
+                        row := py * AQ_W
+                        $gx := 0
+                        while gx < entry.w {
+                            px := gx0 + gx
+                            cov := atl.sample_alpha(entry.x + gx, entry.y + gy)
+                            if cov > 0 {
+                                ea := (cov * alpha + 127) >> 8
+                                if px >= lx0 && px < lx1 {
+                                    aq_blend_at(base, row + px, rgb, ea)
+                                }
+                                if bold && (px + 1) >= lx0 && (px + 1) < lx1 {
+                                    aq_blend_at(base, row + px + 1, rgb, (ea * 155) >> 8)
+                                }
+                            }
+                            gx += 1
+                        }
+                    }
+                    gy += 1
+                }
+            }
+        }
+        $adv := entry.advance_x
+        if bold { adv += 0.45 }
+        pen_x += adv
+        pos += step
+    }
+    << pen_x
+}
+
+fn aq_draw_text_clipped(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas,
+                        x f64, y f64, size f64, rgb int, alpha int, bold bool,
+                        text &string, cx0 int, cy0 int, cx1 int, cy1 int) {
+    _ := aq_draw_text_span_clipped(base, fstack, atl, x, y, size, rgb, alpha, bold, text, cx0, cy0, cx1, cy1)
+}
+
+fn aq_text(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas,
+           x f64, y f64, size f64, rgb int, alpha int, bold bool, text string) {
+    _ := aq_draw_text_span_clipped(base, fstack, atl, x, y, size, rgb, alpha, bold, &text, 0, 0, AQ_W, AQ_H)
+}
+
+fn aq_is_ident_start(c int) bool {
+    << (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn aq_is_ident_cont(c int) bool {
+    << aq_is_ident_start(c) || (c >= 48 && c <= 57)
+}
+
+fn aq_is_xu_keyword(tok &string) bool {
+    << *tok == "fn" || *tok == "struct" || *tok == "pub" || *tok == "const" ||
+       *tok == "if" || *tok == "else" || *tok == "for" || *tok == "while" ||
+       *tok == "in" || *tok == "unsafe" || *tok == "xu" || *tok == "static" ||
+       *tok == "match" || *tok == "as" || *tok == "true" || *tok == "false"
+}
+
+fn aq_is_xu_type(tok &string) bool {
+    if *tok == "int" || *tok == "u8" || *tok == "u16" || *tok == "u32" || *tok == "u64" ||
+       *tok == "i8" || *tok == "i16" || *tok == "i32" || *tok == "i64" || *tok == "usize" ||
+       *tok == "f32" || *tok == "f64" || *tok == "bool" || *tok == "string" || *tok == "raw" {
+        << true
+    }
+    if tok.len >= 2 {
+        c0 := (*tok)[0] & 255
+        << c0 >= 65 && c0 <= 90
+    }
+    << false
+}
+
+fn aq_draw_xu_syntax_line(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas,
+                          x f64, y f64, size f64, dark bool, line &string,
+                          cx0 int, cy0 int, cx1 int, cy1 int) f64 {
+    c_kw   := aq_sel_i(dark, 0xFF385C, 0xBE123C)
+    c_mod  := aq_sel_i(dark, 0x38BDF8, 0x0284C7)
+    c_flow := aq_sel_i(dark, 0xF59E0B, 0xB45309)
+    c_type := aq_sel_i(dark, 0x38BDF8, 0x0369A1)
+    c_fn   := aq_sel_i(dark, 0xA855F7, 0x7E22CE)
+    c_own  := aq_sel_i(dark, 0xEC4899, 0x9D174D)
+    c_anno := aq_sel_i(dark, 0x60A5FA, 0x1D4ED8)
+    c_str  := aq_sel_i(dark, 0x34D399, 0x047857)
+    c_num  := aq_sel_i(dark, 0xFBBF24, 0x92400E)
+    c_cmt  := aq_sel_i(dark, 0x64748B, 0x78716C)
+    c_id   := aq_sel_i(dark, 0xF8FAFC, 0x111827)
+    c_punc := aq_sel_i(dark, 0x94A3B8, 0x64748B)
+
+    n := line.len
+    $pen := x
+    $i := 0
+    while i < n && ((*line)[i] & 255) == 32 {
+        i += 1
+    }
+    if i > 0 {
+        sp := (*line)[0:i]
+        pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_id, 255, false, &sp, cx0, cy0, cx1, cy1)
+    }
+
+    if i < n && ((*line)[i] & 255) == 35 {
+        hash_s := "#"
+        pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_kw, 255, true, &hash_s, cx0, cy0, cx1, cy1)
+        i += 1
+        m0 := i
+        while i < n {
+            ch := (*line)[i] & 255
+            if ch == 32 || (ch == 47 && i + 1 < n && ((*line)[i + 1] & 255) == 47) {
+                <-
+            }
+            i += 1
+        }
+        if i > m0 {
+            mp := (*line)[m0:i]
+            pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_mod, 255, true, &mp, cx0, cy0, cx1, cy1)
+        }
+    }
+
+    while i < n {
+        c := (*line)[i] & 255
+
+        if c == 32 || c == 9 {
+            s0 := i
+            while i < n && (((*line)[i] & 255) == 32 || ((*line)[i] & 255) == 9) {
+                i += 1
+            }
+            ws := (*line)[s0:i]
+            pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_id, 255, false, &ws, cx0, cy0, cx1, cy1)
+            ->
+        }
+
+        if c == 47 && i + 1 < n && ((*line)[i + 1] & 255) == 47 {
+            rem := (*line)[i:n]
+            pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_cmt, 255, false, &rem, cx0, cy0, cx1, cy1)
+            << pen
+        }
+
+        if c == 34 {
+            s0 := i
+            i += 1
+            while i < n {
+                sc := (*line)[i] & 255
+                if sc == 92 && i + 1 < n {
+                    i += 2
+                    ->
+                }
+                i += 1
+                if sc == 34 { <- }
+            }
+            st := (*line)[s0:i]
+            pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_str, 255, false, &st, cx0, cy0, cx1, cy1)
+            ->
+        }
+
+        if c == 64 {
+            s0 := i
+            i += 1
+            while i < n && aq_is_ident_cont((*line)[i] & 255) { i += 1 }
+            at_s := (*line)[s0:i]
+            pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_anno, 255, true, &at_s, cx0, cy0, cx1, cy1)
+            ->
+        }
+
+        if c == 36 {
+            $len_o := 1
+            if i + 1 < n && ((*line)[i + 1] & 255) == 38 { len_o = 2 }
+            ow := (*line)[i : i + len_o]
+            pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_own, 255, true, &ow, cx0, cy0, cx1, cy1)
+            i += len_o
+            ->
+        }
+
+        if c == 62 && i + 2 < n && ((*line)[i + 1] & 255) == 62 && ((*line)[i + 2] & 255) == 62 {
+            fl := ">>>"
+            pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_flow, 255, true, &fl, cx0, cy0, cx1, cy1)
+            i += 3
+            ->
+        }
+        if (c == 62 && i + 1 < n && ((*line)[i + 1] & 255) == 62) ||
+           (c == 60 && i + 1 < n && ((*line)[i + 1] & 255) == 60) ||
+           (c == 45 && i + 1 < n && ((*line)[i + 1] & 255) == 62) ||
+           (c == 60 && i + 1 < n && ((*line)[i + 1] & 255) == 45) {
+            fl2 := (*line)[i : i + 2]
+            pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_flow, 255, true, &fl2, cx0, cy0, cx1, cy1)
+            i += 2
+            ->
+        }
+
+        if c >= 48 && c <= 57 {
+            s0 := i
+            i += 1
+            while i < n {
+                nc := (*line)[i] & 255
+                if (nc >= 48 && nc <= 57) || (nc >= 65 && nc <= 70) || (nc >= 97 && nc <= 102) || nc == 120 || nc == 46 || nc == 95 {
+                    i += 1
+                } else {
+                    <-
+                }
+            }
+            nm := (*line)[s0:i]
+            pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_num, 255, false, &nm, cx0, cy0, cx1, cy1)
+            ->
+        }
+
+        if aq_is_ident_start(c) {
+            s0 := i
+            i += 1
+            while i < n && aq_is_ident_cont((*line)[i] & 255) { i += 1 }
+            id_tok := (*line)[s0:i]
+            if id_tok == "struct" && i < n && ((*line)[i] & 255) == 64 {
+                i += 1
+                st_at := (*line)[s0:i]
+                pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_anno, 255, true, &st_at, cx0, cy0, cx1, cy1)
+            } else if aq_is_xu_keyword(&id_tok) {
+                pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_kw, 255, true, &id_tok, cx0, cy0, cx1, cy1)
+            } else if aq_is_xu_type(&id_tok) {
+                pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_type, 255, false, &id_tok, cx0, cy0, cx1, cy1)
+            } else if i < n && ((*line)[i] & 255) == 40 {
+                pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_fn, 255, false, &id_tok, cx0, cy0, cx1, cy1)
+            } else {
+                pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_id, 255, false, &id_tok, cx0, cy0, cx1, cy1)
+            }
+            ->
+        }
+
+        step := aq_max_i(1, aq_utf8_w(line, i))
+        e_pos := aq_min_i(n, i + step)
+        ch_s := (*line)[i:e_pos]
+        pen = aq_draw_text_span_clipped(base, fstack, atl, pen, y, size, c_punc, 255, false, &ch_s, cx0, cy0, cx1, cy1)
+        i = e_pos
+    }
+    << pen
+}
+
+fn aq_draw_wifi_icon(base *raw u32, cx f64, base_y f64, rgb int, alpha int) {
+    aq_fill_circle(base, cx, base_y, 1.55, rgb, alpha)
+    cx_q4 := int(cx * 16.0 + 0.5)
+    by_q4 := int(base_y * 16.0 + 0.5)
+    for ring in 0:2 {
+        rad := 4.8 + f64(ring) * 3.8
+        rad_q4 := int(rad * 16.0 + 0.5)
+        half_q4 := 13
+        r0 := aq_max_i(0, rad_q4 - half_q4 - 8)
+        r1 := aq_max_i(0, rad_q4 - half_q4 + 8)
+        r2 := aq_max_i(0, rad_q4 + half_q4 - 8)
+        r3 := rad_q4 + half_q4 + 8
+        r0_2 := r0 * r0
+        r1_2 := r1 * r1
+        r2_2 := r2 * r2
+        r3_2 := r3 * r3
+        $b_in := r1_2 - r0_2
+        if b_in < 1 { b_in = 1 }
+        $b_out := r3_2 - r2_2
+        if b_out < 1 { b_out = 1 }
+        x0 := aq_clamp_i(int(math.floor(cx - rad - 2.0)), 0, AQ_W)
+        y0 := aq_clamp_i(int(math.floor(base_y - rad - 2.0)), 0, AQ_H)
+        x1 := aq_clamp_i(int(math.ceil(cx + rad + 2.0)), 0, AQ_W)
+        y1 := aq_clamp_i(int(math.ceil(base_y + 1.0)), 0, AQ_H)
+        $py := y0
+        while py < y1 {
+            dy := (py * 16 + 8) - by_q4
+            row := py * AQ_W
+            if dy < -8 {
+                dy2 := dy * dy
+                $px := x0
+                while px < x1 {
+                    dx := (px * 16 + 8) - cx_q4
+                    if aq_abs_i(dx) <= ((0 - dy) * 250) >> 8 {
+                        d2 := dx * dx + dy2
+                        if d2 > r0_2 && d2 < r3_2 {
+                            if d2 >= r1_2 && d2 <= r2_2 {
+                                aq_blend_at(base, row + px, rgb, alpha)
+                            } else if d2 < r1_2 {
+                                aq_blend_at(base, row + px, rgb, ((d2 - r0_2) * alpha + (b_in >> 1)) / b_in)
+                            } else {
+                                aq_blend_at(base, row + px, rgb, ((r3_2 - d2) * alpha + (b_out >> 1)) / b_out)
+                            }
+                        }
+                    }
+                    px += 1
+                }
+            }
+            py += 1
+        }
+    }
+}
+
+fn aq_draw_search_glass(base *raw u32, cx f64, cy f64, rad f64, lw f64, rgb int, alpha int) {
+    aq_stroke_circle(base, cx - 1.2, cy - 1.2, rad, lw, rgb, alpha)
+    aq_draw_seg(base, cx - 1.2 + rad * 0.72, cy - 1.2 + rad * 0.72, cx + rad * 1.38, cy + rad * 1.38, lw + 0.25, rgb, alpha)
+}
+
+fn aq_draw_traffic_lights(base *raw u32, wx int, wy int, cy_off int, active bool, mx int, my int) {
+    cy := f64(wy + cy_off)
+    c1x := f64(wx + 20)
+    c2x := f64(wx + 40)
+    c3x := f64(wx + 60)
+    hov := mx >= wx + 10 && mx <= wx + 70 && my >= wy + cy_off - 9 && my <= wy + cy_off + 9
+
+    if active || hov {
+        aq_fill_circle(base, c1x, cy, 6.0, 0xFF5F57, 255)
+        aq_stroke_circle(base, c1x, cy, 6.0, 0.8, 0xE0443E, 210)
+        aq_fill_circle(base, c2x, cy, 6.0, 0xFEBC2E, 255)
+        aq_stroke_circle(base, c2x, cy, 6.0, 0.8, 0xD89E24, 210)
+        aq_fill_circle(base, c3x, cy, 6.0, 0x28C840, 255)
+        aq_stroke_circle(base, c3x, cy, 6.0, 0.8, 0x1AAB29, 210)
+        if hov {
+            aq_draw_seg(base, c1x - 2.3, cy - 2.3, c1x + 2.3, cy + 2.3, 1.35, 0x4D0000, 220)
+            aq_draw_seg(base, c1x + 2.3, cy - 2.3, c1x - 2.3, cy + 2.3, 1.35, 0x4D0000, 220)
+            aq_draw_seg(base, c2x - 2.8, cy, c2x + 2.8, cy, 1.4, 0x6B4400, 220)
+            aq_draw_seg(base, c3x - 2.6, cy, c3x + 2.6, cy, 1.4, 0x064E18, 220)
+            aq_draw_seg(base, c3x, cy - 2.6, c3x, cy + 2.6, 1.4, 0x064E18, 220)
+        }
+    } else {
+        aq_fill_circle(base, c1x, cy, 6.0, 0x64748B, 155)
+        aq_fill_circle(base, c2x, cy, 6.0, 0x64748B, 155)
+        aq_fill_circle(base, c3x, cy, 6.0, 0x64748B, 155)
+    }
+}
+
+fn aq_draw_resize_grip(base *raw u32, wx int, wy int, ww int, wh int, rgb int) {
+    gx := f64(wx + ww - 6)
+    gy := f64(wy + wh - 6)
+    aq_draw_seg(base, gx - 6.0, gy, gx, gy - 6.0, 1.2, rgb, 120)
+    aq_draw_seg(base, gx - 2.5, gy, gx, gy - 2.5, 1.2, rgb, 140)
+}
+
+fn aq_draw_scrollbar(base *raw u32, x f64, y f64, h f64, scroll int, visible_rows int, total_rows int, dark bool) {
+    if total_rows <= visible_rows || visible_rows <= 0 || h <= 16.0 { << }
+    col := aq_sel_i(dark, 0x94A3B8, 0x64748B)
+    aq_fill_rrect(base, x, y, 5.5, h, 2.75, col, 38)
+    ratio := aq_clamp_f(f64(visible_rows) / f64(total_rows), 0.14, 1.0)
+    th := math.max(18.0, h * ratio)
+    max_sc := aq_max_i(1, total_rows - visible_rows)
+    pos_t := aq_clamp_f(f64(scroll) / f64(max_sc), 0.0, 1.0)
+    ty := y + (h - th) * pos_t
+    aq_fill_rrect(base, x, ty, 5.5, th, 2.75, col, 155)
+}
+
+fn aq_dock_label(idx int) string {
+    if idx == 0 { << "Finder (XUOS HD & Quick Look)" }
+    if idx == 1 { << "XUUI Studio (#ui/widgets)" }
+    if idx == 2 { << "Network Diagnostics (en0)" }
+    if idx == 3 { << "Terminal (zsh · XUOS 24.0)" }
+    if idx == 4 { << "Activity Monitor & Unified Log" }
+    if idx == 5 { << "About XUOS Studio (Cyber-Oracle)" }
+    if idx == 6 { << "Time Machine (APFS Snapshots)" }
+    if idx == 7 { << "Hardware Diagnostics (60/60)" }
+    << "Shut Down XUOS"
+}
+
+fn aq_dock_slot_x(dock_x int, idx int) f64 {
+    if idx == 8 {
+        << f64(dock_x + 18 + idx * 58 + 16)
+    }
+    << f64(dock_x + 18 + idx * 58)
+}
+
+fn aq_fmt_size(sz int) string {
+    if sz >= 1048576 {
+        t := (sz * 10 + 524288) / 1048576
+        << str(t / 10) + "." + str(t % 10) + " MB"
+    }
+    if sz >= 1024 {
+        << str((sz + 512) / 1024) + " KB"
+    }
+    << str(sz) + " B"
+}
+
+fn aq_file_kind(path &string) string {
+    if aq_ends_with(path, ".xu") { << "XU Source Module (.xu)" }
+    if *path == "/bin/darwin_xnu.elf" { << "XU Darwin XNU Bundle" }
+    if *path == "/bin/desktop_macos" { << "XU macOS Mach-O App" }
+    if *path == "/bin/desktop_linux" { << "XU Linux ELF64 App" }
+    if *path == "/bin/macos_app" { << "XU Mach-O CLI Binary" }
+    if *path == "/bin/linux_app" { << "XU ELF64 CLI Binary" }
+    if *path == "/bin/vfs_ipc.elf" { << "POSIX Pipe & VFS Utility" }
+    if *path == "/bin/hello.elf" { << "XU Native Ring3 Binary" }
+    if *path == "/bin/fault.elf" { << "VM Guard Probe" }
+    if *path == "/etc/font.ttf" { << "TrueType Font" }
+    if aq_starts_with(path, "/tmp/") { << "Editable XuFS Note" }
+    << "Plain Text Document"
+}
+
+fn aq_parse_int(s &string) int {
+    << strconv.atoi(s) >>> (err) { << 0 }
+}
+
+fn (d $&AqDesktop) save_win_glass(base *raw u32, wid int, wx int, wy int, ww int, wh int) {
+    rx := wx - 2
+    ry := wy - 2
+    rw := ww + 4
+    rh := wh + 4
+    if wid == 0 {
+        aq_save_rect_cache(base, $&d.win_glass_0, rx, ry, rw, rh)
+    } else if wid == 1 {
+        aq_save_rect_cache(base, $&d.win_glass_1, rx, ry, rw, rh)
+    } else if wid == 2 {
+        aq_save_rect_cache(base, $&d.win_glass_2, rx, ry, rw, rh)
+    } else if wid == 3 {
+        aq_save_rect_cache(base, $&d.win_glass_3, rx, ry, rw, rh)
+    }
+    if wid >= 0 && wid < d.win_glass_valid.len {
+        d.win_glass_valid[wid] = true
+    }
+}
+
+fn (d &AqDesktop) restore_win_glass(base *raw u32, wid int, wx int, wy int, ww int, wh int) {
+    rx := wx - 2
+    ry := wy - 2
+    rw := ww + 4
+    rh := wh + 4
+    if wid == 0 {
+        aq_restore_rect_cache(base, &d.win_glass_0, rx, ry, rw, rh)
+    } else if wid == 1 {
+        aq_restore_rect_cache(base, &d.win_glass_1, rx, ry, rw, rh)
+    } else if wid == 2 {
+        aq_restore_rect_cache(base, &d.win_glass_2, rx, ry, rw, rh)
+    } else if wid == 3 {
+        aq_restore_rect_cache(base, &d.win_glass_3, rx, ry, rw, rh)
+    }
+}
+
+/// Returns true if no higher visible window in `win_order` overlaps `wins[wid]` (including shadow margin).
+fn (d &AqDesktop) is_win_unoccluded(wid int) bool {
+    if wid < 0 || wid >= d.wins.len || d.wins[wid].vis != 1 { << false }
+    tw := d.wins[wid]
+    tx0 := tw.x - 2
+    ty0 := tw.y - 2
+    tx1 := tw.x + tw.w + 2
+    ty1 := tw.y + tw.h + 2
+    $seen := false
+    for oi in 0:d.win_order.len {
+        oid := d.win_order[oi]
+        if oid == wid {
+            seen = true
+        } else if seen && d.wins[oid].vis == 1 {
+            ow := d.wins[oid]
+            ox0 := ow.x - 22
+            oy0 := ow.y - 16
+            ox1 := ow.x + ow.w + 22
+            oy1 := ow.y + ow.h + 30
+            if ox1 > tx0 && ox0 < tx1 && oy1 > ty0 && oy0 < ty1 {
+                << false
+            }
+        }
+    }
+    << true
+}
+
+fn (d &AqDesktop) is_rect_unoccluded(rx0 int, ry0 int, rx1 int, ry1 int) bool {
+    for oi in 0:d.win_order.len {
+        oid := d.win_order[oi]
+        if d.wins[oid].vis == 1 {
+            ow := d.wins[oid]
+            ox0 := ow.x - 22
+            oy0 := ow.y - 16
+            ox1 := ow.x + ow.w + 22
+            oy1 := ow.y + ow.h + 30
+            if ox1 > rx0 && ox0 < rx1 && oy1 > ry0 && oy0 < ry1 {
+                << false
+            }
+        }
+    }
+    << true
+}
+
+fn (d &AqDesktop) render_desktop_volumes(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, mx int, my int) {
+    names := ["XUOS HD", "XuFS VirtIO", "HostShare 9P"]
+    badges := [XU_BRAND_500, XU_AMBER, XU_SUCCESS]
+    for i in 0:3 {
+        ix := 1178
+        iy := 52 + i * 96
+        hov := mx >= ix - 14 && mx <= ix + 82 && my >= iy - 6 && my <= iy + 78
+        if hov {
+            aq_fill_rrect(base, f64(ix - 12), f64(iy - 4), 92.0, 80.0, 10.0, XU_BRAND_GLOW, 38)
+            aq_stroke_rrect(base, f64(ix - 12), f64(iy - 4), 92.0, 80.0, 10.0, 1.0, 0xFFFFFF, 95)
+        }
+        aq_drop_shadow(base, f64(ix + 10), f64(iy + 6), 48.0, 44.0, 10.0, 7.0, 95)
+        if i == 0 {
+            aq_fill_rrect_grad(base, f64(ix + 10), f64(iy + 2), 48.0, 44.0, 10.0, 0x231F2E, 0x0E0D15, 255)
+            aq_stroke_rrect(base, f64(ix + 10), f64(iy + 2), 48.0, 44.0, 10.0, 1.0, XU_BRAND_GLOW, 155)
+            aq_blit_rgba_sprite(base, &d.xu_menu_brand, 22, 22, ix + 23, iy + 8)
+            aq_fill_rrect(base, f64(ix + 16), f64(iy + 35), 36.0, 5.0, 2.5, 0x1E1B2B, 255)
+            aq_fill_circle(base, f64(ix + 46), f64(iy + 37) + 0.5, 1.8, XU_BRAND_GLOW, 255)
+        } else {
+            aq_fill_rrect_grad(base, f64(ix + 10), f64(iy + 2), 48.0, 44.0, 10.0, 0xF8FAFC, 0x94A3B8, 255)
+            aq_stroke_rrect(base, f64(ix + 10), f64(iy + 2), 48.0, 44.0, 10.0, 1.0, 0xFFFFFF, 210)
+            aq_fill_rrect(base, f64(ix + 16), f64(iy + 35), 36.0, 5.0, 2.5, 0x334155, 255)
+            aq_fill_circle(base, f64(ix + 46), f64(iy + 37) + 0.5, 1.8, XU_SUCCESS, 255)
+            aq_fill_rrect(base, f64(ix + 24), f64(iy + 11), 20.0, 15.0, 4.0, badges[i], 235)
+        }
+
+        nm := names[i]
+        tw := aq_text_width(fstack, atl, 12.0, &nm)
+        tx := f64(ix + 34) - tw * 0.5
+        aq_draw_text_clipped(base, fstack, atl, tx + 0.8, f64(iy + 53) + 1.0, 12.0, 0x020617, 200, true, &nm, 0, 0, AQ_W, AQ_H)
+        aq_draw_text_clipped(base, fstack, atl, tx, f64(iy + 53), 12.0, 0xFFFFFF, 255, true, &nm, 0, 0, AQ_W, AQ_H)
+    }
+}
+
+fn (d $&AqDesktop) render_finder(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, active bool, mx int, my int, fast_drag bool, cache_mode int) {
+    w := d.wins[0]
+    wx := w.x
+    wy := w.y
+    ww := w.w
+    wh := w.h
+    side_w := 162
+
+    $side_tint := XU_LIGHT_CANVAS
+    $side_alpha := 204
+    $main_bg := XU_LIGHT_SURFACE
+    $hdr_bg := XU_LIGHT_ELEVATED
+    $txt_pri := XU_LIGHT_TEXT
+    $txt_sec := XU_LIGHT_MUTED
+    $line_col := XU_LIGHT_BORDER
+    $zebra_col := 0xF5F6F8
+    if d.dark_mode {
+        side_tint = 0x151320
+        side_alpha = 208
+        main_bg = XU_DARK_SURFACE
+        hdr_bg = XU_DARK_ELEVATED
+        txt_pri = XU_DARK_TEXT
+        txt_sec = XU_DARK_MUTED
+        line_col = XU_DARK_BORDER
+        zebra_col = 0x161520
+    }
+
+    if cache_mode == 2 && d.win_glass_valid[0] {
+        d.restore_win_glass(base, 0, wx, wy, ww, wh)
+    } else {
+        sh_blur := aq_sel_i(fast_drag, 12, 20)
+        gl_blur := aq_sel_i(fast_drag, 7, 13)
+        aq_drop_shadow(base, f64(wx), f64(wy + 8), f64(ww), f64(wh), 13.0, f64(sh_blur), 128)
+        aq_blur_rrect(base, $&d.blur_tmp, wx, wy, side_w + 18, wh, 13.0, gl_blur)
+
+        aq_fill_rrect(base, f64(wx), f64(wy), f64(side_w + 18), f64(wh), 13.0, side_tint, side_alpha)
+        aq_fill_rrect(base, f64(wx + side_w), f64(wy), f64(ww - side_w), f64(wh), 13.0, main_bg, 255)
+        aq_fill_rrect(base, f64(wx + side_w), f64(wy), 16.0, f64(wh), 0.0, main_bg, 255)
+
+        aq_fill_rrect(base, f64(wx + side_w), f64(wy), f64(ww - side_w), 42.0, 13.0, hdr_bg, 255)
+        aq_fill_rrect(base, f64(wx + side_w), f64(wy + 28), f64(ww - side_w), 14.0, 0.0, hdr_bg, 255)
+        aq_fill_rrect(base, f64(wx + side_w), f64(wy + 42), f64(ww - side_w), 1.0, 0.0, line_col, 255)
+        aq_fill_rrect(base, f64(wx + side_w), f64(wy), 1.0, f64(wh), 0.0, line_col, 255)
+        if cache_mode == 1 {
+            d.save_win_glass(base, 0, wx, wy, ww, wh)
+        }
+    }
+
+    aq_draw_traffic_lights(base, wx, wy, 20, active, mx, my)
+
+    btn_bg := aq_sel_i(d.dark_mode, 0x232030, 0xFFFFFF)
+    can_back := d.nav_pos > 0
+    can_fwd := d.nav_pos + 1 < d.nav_hist.len
+    aq_fill_rrect(base, f64(wx + side_w + 10), f64(wy + 9), 24.0, 24.0, 6.0, btn_bg, 255)
+    aq_stroke_rrect(base, f64(wx + side_w + 10), f64(wy + 9), 24.0, 24.0, 6.0, 1.0, line_col, 255)
+    aq_draw_seg(base, f64(wx + side_w + 24), f64(wy + 16), f64(wx + side_w + 19), f64(wy + 21), 1.6, aq_sel_i(can_back, txt_pri, txt_sec), aq_sel_i(can_back, 255, 110))
+    aq_draw_seg(base, f64(wx + side_w + 19), f64(wy + 21), f64(wx + side_w + 24), f64(wy + 26), 1.6, aq_sel_i(can_back, txt_pri, txt_sec), aq_sel_i(can_back, 255, 110))
+
+    aq_fill_rrect(base, f64(wx + side_w + 38), f64(wy + 9), 24.0, 24.0, 6.0, btn_bg, 255)
+    aq_stroke_rrect(base, f64(wx + side_w + 38), f64(wy + 9), 24.0, 24.0, 6.0, 1.0, line_col, 255)
+    aq_draw_seg(base, f64(wx + side_w + 48), f64(wy + 16), f64(wx + side_w + 53), f64(wy + 21), 1.6, aq_sel_i(can_fwd, txt_pri, txt_sec), aq_sel_i(can_fwd, 255, 110))
+    aq_draw_seg(base, f64(wx + side_w + 53), f64(wy + 21), f64(wx + side_w + 48), f64(wy + 26), 1.6, aq_sel_i(can_fwd, txt_pri, txt_sec), aq_sel_i(can_fwd, 255, 110))
+
+    sec_titles := ["XUOS HD", "Applications", "System (/etc)", "Temp (/tmp)"]
+    aq_text(base, fstack, atl, f64(wx + side_w + 70), f64(wy + 12), 14.0, txt_pri, 255, true, sec_titles[d.finder_sect])
+
+    xu_x := f64(wx + ww - 310)
+    nb_x := f64(wx + ww - 256)
+    ql_x := f64(wx + ww - 194)
+    sb_x := f64(wx + ww - 110)
+    if ww >= 580 {
+        hov_xu := mx >= int(xu_x) && mx <= int(xu_x + 48.0) && my >= wy + 9 && my <= wy + 33
+        aq_fill_rrect(base, xu_x, f64(wy + 9), 48.0, 24.0, 6.5, aq_sel_i(hov_xu, XU_BRAND_GLOW, XU_BRAND_500), aq_sel_i(hov_xu, 255, 42))
+        aq_stroke_rrect(base, xu_x, f64(wy + 9), 48.0, 24.0, 6.5, 1.0, XU_BRAND_GLOW, 175)
+        aq_text(base, fstack, atl, xu_x + 8.0, f64(wy + 13), 11.6, aq_sel_i(hov_xu || d.dark_mode, 0xFFFFFF, XU_BRAND_600), 255, true, "+ .xu")
+    }
+    if ww >= 530 {
+        hov_nb := mx >= int(nb_x) && mx <= int(nb_x + 56.0) && my >= wy + 9 && my <= wy + 33
+        aq_fill_rrect(base, nb_x, f64(wy + 9), 56.0, 24.0, 6.5, aq_sel_i(hov_nb, XU_BRAND_500, btn_bg), 255)
+        aq_stroke_rrect(base, nb_x, f64(wy + 9), 56.0, 24.0, 6.5, 1.0, aq_sel_i(hov_nb, XU_BRAND_GLOW, line_col), 255)
+        aq_text(base, fstack, atl, nb_x + 7.0, f64(wy + 13), 11.6, aq_sel_i(hov_nb, 0xFFFFFF, txt_pri), 255, true, "+ Note")
+
+        hov_ql := mx >= int(ql_x) && mx <= int(ql_x + 78.0) && my >= wy + 9 && my <= wy + 33
+        aq_fill_rrect(base, ql_x, f64(wy + 9), 78.0, 24.0, 6.5, aq_sel_i(hov_ql, XU_BRAND_500, btn_bg), 255)
+        aq_stroke_rrect(base, ql_x, f64(wy + 9), 78.0, 24.0, 6.5, 1.0, aq_sel_i(hov_ql, XU_BRAND_GLOW, line_col), 255)
+        aq_text(base, fstack, atl, ql_x + 8.0, f64(wy + 13), 11.6, aq_sel_i(hov_ql, 0xFFFFFF, txt_pri), 255, false, "Quick Look")
+    }
+    aq_fill_rrect(base, sb_x, f64(wy + 9), 98.0, 24.0, 7.0, btn_bg, 255)
+    aq_stroke_rrect(base, sb_x, f64(wy + 9), 98.0, 24.0, 7.0, 1.0, line_col, 255)
+    aq_draw_search_glass(base, sb_x + 13.0, f64(wy + 21), 4.0, 1.4, txt_sec, 220)
+    aq_text(base, fstack, atl, sb_x + 22.0, f64(wy + 13), 11.8, txt_sec, 230, false, "Search...")
+
+    sx := f64(wx + 15)
+    aq_text(base, fstack, atl, sx, f64(wy + 48), 11.5, txt_sec, 235, true, "Favorites")
+
+    fav_names := ["XUOS HD", "Applications", "System (/etc)", "Temp (/tmp)"]
+    fav_cols := [XU_BRAND_500, XU_AMBER, XU_INFO, XU_SUCCESS]
+    for fi in 0:4 {
+        fy := f64(wy + 68 + fi * 28)
+        hov_f := mx >= wx + 8 && mx < wx + side_w - 8 && my >= int(fy - 3.0) && my < int(fy + 22.0)
+        if fi == d.finder_sect || hov_f {
+            sel_pill := aq_sel_i(fi == d.finder_sect, XU_BRAND_500, txt_pri)
+            sel_a := aq_sel_i(fi == d.finder_sect, 48, 18)
+            aq_fill_rrect(base, f64(wx + 10), fy - 3.0, f64(side_w - 20), 25.0, 6.5, sel_pill, sel_a)
+        }
+        aq_fill_rrect(base, sx + 2.0, fy + 2.5, 13.0, 13.0, 3.5, fav_cols[fi], 245)
+        aq_text(base, fstack, atl, sx + 21.0, fy + 1.0, 12.6, txt_pri, 255, fi == d.finder_sect, fav_names[fi])
+    }
+
+    aq_text(base, fstack, atl, sx, f64(wy + 192), 11.5, txt_sec, 235, true, "Storage Volumes")
+    tag_names := ["APFS Snapshot", "NVMe FAT32", "SATA ext2"]
+    tag_cols := [XU_BRAND_GLOW, XU_AMBER, XU_SUCCESS]
+    for ti in 0:3 {
+        ty := f64(wy + 214 + ti * 26)
+        hov_v := mx >= wx + 8 && mx < wx + side_w - 8 && my >= int(ty - 2.0) && my < int(ty + 22.0)
+        if hov_v {
+            aq_fill_rrect(base, f64(wx + 10), ty - 2.0, f64(side_w - 20), 23.0, 6.0, XU_BRAND_500, 26)
+        }
+        aq_fill_circle(base, sx + 8.0, ty + 8.5, 4.5, tag_cols[ti], 255)
+        aq_text(base, fstack, atl, sx + 21.0, ty + 1.0, 12.4, txt_pri, 240, false, tag_names[ti])
+    }
+
+    cx0 := f64(wx + side_w + 16)
+    rw := f64(ww - side_w - 30)
+    size_col_x := cx0 + math.max(176.0, rw - 234.0)
+    kind_col_x := size_col_x + 72.0
+    aq_text(base, fstack, atl, cx0 + 24.0, f64(wy + 49), 11.8, txt_sec, 240, true, "Name")
+    aq_text(base, fstack, atl, size_col_x, f64(wy + 49), 11.8, txt_sec, 240, true, "Size")
+    aq_text(base, fstack, atl, kind_col_x, f64(wy + 49), 11.8, txt_sec, 240, true, "Kind")
+    aq_fill_rrect(base, f64(wx + side_w + 1), f64(wy + 68), f64(ww - side_w - 2), 1.0, 0.0, line_col, 255)
+
+    max_rows := aq_max_i(1, (wh - 98) / 25)
+    max_sc := aq_max_i(0, d.view_paths.len - max_rows)
+    if d.finder_scroll > max_sc { d.finder_scroll = max_sc }
+    if d.finder_scroll < 0 { d.finder_scroll = 0 }
+
+    $vis_i := 0
+    while vis_i < max_rows && (d.finder_scroll + vis_i) < d.view_paths.len {
+        ri := d.finder_scroll + vis_i
+        ry := f64(wy + 73 + vis_i * 25)
+        sel := ri == d.sel_file
+        if sel {
+            aq_fill_rrect_grad(base, cx0 - 4.0, ry, rw, 23.0, 6.0, XU_BRAND_GLOW, XU_BRAND_600, 245)
+        } else if (ri & 1) == 1 {
+            aq_fill_rrect(base, cx0 - 4.0, ry, rw, 23.0, 5.0, zebra_col, 255)
+        }
+
+        fp := d.view_paths[ri]
+        kind := aq_file_kind(&fp)
+        sz_s := aq_fmt_size(d.view_sizes[ri])
+
+        if aq_ends_with(&fp, ".xu") {
+            aq_blit_rgba_sprite(base, &d.xu_src_icon, 16, 18, int(cx0 + 2.0), int(ry + 2.5))
+        } else if aq_starts_with(&fp, "/bin/") {
+            aq_blit_rgba_sprite(base, &d.xu_bin_icon, 16, 18, int(cx0 + 2.0), int(ry + 2.5))
+        } else {
+            $ic := XU_SUCCESS
+            if strings.contains(&fp, "font") { ic = XU_AMBER }
+            aq_fill_rrect_grad(base, cx0 + 3.0, ry + 4.0, 14.0, 15.0, 3.5, aq_lerp_rgb(ic, 0xFFFFFF, 0.25), ic, 255)
+        }
+
+        r_txt := aq_sel_i(sel, 0xFFFFFF, txt_pri)
+        r_sub := aq_sel_i(sel, 0xFFE4E6, txt_sec)
+        aq_draw_text_clipped(base, fstack, atl, cx0 + 24.0, ry + 3.5, 13.0, r_txt, 255, sel, &fp, wx + side_w, wy + 70, int(size_col_x - 8.0), wy + wh - 24)
+        aq_draw_text_clipped(base, fstack, atl, size_col_x, ry + 3.5, 12.4, r_sub, 255, false, &sz_s, wx + side_w, wy + 70, wx + ww - 14, wy + wh - 24)
+        aq_draw_text_clipped(base, fstack, atl, kind_col_x, ry + 3.5, 12.4, r_sub, 255, false, &kind, wx + side_w, wy + 70, wx + ww - 14, wy + wh - 24)
+        vis_i += 1
+    }
+
+    aq_draw_scrollbar(base, f64(wx + ww - 9), f64(wy + 73), f64(wh - 102), d.finder_scroll, max_rows, d.view_paths.len, d.dark_mode)
+
+    aq_fill_rrect(base, f64(wx + side_w + 1), f64(wy + wh - 24), f64(ww - side_w - 2), 1.0, 0.0, line_col, 255)
+    foot := str(d.view_paths.len) + " items  ·  Space for XU Syntax Quick Look  ·  + .xu (Cmd+E) for New Module"
+    ft_w := aq_text_width(fstack, atl, 11.2, &foot)
+    aq_draw_text_clipped(base, fstack, atl, f64(wx + side_w) + f64(ww - side_w) * 0.5 - ft_w * 0.5, f64(wy + wh - 19), 11.2, txt_sec, 235, false, &foot, wx + side_w + 4, wy, wx + ww - 12, wy + wh)
+
+    if !w.zoomed { aq_draw_resize_grip(base, wx, wy, ww, wh, txt_sec) }
+    brd_c := aq_sel_i(active, aq_sel_i(d.dark_mode, 0x4C4663, 0x94A3B8), line_col)
+    aq_stroke_rrect(base, f64(wx), f64(wy), f64(ww), f64(wh), 13.0, 1.0, brd_c, 215)
+}
+
+fn (d $&AqDesktop) render_about_mac(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, active bool, mx int, my int, fast_drag bool, cache_mode int) {
+    w := d.wins[1]
+    wx := w.x
+    wy := w.y
+    ww := w.w
+    wh := w.h
+
+    bg_col := aq_sel_i(d.dark_mode, XU_DARK_SURFACE, XU_LIGHT_ELEVATED)
+    txt_pri := aq_sel_i(d.dark_mode, XU_DARK_TEXT, XU_LIGHT_TEXT)
+    txt_sec := aq_sel_i(d.dark_mode, XU_DARK_MUTED, XU_LIGHT_MUTED)
+    cx := f64(wx) + f64(ww) * 0.5
+
+    if cache_mode == 2 && d.win_glass_valid[1] {
+        d.restore_win_glass(base, 1, wx, wy, ww, wh)
+    } else {
+        sh_blur := aq_sel_i(fast_drag, 12, 20)
+        gl_blur := aq_sel_i(fast_drag, 7, 14)
+        aq_drop_shadow(base, f64(wx), f64(wy + 8), f64(ww), f64(wh), 14.0, f64(sh_blur), 130)
+        aq_blur_rrect(base, $&d.blur_tmp, wx, wy, ww, wh, 14.0, gl_blur)
+        aq_fill_rrect(base, f64(wx), f64(wy), f64(ww), f64(wh), 14.0, bg_col, 228)
+
+        logo_x := int(cx - 48.0)
+        logo_y := wy + 34
+        aq_drop_shadow(base, f64(logo_x), f64(logo_y + 5), 96.0, 96.0, 21.0, 12.0, 115)
+        aq_blit_rgba_sprite(base, &d.xu_logo_96, 96, 96, logo_x, logo_y)
+        if cache_mode == 1 {
+            d.save_win_glass(base, 1, wx, wy, ww, wh)
+        }
+    }
+
+    aq_draw_traffic_lights(base, wx, wy, 18, active, mx, my)
+
+    hero := "XUOS Studio"
+    hw := aq_text_width(fstack, atl, 21.0, &hero)
+    aq_draw_text_clipped(base, fstack, atl, cx - hw * 0.5, f64(wy + 138), 21.0, txt_pri, 255, true, &hero, wx, wy, wx + ww, wy + wh)
+
+    sub := "XU Cyber-Oracle  ·  Darwin / XNU Hybrid 24.0"
+    sw := aq_text_width(fstack, atl, 12.2, &sub)
+    aq_draw_text_clipped(base, fstack, atl, cx - sw * 0.5, f64(wy + 165), 12.2, txt_sec, 240, false, &sub, wx, wy, wx + ww, wy + wh)
+
+    pill_t := "ROCK-SOLID · ZERO GC · SUPERSONIC"
+    pw_v := aq_text_width(fstack, atl, 10.6, &pill_t) + f64(pill_t.len) * 0.45 + 22.0
+    aq_fill_rrect(base, cx - pw_v * 0.5, f64(wy + 186), pw_v, 20.0, 10.0, XU_BRAND_500, 42)
+    aq_stroke_rrect(base, cx - pw_v * 0.5, f64(wy + 186), pw_v, 20.0, 10.0, 1.0, XU_BRAND_GLOW, 155)
+    aq_draw_text_clipped(base, fstack, atl, cx - pw_v * 0.5 + 11.0, f64(wy + 189), 10.6, aq_sel_i(d.dark_mode, 0xFFE4E6, XU_BRAND_600), 255, true, &pill_t, wx + 8, wy, wx + ww - 8, wy + wh)
+
+    $abi_val := "Linux ELF64 + Darwin"
+    if d.is_macos { abi_val = "macOS Mach-O + XNU" }
+
+    keys := ["Toolchain", "Memory", "Security", "Startup Disk", "Guest ABI", "Verification"]
+    vals := [
+        "XU v0.16 Native x86_64",
+        str(d.mem_tot_mb) + " MB (" + str(d.mem_tot_mb - d.mem_used_mb) + " MB Free · WKdm)",
+        "CodeSign SHA-256 + Seatbelt",
+        "XUOS HD (APFS CoW + XuFS)",
+        abi_val,
+        "60 / 60 Subsystems Passed"
+    ]
+    for si in 0:6 {
+        ry := f64(wy + 216 + si * 23)
+        k := keys[si]
+        v := vals[si]
+        kw := aq_text_width(fstack, atl, 12.3, &k)
+        aq_draw_text_clipped(base, fstack, atl, cx - 36.0 - kw, ry, 12.3, txt_sec, 245, true, &k, wx + 12, wy, wx + ww - 12, wy + wh)
+        v_col := aq_sel_i(si == 5, XU_SUCCESS, txt_pri)
+        aq_draw_text_clipped(base, fstack, atl, cx - 24.0, ry, 12.3, v_col, 255, si == 5, &v, wx + 12, wy, wx + ww - 12, wy + wh)
+    }
+
+    b1x := cx - 146.0
+    b2x := cx + 6.0
+    by := f64(wy + wh - 48)
+    hov1 := mx >= int(b1x) && mx <= int(b1x + 140.0) && my >= int(by) && my <= int(by + 30.0)
+    hov2 := mx >= int(b2x) && mx <= int(b2x + 140.0) && my >= int(by) && my <= int(by + 30.0)
+
+    p1_bg := aq_sel_i(hov1, XU_BRAND_500, aq_sel_i(d.dark_mode, XU_DARK_ELEVATED, 0xE2E8F0))
+    p1_fg := aq_sel_i(hov1 || d.dark_mode, 0xFFFFFF, XU_LIGHT_TEXT)
+    aq_fill_rrect(base, b1x, by, 140.0, 30.0, 8.0, p1_bg, 255)
+    aq_stroke_rrect(base, b1x, by, 140.0, 30.0, 8.0, 1.0, aq_sel_i(hov1, XU_BRAND_GLOW, 0x64748B), 135)
+    t_b1 := "System Report..."
+    w_b1 := aq_text_width(fstack, atl, 12.4, &t_b1)
+    aq_draw_text_clipped(base, fstack, atl, b1x + 70.0 - w_b1 * 0.5, by + 7.0, 12.4, p1_fg, 255, true, &t_b1, wx, wy, wx + ww, wy + wh)
+
+    aq_fill_rrect_grad(base, b2x, by, 140.0, 30.0, 8.0, aq_sel_i(hov2, XU_BRAND_GLOW, XU_BRAND_500), XU_BRAND_600, 255)
+    t_b2 := "Verify Security"
+    w_b2 := aq_text_width(fstack, atl, 12.4, &t_b2)
+    aq_draw_text_clipped(base, fstack, atl, b2x + 70.0 - w_b2 * 0.5, by + 7.0, 12.4, 0xFFFFFF, 255, true, &t_b2, wx, wy, wx + ww, wy + wh)
+
+    if !w.zoomed { aq_draw_resize_grip(base, wx, wy, ww, wh, txt_sec) }
+    aq_stroke_rrect(base, f64(wx), f64(wy), f64(ww), f64(wh), 14.0, 1.0, aq_sel_i(active, XU_BRAND_GLOW, 0xFFFFFF), aq_sel_i(active, 145, 115))
+}
+
+fn (d $&AqDesktop) render_terminal(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, active bool, mx int, my int, fast_drag bool, cache_mode int) {
+    w := d.wins[2]
+    wx := w.x
+    wy := w.y
+    ww := w.w
+    wh := w.h
+
+    if cache_mode == 2 && d.win_glass_valid[2] {
+        d.restore_win_glass(base, 2, wx, wy, ww, wh)
+    } else {
+        sh_blur := aq_sel_i(fast_drag, 12, 20)
+        gl_blur := aq_sel_i(fast_drag, 6, 12)
+        aq_drop_shadow(base, f64(wx), f64(wy + 8), f64(ww), f64(wh), 12.0, f64(sh_blur), 135)
+        if !fast_drag {
+            aq_blur_rrect(base, $&d.blur_tmp, wx, wy, ww, wh, 12.0, gl_blur)
+        }
+        aq_fill_rrect(base, f64(wx), f64(wy), f64(ww), f64(wh), 12.0, XU_DARK_CANVAS, aq_sel_i(fast_drag, 248, 232))
+
+        aq_fill_rrect(base, f64(wx), f64(wy), f64(ww), 34.0, 12.0, XU_DARK_ELEVATED, 248)
+        aq_fill_rrect(base, f64(wx), f64(wy + 22), f64(ww), 12.0, 0.0, XU_DARK_ELEVATED, 248)
+        aq_fill_rrect(base, f64(wx), f64(wy + 34), f64(ww), 1.0, 0.0, XU_DARK_BORDER, 235)
+        if cache_mode == 1 && !fast_drag {
+            d.save_win_glass(base, 2, wx, wy, ww, wh)
+        }
+    }
+
+    aq_draw_traffic_lights(base, wx, wy, 17, active, mx, my)
+
+    $ttl := "dmy@XUOS — zsh — XU Cyber-Oracle 24.0"
+    if d.term_scroll > 0 { ttl = ttl + "  [Scroll -" + str(d.term_scroll) + "]" }
+    tw := aq_text_width(fstack, atl, 12.5, &ttl)
+    aq_draw_text_clipped(base, fstack, atl, f64(wx) + f64(ww) * 0.5 - tw * 0.5, f64(wy + 9), 12.5, 0xCBD5E1, 245, true, &ttl, wx + 76, wy, wx + ww - 16, wy + 34)
+
+    line_h := 19
+    max_lines := aq_max_i(2, (wh - 46) / line_h - 1)
+    max_sc := aq_max_i(0, d.term_lines.len - max_lines)
+    if d.term_scroll > max_sc { d.term_scroll = max_sc }
+    if d.term_scroll < 0 { d.term_scroll = 0 }
+
+    $end_idx := d.term_lines.len - d.term_scroll
+    if end_idx < 0 { end_idx = 0 }
+    $start := 0
+    if end_idx > max_lines {
+        start = end_idx - max_lines
+    }
+
+    $row := 0
+    $idx := start
+    while idx < end_idx {
+        ln := d.term_lines[idx]
+        ly := f64(wy + 42 + row * line_h)
+        $col := 0xE2E8F0
+        if strings.contains(&ln, "% ") { col = XU_BRAND_GLOW }
+        else if strings.contains(&ln, "PASS") || strings.contains(&ln, "VERIFIED") || strings.contains(&ln, "OK") { col = XU_SUCCESS }
+        else if strings.contains(&ln, "ProductName") || strings.contains(&ln, "XUOS") || strings.contains(&ln, "Darwin") { col = XU_AMBER }
+        aq_draw_text_clipped(base, fstack, atl, f64(wx + 16), ly, 12.8, col, 255, false, &ln, wx + 12, wy + 36, wx + ww - 16, wy + wh - 8)
+        row += 1
+        idx += 1
+    }
+
+    if d.term_scroll == 0 {
+        py := f64(wy + 42 + row * line_h)
+        prompt := "dmy@XUOS ~ % " + d.term_input
+        aq_draw_text_clipped(base, fstack, atl, f64(wx + 16), py, 12.8, XU_SUCCESS, 255, true, &prompt, wx + 12, wy + 36, wx + ww - 16, wy + wh - 6)
+        cpos := aq_clamp_i(d.term_cursor, 0, d.term_input.len)
+        prefix := "dmy@XUOS ~ % " + d.term_input[0:cpos]
+        pw := aq_text_width(fstack, atl, 12.8, &prefix) + f64(prefix.len) * 0.45
+        cur_x := math.min(f64(wx + 16) + pw + 1.0, f64(wx + ww - 20))
+        aq_fill_rrect(base, cur_x, py + 2.0, f64(aq_sel_i(cpos < d.term_input.len, 2, 7)), 14.5, 1.5, XU_BRAND_GLOW, 235)
+    }
+
+    aq_draw_scrollbar(base, f64(wx + ww - 9), f64(wy + 40), f64(wh - 50), max_sc - d.term_scroll, max_lines, d.term_lines.len, true)
+    if !w.zoomed { aq_draw_resize_grip(base, wx, wy, ww, wh, 0x94A3B8) }
+
+    brd := aq_sel_i(active, 0x524B6B, XU_DARK_BORDER)
+    aq_stroke_rrect(base, f64(wx), f64(wy), f64(ww), f64(wh), 12.0, 1.0, brd, 225)
+}
+
+fn (d $&AqDesktop) render_activity_mon(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, active bool, mx int, my int, fast_drag bool, cache_mode int) {
+    w := d.wins[3]
+    wx := w.x
+    wy := w.y
+    ww := w.w
+    wh := w.h
+
+    if cache_mode == 2 && d.win_glass_valid[3] {
+        d.restore_win_glass(base, 3, wx, wy, ww, wh)
+    } else {
+        sh_blur := aq_sel_i(fast_drag, 12, 20)
+        aq_drop_shadow(base, f64(wx), f64(wy + 8), f64(ww), f64(wh), 13.0, f64(sh_blur), 132)
+        if !fast_drag {
+            aq_blur_rrect(base, $&d.blur_tmp, wx, wy, ww, wh, 13.0, 12)
+        }
+        aq_fill_rrect(base, f64(wx), f64(wy), f64(ww), f64(wh), 13.0, XU_DARK_SURFACE, 238)
+
+        aq_fill_rrect(base, f64(wx), f64(wy), f64(ww), 38.0, 13.0, XU_DARK_ELEVATED, 250)
+        aq_fill_rrect(base, f64(wx), f64(wy + 24), f64(ww), 14.0, 0.0, XU_DARK_ELEVATED, 250)
+        aq_fill_rrect(base, f64(wx), f64(wy + 38), f64(ww), 1.0, 0.0, XU_DARK_BORDER, 235)
+        if cache_mode == 1 && !fast_drag {
+            d.save_win_glass(base, 3, wx, wy, ww, wh)
+        }
+    }
+
+    aq_draw_traffic_lights(base, wx, wy, 19, active, mx, my)
+
+    seg_x0 := wx + ww - 306
+    seg_lbls := ["CPU & QoS", "Memory", "os_log"]
+    aq_fill_rrect(base, f64(seg_x0), f64(wy + 7), 292.0, 24.0, 7.0, XU_DARK_CANVAS, 235)
+    for ti in 0:3 {
+        tx_i := seg_x0 + 3 + ti * 96
+        sel_t := d.act_tab == ti
+        if sel_t {
+            aq_fill_rrect_grad(base, f64(tx_i), f64(wy + 9), 92.0, 20.0, 5.5, XU_BRAND_GLOW, XU_BRAND_600, 248)
+        }
+        lb := seg_lbls[ti]
+        lw_i := aq_text_width(fstack, atl, 11.8, &lb)
+        aq_draw_text_clipped(base, fstack, atl, f64(tx_i + 46) - lw_i * 0.5, f64(wy + 11), 11.8, aq_sel_i(sel_t, 0xFFFFFF, 0x94A3B8), 255, sel_t, &lb, wx + 76, wy, wx + ww - 8, wy + 38)
+    }
+
+    ttl := "Activity Monitor"
+    aq_draw_text_clipped(base, fstack, atl, f64(wx + 82), f64(wy + 10), 13.0, 0xF8FAFC, 255, true, &ttl, wx + 76, wy, seg_x0 - 8, wy + 38)
+
+    gx := f64(wx + 16)
+    gy := f64(wy + 48)
+    gw := f64(ww - 32)
+
+    if d.act_tab == 0 || d.act_tab == 1 {
+        gh := 98.0
+        aq_fill_rrect(base, gx, gy, gw, gh, 10.0, XU_DARK_CANVAS, 240)
+        aq_stroke_rrect(base, gx, gy, gw, gh, 10.0, 1.0, XU_DARK_BORDER, 220)
+        hdr_t := aq_sel_s(d.act_tab == 0, "Dual-Core SMP & GCD 4-Band QoS Telemetry", "Mach VM Demand Paging & WKdm Compressor Pool")
+        aq_text(base, fstack, atl, gx + 12.0, gy + 8.0, 12.0, 0x94A3B8, 240, true, hdr_t)
+
+        if d.cpu_hist.len >= 2 {
+            step_x := (gw - 24.0) / f64(d.cpu_hist.len - 1)
+            bar_col := aq_sel_i(d.act_tab == 0, XU_BRAND_GLOW, XU_SUCCESS)
+            for i in 1:d.cpu_hist.len {
+                x0 := gx + 12.0 + f64(i - 1) * step_x
+                x1 := gx + 12.0 + f64(i) * step_x
+                y0 := gy + gh - 12.0 - d.cpu_hist[i - 1] * (gh - 38.0)
+                y1 := gy + gh - 12.0 - d.cpu_hist[i] * (gh - 38.0)
+                aq_draw_seg(base, x1, y1, x1, gy + gh - 10.0, 2.5, bar_col, 55)
+                aq_draw_seg(base, x0, y0, x1, y1, 2.3, bar_col, 245)
+            }
+        }
+
+        kw := (gw - 24.0) / 3.0
+        k_titles := ["Physical RAM", "WKdm Compressor", "CodeSign & MAC"]
+        k_vals := [
+            str(d.mem_used_mb) + " / " + str(d.mem_tot_mb) + " MB",
+            str(d.wkdm_pages) + " pg (" + str(d.wkdm_saved_kb) + " KB saved)",
+            str(d.cs_pages) + " SHA · " + str(d.sbx_denials) + " deny"
+        ]
+        for ki in 0:3 {
+            kx := gx + f64(ki) * (kw + 12.0)
+            ky := gy + gh + 10.0
+            aq_fill_rrect(base, kx, ky, kw, 48.0, 9.0, XU_DARK_ELEVATED, 240)
+            aq_stroke_rrect(base, kx, ky, kw, 48.0, 9.0, 1.0, XU_DARK_BORDER, 210)
+            aq_text(base, fstack, atl, kx + 10.0, ky + 6.0, 11.2, 0x94A3B8, 235, false, k_titles[ki])
+            aq_text(base, fstack, atl, kx + 10.0, ky + 24.0, 12.6, XU_SUCCESS, 255, true, k_vals[ki])
+        }
+    }
+
+    $ly0 := gy + 166.0
+    if d.act_tab == 2 { ly0 = gy }
+    lh_box := f64(wy + wh - 50) - ly0
+    if lh_box > 46.0 {
+        aq_fill_rrect(base, gx, ly0, gw, lh_box, 9.0, XU_DARK_CANVAS, 240)
+        aq_stroke_rrect(base, gx, ly0, gw, lh_box, 9.0, 1.0, XU_DARK_BORDER, 215)
+        aq_text(base, fstack, atl, gx + 10.0, ly0 + 6.0, 11.5, XU_AMBER, 240, true, "XUOS Unified Logging (/proc/oslog · Mouse Wheel to Scroll)")
+        max_ol := aq_max_i(1, int((lh_box - 28.0) / 17.0))
+        max_osc := aq_max_i(0, d.oslog_lines.len - max_ol)
+        if d.oslog_scroll > max_osc { d.oslog_scroll = max_osc }
+        if d.oslog_scroll < 0 { d.oslog_scroll = 0 }
+        end_ol := d.oslog_lines.len - d.oslog_scroll
+        $ostart := 0
+        if end_ol > max_ol { ostart = end_ol - max_ol }
+        $orow := 0
+        $oi := ostart
+        while oi < end_ol && orow < max_ol {
+            oln := d.oslog_lines[oi]
+            aq_draw_text_clipped(base, fstack, atl, gx + 10.0, ly0 + 25.0 + f64(orow * 17), 11.5, 0xCBD5E1, 240, false, &oln, int(gx + 6.0), int(ly0 + 22.0), int(gx + gw - 14.0), int(ly0 + lh_box - 4.0))
+            orow += 1
+            oi += 1
+        }
+        aq_draw_scrollbar(base, gx + gw - 9.0, ly0 + 24.0, lh_box - 28.0, max_osc - d.oslog_scroll, max_ol, d.oslog_lines.len, true)
+    }
+
+    sbx := gx
+    sby := f64(wy + wh - 40)
+    hov_sp := mx >= int(sbx) && mx <= int(sbx + 148.0) && my >= int(sby) && my <= int(sby + 28.0)
+    hov_wk := mx >= int(sbx + 156.0) && mx <= int(sbx + 314.0) && my >= int(sby) && my <= int(sby + 28.0)
+    hov_sc := mx >= int(sbx + 322.0) && mx <= int(sbx + 456.0) && my >= int(sby) && my <= int(sby + 28.0)
+    aq_fill_rrect(base, sbx, sby, 148.0, 28.0, 7.0, aq_sel_i(hov_sp, XU_BRAND_GLOW, XU_BRAND_500), 255)
+    aq_text(base, fstack, atl, sbx + 14.0, sby + 6.0, 12.0, 0xFFFFFF, 255, true, "+ Spawn Kernel Task")
+
+    aq_fill_rrect(base, sbx + 156.0, sby, 158.0, 28.0, 7.0, aq_sel_i(hov_wk, 0x059669, XU_SUCCESS), 255)
+    aq_text(base, fstack, atl, sbx + 168.0, sby + 6.0, 12.0, 0xFFFFFF, 255, true, "Compress 16K (WKdm)")
+
+    aq_fill_rrect(base, sbx + 322.0, sby, 134.0, 28.0, 7.0, aq_sel_i(hov_sc, 0xD97706, XU_AMBER), 255)
+    aq_text(base, fstack, atl, sbx + 336.0, sby + 6.0, 12.0, 0x0F172A, 255, true, "Security Audit")
+
+    if !w.zoomed { aq_draw_resize_grip(base, wx, wy, ww, wh, 0x94A3B8) }
+    aq_stroke_rrect(base, f64(wx), f64(wy), f64(ww), f64(wh), 13.0, 1.0, 0x524B6B, 215)
+}
+
+fn (d $&AqDesktop) render_control_center(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, mx int, my int) {
+    cx := 952
+    cy := AQ_MENUBAR_H + 8
+    cw := 314
+    ch := 274
+
+    aq_drop_shadow(base, f64(cx), f64(cy + 8), f64(cw), f64(ch), 16.0, 18.0, 135)
+    aq_blur_rrect(base, $&d.blur_tmp, cx, cy, cw, ch, 16.0, 13)
+    bg := aq_sel_i(d.dark_mode, XU_DARK_SURFACE, XU_LIGHT_ELEVATED)
+    fg := aq_sel_i(d.dark_mode, XU_DARK_TEXT, XU_LIGHT_TEXT)
+    sub := aq_sel_i(d.dark_mode, XU_DARK_MUTED, XU_LIGHT_MUTED)
+    card := aq_sel_i(d.dark_mode, XU_DARK_ELEVATED, 0xFFFFFF)
+    aq_fill_rrect(base, f64(cx), f64(cy), f64(cw), f64(ch), 16.0, bg, 226)
+
+    aq_fill_rrect(base, f64(cx + 12), f64(cy + 12), 140.0, 62.0, 12.0, card, 232)
+    aq_fill_circle(base, f64(cx + 34), f64(cy + 43), 14.0, XU_INFO, 255)
+    aq_text(base, fstack, atl, f64(cx + 54), f64(cy + 25), 12.5, fg, 255, true, "VirtIO en0")
+    aq_text(base, fstack, atl, f64(cx + 54), f64(cy + 43), 11.4, sub, 240, false, "Ping 10.0.2.2")
+
+    aq_fill_rrect(base, f64(cx + 162), f64(cy + 12), 140.0, 62.0, 12.0, card, 232)
+    dm_col := aq_sel_i(d.dark_mode, XU_BRAND_500, XU_AMBER)
+    aq_fill_circle(base, f64(cx + 184), f64(cy + 43), 14.0, dm_col, 255)
+    aq_text(base, fstack, atl, f64(cx + 204), f64(cy + 25), 12.5, fg, 255, true, aq_sel_s(d.dark_mode, "Obsidian Dark", "Stone Light"))
+    aq_text(base, fstack, atl, f64(cx + 204), f64(cy + 43), 11.4, sub, 240, false, "XU Theme")
+
+    aq_fill_rrect(base, f64(cx + 12), f64(cy + 84), 290.0, 52.0, 12.0, card, 232)
+    aq_text(base, fstack, atl, f64(cx + 24), f64(cy + 90), 11.6, fg, 245, true, "Display Brightness (" + str(int(d.brightness * 100.0 + 0.5)) + "%)")
+    aq_fill_rrect(base, f64(cx + 24), f64(cy + 112), 266.0, 16.0, 8.0, 0x475569, 150)
+    aq_fill_rrect_grad(base, f64(cx + 24), f64(cy + 112), 266.0 * d.brightness, 16.0, 8.0, XU_GOLD, XU_AMBER, 255)
+    aq_fill_circle(base, f64(cx + 24) + 266.0 * d.brightness, f64(cy + 120), 8.5, 0xFFFFFF, 255)
+    aq_stroke_circle(base, f64(cx + 24) + 266.0 * d.brightness, f64(cy + 120), 8.5, 1.2, 0x94A3B8, 225)
+
+    aq_fill_rrect(base, f64(cx + 12), f64(cy + 144), 290.0, 52.0, 12.0, card, 232)
+    aq_text(base, fstack, atl, f64(cx + 24), f64(cy + 150), 11.6, fg, 245, true, "System Sound (" + str(int(d.volume * 100.0 + 0.5)) + "%)")
+    aq_fill_rrect(base, f64(cx + 24), f64(cy + 172), 266.0, 16.0, 8.0, 0x475569, 150)
+    aq_fill_rrect_grad(base, f64(cx + 24), f64(cy + 172), 266.0 * d.volume, 16.0, 8.0, XU_BRAND_GLOW, XU_BRAND_500, 245)
+    aq_fill_circle(base, f64(cx + 24) + 266.0 * d.volume, f64(cy + 180), 8.5, 0xFFFFFF, 255)
+    aq_stroke_circle(base, f64(cx + 24) + 266.0 * d.volume, f64(cy + 180), 8.5, 1.2, 0x94A3B8, 225)
+
+    wp_names := ["Theme: XU Oracle", "Theme: Sonoma", "Theme: Sequoia"]
+    hov_wp := mx >= cx + 12 && mx <= cx + 156 && my >= cy + 206 && my <= cy + 240
+    hov_wg := mx >= cx + 164 && mx <= cx + 302 && my >= cy + 206 && my <= cy + 240
+    aq_fill_rrect(base, f64(cx + 12), f64(cy + 206), 144.0, 34.0, 9.0, aq_sel_i(hov_wp, XU_BRAND_500, card), 240)
+    aq_text(base, fstack, atl, f64(cx + 22), f64(cy + 215), 11.8, aq_sel_i(hov_wp, 0xFFFFFF, fg), 255, true, wp_names[d.wp_theme])
+
+    aq_fill_rrect(base, f64(cx + 164), f64(cy + 206), 138.0, 34.0, 9.0, aq_sel_i(hov_wg, XU_BRAND_500, card), 240)
+    aq_text(base, fstack, atl, f64(cx + 184), f64(cy + 215), 11.8, aq_sel_i(hov_wg, 0xFFFFFF, fg), 255, true, "XUUI Studio")
+
+    aq_text(base, fstack, atl, f64(cx + 18), f64(cy + 249), 11.0, sub, 235, false, "Drag sliders smoothly · Press F1 for shortcuts")
+    aq_stroke_rrect(base, f64(cx), f64(cy), f64(cw), f64(ch), 16.0, 1.0, XU_BRAND_GLOW, 135)
+}
+
+// === Unified 8-Menu Bar & Cached Frosted Dropdown Primitives (`0=XU..7=Help`) ===
+fn aq_menu_x(menu_id int) int {
+    if menu_id == 0 { << 8 }
+    if menu_id == 1 { << 40 }
+    if menu_id == 2 { << 112 }
+    if menu_id == 3 { << 152 }
+    if menu_id == 4 { << 194 }
+    if menu_id == 5 { << 242 }
+    if menu_id == 6 { << 278 }
+    << 346
+}
+
+fn aq_menu_dropdown_height(items &[]AqMenuItem) int {
+    $h := 12
+    for i in 0:items.len {
+        h += 26
+        if items[i].sep_after { h += 7 }
+    }
+    << h
+}
+
+fn aq_menu_hit_item(items &[]AqMenuItem, dx int, dy int, dw int, mx int, my int) int {
+    if mx < dx + 6 || mx > dx + dw - 6 { << -1 }
+    $cur_y := dy + 6
+    for i in 0:items.len {
+        if my >= cur_y && my < cur_y + 25 {
+            << i
+        }
+        cur_y += 26
+        if items[i].sep_after { cur_y += 7 }
+    }
+    << -1
+}
+
+/// Renders frosted dropdown menu with surface backdrop caching (`< 0.5 ms` on item-to-item hover).
+pub fn (d $&AqDesktop) render_dropdown_cached_at(base *raw u32, sig_key int,
+                                                 fstack &font.FontStack, atl $&font.GlyphAtlas,
+                                                 dark_mode bool, dx int, dy int, dw int, items &[]AqMenuItem, mx int, my int) {
+    if items.len == 0 { << }
+    dh := aq_menu_dropdown_height(items)
+    rx := dx - 18
+    ry := dy - 12
+    rw := dw + 36
+    rh := dh + 36
+
+    bg := aq_sel_i(dark_mode, XU_DARK_SURFACE, XU_LIGHT_ELEVATED)
+    fg := aq_sel_i(dark_mode, XU_DARK_TEXT, XU_LIGHT_TEXT)
+    sub := aq_sel_i(dark_mode, XU_DARK_MUTED, XU_LIGHT_MUTED)
+    sep_c := aq_sel_i(dark_mode, XU_DARK_BORDER, XU_LIGHT_BORDER)
+
+    if d.menu_cache_sig == sig_key && sig_key > 0 {
+        aq_restore_rect_cache(base, &d.menu_box_cache, rx, ry, rw, rh)
+    } else {
+        aq_drop_shadow(base, f64(dx), f64(dy + 6), f64(dw), f64(dh), 11.0, 16.0, 135)
+        aq_blur_rrect(base, $&d.blur_tmp, dx, dy, dw, dh, 11.0, 12)
+        aq_fill_rrect(base, f64(dx), f64(dy), f64(dw), f64(dh), 11.0, bg, 236)
+
+        $sy_sep := dy + 6
+        for i in 0:items.len {
+            sy_sep += 26
+            if items[i].sep_after {
+                aq_fill_rrect(base, f64(dx + 12), f64(sy_sep + 3), f64(dw - 24), 1.0, 0.0, sep_c, 195)
+                sy_sep += 7
+            }
+        }
+        aq_stroke_rrect(base, f64(dx), f64(dy), f64(dw), f64(dh), 11.0, 1.0, XU_BRAND_GLOW, 145)
+        if sig_key > 0 {
+            aq_save_rect_cache(base, $&d.menu_box_cache, rx, ry, rw, rh)
+            d.menu_cache_sig = sig_key
+        }
+    }
+
+    $cur_y := dy + 6
+    for i in 0:items.len {
+        it := items[i]
+        hov := mx >= dx + 6 && mx <= dx + dw - 6 && my >= cur_y && my < cur_y + 25
+        if hov {
+            aq_fill_rrect_grad(base, f64(dx + 6), f64(cur_y), f64(dw - 12), 24.5, 6.0, XU_BRAND_GLOW, XU_BRAND_600, 248)
+        }
+        if it.active {
+            aq_fill_circle(base, f64(dx + 15), f64(cur_y) + 12.2, 3.1, aq_sel_i(hov, 0xFFFFFF, XU_BRAND_GLOW), 255)
+        }
+        aq_text(base, fstack, atl, f64(dx + 25), f64(cur_y + 4), 12.4, aq_sel_i(hov, 0xFFFFFF, fg), 255, hov || it.active, it.label)
+        if it.shortcut.len > 0 {
+            sc := it.shortcut + ""
+            sw := aq_text_width(fstack, atl, 11.4, &sc)
+            aq_text(base, fstack, atl, f64(dx + dw - 14) - sw, f64(cur_y + 4) + 0.5, 11.4, aq_sel_i(hov, 0xFFE4E6, sub), 240, false, sc)
+        }
+        cur_y += 26
+        if it.sep_after {
+            cur_y += 7
+        }
+    }
+}
+
+fn (d &AqDesktop) menu_items(menu_id int) []AqMenuItem {
+    $items := []AqMenuItem{}
+    if menu_id == 0 {
+        items.push(AqMenuItem{label: "About XUOS Studio", shortcut: "", active: d.wins[1].vis == 1, sep_after: true})
+        items.push(AqMenuItem{label: "Control Center & XU Theme...", shortcut: "", active: d.cc_open, sep_after: false})
+        items.push(AqMenuItem{label: "Open XUUI Studio (#ui/widgets)", shortcut: "", active: false, sep_after: true})
+        items.push(AqMenuItem{label: "Switch ABI (Mach-O / ELF64)", shortcut: "", active: d.is_macos, sep_after: false})
+        items.push(AqMenuItem{label: "Run 60/60 Hardware Diagnostics", shortcut: "", active: false, sep_after: true})
+        items.push(AqMenuItem{label: "Exit to Ring 0 Console", shortcut: "Esc", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Shut Down XUOS...", shortcut: "", active: false, sep_after: false})
+    } else if menu_id == 1 {
+        tw := d.top_win()
+        $app_lbl := "About Finder"
+        if tw == 1 { app_lbl = "About XUOS Studio" }
+        else if tw == 2 { app_lbl = "About Terminal (zsh)" }
+        else if tw == 3 { app_lbl = "About Activity Monitor" }
+        items.push(AqMenuItem{label: app_lbl, shortcut: "", active: false, sep_after: true})
+        items.push(AqMenuItem{label: "Activity Monitor & os_log", shortcut: "", active: d.wins[3].vis == 1, sep_after: false})
+        items.push(AqMenuItem{label: "New .xu Source Module", shortcut: "Cmd+E", active: false, sep_after: true})
+        items.push(AqMenuItem{label: "Hide Active Window", shortcut: "Cmd+M", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Show All Windows", shortcut: "", active: false, sep_after: true})
+        items.push(AqMenuItem{label: "Close Active Window", shortcut: "Cmd+W", active: false, sep_after: false})
+    } else if menu_id == 2 {
+        items.push(AqMenuItem{label: "New .xu Module in /tmp", shortcut: "Cmd+E", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "New Note in /tmp", shortcut: "Cmd+N", active: false, sep_after: true})
+        items.push(AqMenuItem{label: "Quick Look / Syntax Editor", shortcut: "Space", active: d.ql_open, sep_after: false})
+        items.push(AqMenuItem{label: "Duplicate Selected to /tmp", shortcut: "", active: false, sep_after: true})
+        items.push(AqMenuItem{label: "Move /tmp File to Trash", shortcut: "Del", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Close Active Window", shortcut: "Cmd+W", active: false, sep_after: false})
+    } else if menu_id == 3 {
+        items.push(AqMenuItem{label: "Save Quick Look to XuFS", shortcut: "Cmd+S", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Clear Terminal Scrollback", shortcut: "Ctrl+L", active: false, sep_after: true})
+        items.push(AqMenuItem{label: "Export System Report to /tmp", shortcut: "", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Run 'sw_vers' in Terminal", shortcut: "", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Run 'vm_stat' in Terminal", shortcut: "", active: false, sep_after: false})
+    } else if menu_id == 4 {
+        items.push(AqMenuItem{label: "XU Obsidian Dark Mode", shortcut: "Cmd+D", active: d.dark_mode, sep_after: false})
+        items.push(AqMenuItem{label: "XU Paper Titanium Light", shortcut: "Cmd+D", active: !d.dark_mode, sep_after: true})
+        items.push(AqMenuItem{label: "XU Cyber-Oracle Wallpaper", shortcut: "", active: d.wp_theme == 0, sep_after: false})
+        items.push(AqMenuItem{label: "Sonoma Horizon Wallpaper", shortcut: "", active: d.wp_theme == 1, sep_after: false})
+        items.push(AqMenuItem{label: "Sequoia Sunset Wallpaper", shortcut: "", active: d.wp_theme == 2, sep_after: true})
+        items.push(AqMenuItem{label: "Open XUUI Studio (#ui/widgets)", shortcut: "", active: false, sep_after: false})
+    } else if menu_id == 5 {
+        items.push(AqMenuItem{label: "XUOS HD (All Files)", shortcut: "", active: d.finder_sect == 0, sep_after: false})
+        items.push(AqMenuItem{label: "Applications (/bin)", shortcut: "", active: d.finder_sect == 1, sep_after: false})
+        items.push(AqMenuItem{label: "System Config (/etc)", shortcut: "", active: d.finder_sect == 2, sep_after: false})
+        items.push(AqMenuItem{label: "Temp Workspace (/tmp)", shortcut: "", active: d.finder_sect == 3, sep_after: true})
+        items.push(AqMenuItem{label: "XUOS Spotlight Search...", shortcut: "`", active: d.spotlight_open, sep_after: false})
+        items.push(AqMenuItem{label: "Open Terminal (zsh)", shortcut: "Cmd+T", active: d.top_win() == 2, sep_after: false})
+    } else if menu_id == 6 {
+        items.push(AqMenuItem{label: "Tile Finder & Terminal Split", shortcut: "", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Tile Finder & Activity Monitor", shortcut: "", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Restore Cascade Layout", shortcut: "", active: false, sep_after: true})
+        items.push(AqMenuItem{label: "Zoom / Restore Active Window", shortcut: "", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Minimize Active Window", shortcut: "Cmd+M", active: false, sep_after: true})
+        items.push(AqMenuItem{label: "Bring All Windows to Front", shortcut: "", active: false, sep_after: false})
+    } else if menu_id == 7 {
+        items.push(AqMenuItem{label: "Keyboard & Mouse Shortcuts", shortcut: "F1", active: false, sep_after: true})
+        items.push(AqMenuItem{label: "Verify CodeSign & Seatbelt MAC", shortcut: "", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Verify WKdm VM Page Compressor", shortcut: "", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Verify launchd & libnotify IPC", shortcut: "", active: false, sep_after: true})
+        items.push(AqMenuItem{label: "About XU Cyber-Oracle 24.0", shortcut: "", active: false, sep_after: false})
+    }
+    << items
+}
+
+fn (d &AqDesktop) dropdown_sig_key() int {
+    if d.menu_open < 0 || d.menu_open > 7 { << -1 }
+    << 1000 + d.menu_open * 16 + aq_sel_i(d.dark_mode, 8, 0) + d.wp_theme * 2 + aq_sel_i(d.top_win() >= 0, d.top_win(), 4) * 128
+}
+
+fn (d $&AqDesktop) render_menubar_dropdown(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, mx int, my int) {
+    if d.menu_open < 0 || d.menu_open > 7 { << }
+    dx := aq_menu_x(d.menu_open)
+    items := d.menu_items(d.menu_open)
+    dark := d.dark_mode
+    skey := d.dropdown_sig_key()
+    d.render_dropdown_cached_at(base, skey, fstack, atl, dark, dx, AQ_MENUBAR_H + 4, 276, &items, mx, my)
+}
+
+fn (d $&AqDesktop) render_context_menu(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, mx int, my int) {
+    $items := []string{}
+    if d.ctx_kind == 1 {
+        items.push("Quick Look / Edit (Space)")
+        items.push("Open / Execute Item")
+        items.push("New .xu Module in /tmp (Cmd+E)")
+        items.push("New Note in /tmp (Cmd+N)")
+        items.push("Move /tmp File to Trash")
+        items.push("Show File Info in Terminal")
+    } else {
+        items.push("New .xu Module in /tmp...")
+        items.push("Spotlight Search...")
+        items.push("Switch XU Wallpaper Theme")
+        items.push("Tile Finder & Terminal")
+        items.push("Open XUUI Studio (#ui/widgets)")
+        items.push("Keyboard Shortcuts Guide")
+    }
+    cw := 244
+    ch := 12 + items.len * 28
+    cx := aq_clamp_i(d.ctx_x, 12, AQ_W - cw - 12)
+    cy := aq_clamp_i(d.ctx_y, AQ_MENUBAR_H + 6, AQ_DOCK_Y - ch - 8)
+
+    aq_drop_shadow(base, f64(cx), f64(cy + 6), f64(cw), f64(ch), 11.0, 16.0, 130)
+    aq_blur_rrect(base, $&d.blur_tmp, cx, cy, cw, ch, 11.0, 12)
+    bg := aq_sel_i(d.dark_mode, XU_DARK_SURFACE, XU_LIGHT_ELEVATED)
+    fg := aq_sel_i(d.dark_mode, XU_DARK_TEXT, XU_LIGHT_TEXT)
+    aq_fill_rrect(base, f64(cx), f64(cy), f64(cw), f64(ch), 11.0, bg, 232)
+
+    for i in 0:items.len {
+        iy := cy + 6 + i * 28
+        hov := mx >= cx + 6 && mx <= cx + cw - 6 && my >= iy && my < iy + 26
+        if hov {
+            aq_fill_rrect_grad(base, f64(cx + 6), f64(iy), f64(cw - 12), 25.0, 6.0, XU_BRAND_GLOW, XU_BRAND_600, 248)
+        }
+        aq_text(base, fstack, atl, f64(cx + 16), f64(iy + 4), 12.5, aq_sel_i(hov, 0xFFFFFF, fg), 255, hov, items[i])
+    }
+    aq_stroke_rrect(base, f64(cx), f64(cy), f64(cw), f64(ch), 11.0, 1.0, XU_BRAND_GLOW, 135)
+}
+
+fn (d $&AqDesktop) render_quicklook(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, mx int, my int) {
+    qw := 636
+    qh := 406
+    qx := (AQ_W - qw) / 2
+    qy := (AQ_H - qh) / 2 - 14
+
+    aq_drop_shadow(base, f64(qx), f64(qy + 10), f64(qw), f64(qh), 16.0, 22.0, 150)
+    aq_blur_rrect(base, $&d.blur_tmp, qx, qy, qw, qh, 16.0, 14)
+
+    bg := aq_sel_i(d.dark_mode, XU_DARK_SURFACE, XU_LIGHT_ELEVATED)
+    card := aq_sel_i(d.dark_mode, XU_DARK_CANVAS, 0xFFFFFF)
+    fg := aq_sel_i(d.dark_mode, XU_DARK_TEXT, XU_LIGHT_TEXT)
+    sub := aq_sel_i(d.dark_mode, XU_DARK_MUTED, XU_LIGHT_MUTED)
+    line_c := aq_sel_i(d.dark_mode, XU_DARK_BORDER, XU_LIGHT_BORDER)
+    aq_fill_rrect(base, f64(qx), f64(qy), f64(qw), f64(qh), 16.0, bg, 238)
+
+    hov_cl := mx >= qx + 12 && mx <= qx + 30 && my >= qy + 12 && my <= qy + 30
+    aq_fill_circle(base, f64(qx + 21), f64(qy + 21), 6.5, aq_sel_i(hov_cl, 0xEF4444, 0xFF5F57), 255)
+    aq_draw_seg(base, f64(qx) + 18.5, f64(qy) + 18.5, f64(qx) + 23.5, f64(qy) + 23.5, 1.3, 0x4D0000, 220)
+    aq_draw_seg(base, f64(qx) + 23.5, f64(qy) + 18.5, f64(qx) + 18.5, f64(qy) + 23.5, 1.3, 0x4D0000, 220)
+
+    is_xu_src := aq_ends_with(&d.ql_path, ".xu")
+    is_xu_bin := aq_starts_with(&d.ql_path, "/bin/")
+    if is_xu_src {
+        aq_blit_rgba_sprite(base, &d.xu_src_icon_lg, 22, 24, qx + 36, qy + 9)
+    } else if is_xu_bin {
+        aq_blit_rgba_sprite(base, &d.xu_bin_icon_lg, 22, 24, qx + 36, qy + 9)
+    } else {
+        aq_blit_rgba_sprite(base, &d.xu_menu_brand, 22, 22, qx + 36, qy + 10)
+    }
+
+    ttl := "Quick Look — " + d.ql_path
+    aq_draw_text_clipped(base, fstack, atl, f64(qx + 64), f64(qy + 11), 13.8, fg, 255, true, &ttl, qx + 60, qy, qx + qw - 186, qy + 40)
+
+    $badge_col := aq_sel_i(d.ql_editable, XU_SUCCESS, XU_BRAND_500)
+    $badge_txt := aq_sel_s(d.ql_editable, "Editable XuFS", d.ql_kind + "")
+    if is_xu_src {
+        badge_col = XU_BRAND_500
+        badge_txt = "XU 10-Token Syntax"
+    }
+    bw_p := aq_text_width(fstack, atl, 11.2, &badge_txt) + 18.0
+    aq_fill_rrect(base, f64(qx + qw) - bw_p - 16.0, f64(qy + 10), bw_p, 22.0, 6.0, badge_col, 235)
+    aq_text(base, fstack, atl, f64(qx + qw) - bw_p - 7.0, f64(qy + 13), 11.2, 0xFFFFFF, 255, true, badge_txt)
+
+    aq_fill_rrect(base, f64(qx + 16), f64(qy + 40), f64(qw - 32), 1.0, 0.0, line_c, 195)
+
+    bx := f64(qx + 16)
+    by := f64(qy + 50)
+    bw := f64(qw - 32)
+    bh := f64(qh - 104)
+    aq_fill_rrect(base, bx, by, bw, bh, 10.0, card, 248)
+    aq_stroke_rrect(base, bx, by, bw, bh, 10.0, 1.0, line_c, 215)
+
+    lines := strings.split(&d.ql_body, "\n")
+    max_vis := aq_max_i(1, int((bh - 20.0) / 20.0))
+    max_sc := aq_max_i(0, lines.len - max_vis)
+    if d.ql_scroll > max_sc { d.ql_scroll = max_sc }
+    if d.ql_scroll < 0 { d.ql_scroll = 0 }
+
+    $r := 0
+    while r < max_vis && (d.ql_scroll + r) < lines.len {
+        li := d.ql_scroll + r
+        ln := lines[li]
+        ly := by + 10.0 + f64(r * 20)
+        lnum := str(li + 1)
+        aq_text(base, fstack, atl, bx + 10.0, ly, 11.5, sub, 165, false, lnum)
+
+        $end_pen := bx + 40.0
+        if is_xu_src {
+            end_pen = aq_draw_xu_syntax_line(base, fstack, atl, bx + 40.0, ly, 13.0, d.dark_mode, &ln, int(bx + 38.0), int(by + 6.0), int(bx + bw - 16.0), int(by + bh - 6.0))
+        } else {
+            end_pen = aq_draw_text_span_clipped(base, fstack, atl, bx + 40.0, ly, 13.0, fg, 255, false, &ln, int(bx + 38.0), int(by + 6.0), int(bx + bw - 16.0), int(by + bh - 6.0))
+        }
+
+        if d.ql_editable && li == lines.len - 1 {
+            cx_cur := math.min(end_pen + 1.5, bx + bw - 20.0)
+            aq_fill_rrect(base, cx_cur, ly + 2.0, 2.2, 15.0, 1.0, XU_BRAND_GLOW, 245)
+        }
+        r += 1
+    }
+    aq_draw_scrollbar(base, bx + bw - 9.0, by + 8.0, bh - 16.0, d.ql_scroll, max_vis, lines.len, d.dark_mode)
+
+    fy := f64(qy + qh - 42)
+    if d.ql_editable {
+        aq_text(base, fstack, atl, bx + 4.0, fy + 7.0, 11.6, sub, 235, false, "Live XU Syntax Editor · Type to edit · Cmd+S to Save to XuFS · Esc to Close")
+        sv_x := f64(qx + qw - 234)
+        cl_x := f64(qx + qw - 104)
+        hov_sv := mx >= int(sv_x) && mx <= int(sv_x + 120.0) && my >= int(fy) && my <= int(fy + 30.0)
+        hov_c2 := mx >= int(cl_x) && mx <= int(cl_x + 88.0) && my >= int(fy) && my <= int(fy + 30.0)
+        aq_fill_rrect(base, sv_x, fy, 120.0, 30.0, 8.0, aq_sel_i(hov_sv, 0x059669, XU_SUCCESS), 255)
+        aq_text(base, fstack, atl, sv_x + 18.0, fy + 7.0, 12.4, 0xFFFFFF, 255, true, "Save to XuFS")
+        aq_fill_rrect(base, cl_x, fy, 88.0, 30.0, 8.0, aq_sel_i(hov_c2, XU_BRAND_500, line_c), 240)
+        aq_text(base, fstack, atl, cl_x + 26.0, fy + 7.0, 12.4, aq_sel_i(hov_c2, 0xFFFFFF, fg), 255, true, "Close")
+    } else {
+        aq_text(base, fstack, atl, bx + 4.0, fy + 7.0, 11.6, sub, 235, false, "Press Space or Esc to Close · Duplicate to /tmp to make an editable copy")
+        cp_x := f64(qx + qw - 246)
+        cl_x := f64(qx + qw - 104)
+        hov_cp := mx >= int(cp_x) && mx <= int(cp_x + 132.0) && my >= int(fy) && my <= int(fy + 30.0)
+        hov_c2 := mx >= int(cl_x) && mx <= int(cl_x + 88.0) && my >= int(fy) && my <= int(fy + 30.0)
+        aq_fill_rrect_grad(base, cp_x, fy, 132.0, 30.0, 8.0, aq_sel_i(hov_cp, XU_BRAND_GLOW, XU_BRAND_500), XU_BRAND_600, 255)
+        aq_text(base, fstack, atl, cp_x + 14.0, fy + 7.0, 12.2, 0xFFFFFF, 255, true, "Edit Copy in /tmp")
+        aq_fill_rrect(base, cl_x, fy, 88.0, 30.0, 8.0, aq_sel_i(hov_c2, XU_BRAND_500, line_c), 240)
+        aq_text(base, fstack, atl, cl_x + 26.0, fy + 7.0, 12.4, aq_sel_i(hov_c2, 0xFFFFFF, fg), 255, true, "Done")
+    }
+
+    aq_stroke_rrect(base, f64(qx), f64(qy), f64(qw), f64(qh), 16.0, 1.0, XU_BRAND_GLOW, 145)
+}
+
+fn (d $&AqDesktop) render_spotlight(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, mx int, my int) {
+    sw := 568
+    sx := (AQ_W - sw) / 2
+    sy := 136
+    hits := d.spotlight_hits()
+    sh := 58 + hits.len * 42 + 10
+
+    aq_drop_shadow(base, f64(sx), f64(sy + 10), f64(sw), f64(sh), 18.0, 22.0, 148)
+    aq_blur_rrect(base, $&d.blur_tmp, sx, sy, sw, sh, 18.0, 14)
+
+    bg := aq_sel_i(d.dark_mode, XU_DARK_SURFACE, XU_LIGHT_ELEVATED)
+    fg := aq_sel_i(d.dark_mode, XU_DARK_TEXT, XU_LIGHT_TEXT)
+    sub := aq_sel_i(d.dark_mode, XU_DARK_MUTED, XU_LIGHT_MUTED)
+    aq_fill_rrect(base, f64(sx), f64(sy), f64(sw), f64(sh), 18.0, bg, 232)
+
+    aq_blit_rgba_sprite(base, &d.xu_menu_brand, 22, 22, sx + 18, sy + 17)
+    if d.spotlight_query.len == 0 {
+        aq_text(base, fstack, atl, f64(sx + 50), f64(sy + 16), 17.2, sub, 195, false, "XUOS Spotlight (.xu, apps, 64*64, WKdm...)")
+    } else {
+        qw := aq_text_width(fstack, atl, 18.0, &d.spotlight_query) + f64(d.spotlight_query.len) * 0.45
+        q_copy := d.spotlight_query + ""
+        aq_text(base, fstack, atl, f64(sx + 50), f64(sy + 16), 18.0, fg, 255, true, q_copy)
+        aq_fill_rrect(base, f64(sx + 52) + qw, f64(sy + 17), 2.2, 21.0, 1.0, XU_BRAND_GLOW, 245)
+    }
+
+    aq_fill_rrect(base, f64(sx + 16), f64(sy + 54), f64(sw - 32), 1.0, 0.0, sub, 55)
+
+    sel_idx := aq_clamp_i(d.spot_sel, 0, aq_max_i(0, hits.len - 1))
+    for i in 0:hits.len {
+        hy := sy + 60 + i * 42
+        hov := (mx >= sx + 10 && mx <= sx + sw - 10 && my >= hy && my < hy + 38) || i == sel_idx
+        if hov {
+            aq_fill_rrect_grad(base, f64(sx + 10), f64(hy), f64(sw - 20), 38.0, 9.0, XU_BRAND_GLOW, XU_BRAND_600, aq_sel_i(i == sel_idx, 245, 195))
+        }
+        h := hits[i]
+        aq_fill_rrect_grad(base, f64(sx + 20), f64(hy + 7), 24.0, 24.0, 6.0, aq_lerp_rgb(h.badge_rgb, 0xFFFFFF, 0.25), h.badge_rgb, 255)
+        t_col := aq_sel_i(hov, 0xFFFFFF, fg)
+        s_col := aq_sel_i(hov, 0xFFE4E6, sub)
+        aq_text(base, fstack, atl, f64(sx + 54), f64(hy + 4), 13.2, t_col, 255, true, h.title)
+        aq_text(base, fstack, atl, f64(sx + 54), f64(hy + 21), 11.4, s_col, 240, false, h.subtitle)
+    }
+
+    aq_stroke_rrect(base, f64(sx), f64(sy), f64(sw), f64(sh), 18.0, 1.0, XU_BRAND_GLOW, 155)
+}
+
+fn (d &AqDesktop) calc_menubar_sig(mx int, my int) int {
+    $hov_slot := 0
+    if my < AQ_MENUBAR_H && d.menu_open < 0 {
+        if mx >= 6 && mx < 40 { hov_slot = 1 }
+        else if mx >= 40 && mx < 110 { hov_slot = 2 }
+        else if mx >= 110 && mx < 151 { hov_slot = 3 }
+        else if mx >= 151 && mx < 193 { hov_slot = 4 }
+        else if mx >= 193 && mx < 241 { hov_slot = 5 }
+        else if mx >= 241 && mx < 277 { hov_slot = 6 }
+        else if mx >= 277 && mx < 345 { hov_slot = 7 }
+        else if mx >= 345 && mx < 396 { hov_slot = 8 }
+        else if mx >= 844 && mx <= 920 { hov_slot = 9 }
+        else if mx >= 924 && mx <= 948 { hov_slot = 10 }
+        else if mx >= 952 && mx <= 1036 { hov_slot = 11 }
+        else if mx >= 1040 && mx <= 1068 { hov_slot = 12 }
+        else if mx >= 1072 && mx <= 1108 { hov_slot = 13 }
+    }
+    secs := d.ticks_val / 1000
+    free_mb := d.mem_tot_mb - d.mem_used_mb
+    $acc := hov_slot + (d.menu_open + 2) * 16 + (d.top_win() + 2) * 256
+    acc += aq_sel_i(d.dark_mode, 2048, 0) + aq_sel_i(d.is_macos, 4096, 0)
+    acc += aq_sel_i(d.spotlight_open, 8192, 0) + aq_sel_i(d.cc_open, 16384, 0)
+    acc += (free_mb & 255) * 32768 + ((secs % 3600) * 131)
+    << acc
+}
+
+fn (d $&AqDesktop) render_menubar_strip(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, mx int, my int, use_cache bool) {
+    mb_sig := d.calc_menubar_sig(mx, my)
+    if use_cache && mb_sig == d.menubar_cache_sig && d.menubar_cache.len >= AQ_W * AQ_MENUBAR_H {
+        aq_copy_rows_ptr(base, aq_slice_ptr(&d.menubar_cache), 0, AQ_MENUBAR_H)
+        <<
+    }
+
+    aq_blur_rect(base, $&d.blur_tmp, 0, 0, AQ_W, AQ_MENUBAR_H, 8)
+    mb_tint := aq_sel_i(d.dark_mode, XU_DARK_CANVAS, 0xFFFFFF)
+    mb_alpha := aq_sel_i(d.dark_mode, 188, 174)
+    mb_fg := aq_sel_i(d.dark_mode, XU_DARK_TEXT, XU_LIGHT_TEXT)
+    aq_fill_rrect(base, 0.0, 0.0, f64(AQ_W), f64(AQ_MENUBAR_H), 0.0, mb_tint, mb_alpha)
+    aq_fill_rrect(base, 0.0, f64(AQ_MENUBAR_H - 1), f64(AQ_W), 1.0, 0.0, aq_sel_i(d.dark_mode, XU_BRAND_500, 0x0F172A), aq_sel_i(d.dark_mode, 72, 34))
+
+    hov_bar := my < AQ_MENUBAR_H && d.menu_open < 0
+
+    // 0: Official XU Oracle Mark System Menu
+    if d.menu_open == 0 || (hov_bar && mx >= 6 && mx < 40) {
+        aq_fill_rrect(base, 8.0, 3.0, 30.0, 22.0, 5.5, XU_BRAND_500, aq_sel_i(d.menu_open == 0, 130, 48))
+    }
+    aq_blit_rgba_sprite(base, &d.xu_menu_brand, 22, 22, 12, 3)
+
+    // 1: Bold Active Application Menu
+    top_w := d.top_win()
+    $app_nm := "Finder"
+    if top_w == 1 { app_nm = "XUOS" }
+    else if top_w == 2 { app_nm = "Terminal" }
+    else if top_w == 3 { app_nm = "Monitor" }
+    app_w := aq_text_width(fstack, atl, 13.4, &app_nm) + f64(app_nm.len) * 0.45
+    if d.menu_open == 1 || (hov_bar && mx >= 40 && mx < 110) {
+        aq_fill_rrect(base, 40.0, 3.0, math.max(58.0, app_w + 14.0), 22.0, 5.5, XU_BRAND_500, aq_sel_i(d.menu_open == 1, 130, 48))
+    }
+    aq_text(base, fstack, atl, 46.0, 5.5, 13.4, aq_sel_i(d.menu_open == 1, 0xFFFFFF, mb_fg), 255, true, app_nm)
+
+    // 2..7: Standard Menus (`File`, `Edit`, `View`, `Go`, `Window`, `Help`)
+    menus := ["File", "Edit", "View", "Go", "Window", "Help"]
+    menu_xs := [118.0, 158.0, 200.0, 248.0, 284.0, 352.0]
+    hit_lo := [110, 151, 193, 241, 277, 345]
+    hit_hi := [151, 193, 241, 277, 345, 396]
+    for mi_idx in 0:menus.len {
+        m := menus[mi_idx]
+        mx_cur := menu_xs[mi_idx]
+        mw := aq_text_width(fstack, atl, 13.2, &m)
+        m_id := mi_idx + 2
+        is_open := d.menu_open == m_id
+        is_hov := hov_bar && mx >= hit_lo[mi_idx] && mx < hit_hi[mi_idx]
+        if is_open || is_hov {
+            aq_fill_rrect(base, mx_cur - 7.0, 3.0, mw + 14.0, 22.0, 5.0, XU_BRAND_500, aq_sel_i(is_open, 130, 46))
+        }
+        aq_text(base, fstack, atl, mx_cur, 5.5, 13.2, aq_sel_i(is_open, 0xFFFFFF, mb_fg), 245, is_open, m)
+    }
+
+    $abi_short := "XU·ELF64"
+    if d.is_macos { abi_short = "XU·Mach-O" }
+    hov_abi := hov_bar && mx >= 844 && mx <= 920
+    aq_fill_rrect_grad(base, 844.0, 5.0, 74.0, 18.0, 5.5, aq_sel_i(hov_abi, 0xFF5A79, XU_BRAND_GLOW), XU_BRAND_600, 236)
+    aw := aq_text_width(fstack, atl, 11.0, &abi_short)
+    aq_draw_text_clipped(base, fstack, atl, 881.0 - aw * 0.5, 6.5, 11.0, 0xFFFFFF, 255, true, &abi_short, 0, 0, AQ_W, AQ_MENUBAR_H)
+
+    if hov_bar && mx >= 924 && mx <= 948 {
+        aq_fill_rrect(base, 924.0, 3.0, 24.0, 22.0, 5.5, mb_fg, 32)
+    }
+    aq_draw_wifi_icon(base, 936.0, 19.2, mb_fg, 245)
+
+    if hov_bar && mx >= 952 && mx <= 1036 {
+        aq_fill_rrect(base, 952.0, 3.0, 84.0, 22.0, 5.5, mb_fg, 28)
+    }
+    aq_stroke_rrect(base, 956.0, 8.0, 24.0, 12.0, 3.2, 1.2, mb_fg, 215)
+    aq_fill_rrect(base, 958.5, 10.2, 17.5, 7.6, 1.8, XU_SUCCESS, 245)
+    aq_fill_rrect(base, 981.0, 11.5, 2.0, 5.0, 1.0, mb_fg, 200)
+    ram_lbl := str(d.mem_tot_mb - d.mem_used_mb) + " MB"
+    aq_text(base, fstack, atl, 989.0, 6.0, 12.2, mb_fg, 235, false, ram_lbl)
+
+    if d.spotlight_open || (hov_bar && mx >= 1040 && mx <= 1068) {
+        aq_fill_rrect(base, 1040.0, 3.0, 28.0, 22.0, 5.5, mb_fg, 35)
+    }
+    aq_draw_search_glass(base, 1054.0, 14.0, 4.8, 1.45, mb_fg, 240)
+
+    if d.cc_open || (hov_bar && mx >= 1072 && mx <= 1108) {
+        aq_fill_rrect(base, 1072.0, 3.0, 34.0, 22.0, 5.5, mb_fg, 35)
+    }
+    aq_stroke_rrect(base, 1079.0, 7.0, 19.0, 6.0, 3.0, 1.2, mb_fg, 230)
+    aq_fill_circle(base, 1094.0, 10.0, 2.3, XU_BRAND_GLOW, 255)
+    aq_stroke_rrect(base, 1079.0, 15.0, 19.0, 6.0, 3.0, 1.2, mb_fg, 230)
+    aq_fill_circle(base, 1083.0, 18.0, 2.3, mb_fg, 245)
+
+    secs := d.ticks_val / 1000
+    mm := (25 + (secs / 60)) % 60
+    ss := secs % 60
+    $mm_s := str(mm)
+    if mm < 10 { mm_s = "0" + mm_s }
+    $ss_s := str(ss)
+    if ss < 10 { ss_s = "0" + ss_s }
+    clk := "Mon Nov 30   19:" + mm_s + ":" + ss_s
+    aq_text(base, fstack, atl, 1116.0, 5.5, 13.0, mb_fg, 250, true, clk)
+
+    if use_cache && d.menubar_cache.len >= AQ_W * AQ_MENUBAR_H {
+        aq_copy_rows_ptr(aq_slice_ptr(&d.menubar_cache), base, 0, AQ_MENUBAR_H)
+        d.menubar_cache_sig = mb_sig
+    }
+}
+
+fn (d $&AqDesktop) render_dock_bar(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, mx int, my int) {
+    dock_w := 564
+    dock_x := (AQ_W - dock_w) / 2
+    aq_drop_shadow(base, f64(dock_x), f64(AQ_DOCK_Y + 6), f64(dock_w), f64(AQ_DOCK_H), 20.0, 14.0, 125)
+    aq_blur_rrect(base, $&d.blur_tmp, dock_x, AQ_DOCK_Y, dock_w, AQ_DOCK_H, 20.0, 10)
+    dock_tint := aq_sel_i(d.dark_mode, XU_DARK_SURFACE, 0xFFFFFF)
+    dock_a := aq_sel_i(d.dark_mode, 156, 112)
+    aq_fill_rrect(base, f64(dock_x), f64(AQ_DOCK_Y), f64(dock_w), f64(AQ_DOCK_H), 20.0, dock_tint, dock_a)
+    aq_stroke_rrect(base, f64(dock_x), f64(AQ_DOCK_Y), f64(dock_w), f64(AQ_DOCK_H), 20.0, 1.0, aq_sel_i(d.dark_mode, 0x4C4663, 0xFFFFFF), 155)
+
+    sep_x := f64(dock_x + 18 + 8 * 58 + 5)
+    aq_fill_rrect(base, sep_x, f64(AQ_DOCK_Y + 13), 1.0, f64(AQ_DOCK_H - 26), 0.5, 0xFFFFFF, 130)
+
+    $hov_dock := -1
+    in_dock_band := my >= AQ_DOCK_Y - 14 && my <= AQ_DOCK_Y + AQ_DOCK_H
+    for bi in 0:AQ_NUM_DOCK {
+        sx := aq_dock_slot_x(dock_x, bi)
+        center_x := sx + 24.0
+        $scale := 1.0
+        $lift := 0.0
+        if in_dock_band {
+            dist := math.abs(f64(mx) - center_x)
+            if dist < 68.0 {
+                w_m := 0.5 * (1.0 + math.cos((dist / 68.0) * 3.14159265))
+                scale = 1.0 + 0.18 * w_m
+                lift = 8.0 * w_m
+            }
+            if dist < 26.0 { hov_dock = bi }
+        }
+        isz := 48.0 * scale
+        ix := center_x - isz * 0.5
+        iy := f64(AQ_DOCK_Y + 10) - lift - (isz - 48.0) * 0.5
+        aq_drop_shadow(base, ix, iy + 3.0, isz, isz, isz * 0.23, 6.0, 88)
+        aq_blit_dock_sprite_scaled(base, &d.dock_sprites, bi, ix, iy, isz)
+
+        $w_map := -1
+        if bi == 0 { w_map = 0 }
+        else if bi == 3 { w_map = 2 }
+        else if bi == 4 { w_map = 3 }
+        else if bi == 5 { w_map = 1 }
+        if w_map >= 0 {
+            vs := d.wins[w_map].vis
+            if vs == 1 {
+                aq_fill_circle(base, center_x, f64(AQ_DOCK_Y + 64), 2.3, XU_BRAND_GLOW, 255)
+            } else if vs == 2 {
+                aq_fill_circle(base, center_x, f64(AQ_DOCK_Y + 64), 2.5, XU_AMBER, 255)
+            }
+        }
+    }
+
+    if hov_dock >= 0 {
+        lbl := aq_dock_label(hov_dock)
+        lw := aq_text_width(fstack, atl, 12.4, &lbl)
+        pw := lw + 24.0
+        cx_d := aq_dock_slot_x(dock_x, hov_dock) + 24.0
+        px := aq_clamp_f(cx_d - pw * 0.5, 10.0, f64(AQ_W) - pw - 10.0)
+        py := f64(AQ_DOCK_Y - 40)
+        aq_drop_shadow(base, px, py + 4.0, pw, 26.0, 8.0, 8.0, 95)
+        aq_fill_rrect(base, px, py, pw, 26.0, 8.0, XU_DARK_SURFACE, 228)
+        aq_stroke_rrect(base, px, py, pw, 26.0, 8.0, 1.0, XU_BRAND_GLOW, 150)
+        aq_draw_text_clipped(base, fstack, atl, px + 12.0, py + 5.0, 12.4, 0xFFFFFF, 255, true, &lbl, 0, 0, AQ_W, AQ_H)
+    }
+}
+
+fn (d $&AqDesktop) render_one_win(base *raw u32, wid int, fstack &font.FontStack, atl $&font.GlyphAtlas, act bool, mx int, my int, fast_drag bool, cache_mode int) {
+    if wid == 0 {
+        d.render_finder(base, fstack, atl, act, mx, my, fast_drag, cache_mode)
+    } else if wid == 1 {
+        d.render_about_mac(base, fstack, atl, act, mx, my, fast_drag, cache_mode)
+    } else if wid == 2 {
+        d.render_terminal(base, fstack, atl, act, mx, my, fast_drag, cache_mode)
+    } else if wid == 3 {
+        d.render_activity_mon(base, fstack, atl, act, mx, my, fast_drag, cache_mode)
+    }
+}
+
+fn (d &AqDesktop) current_overlay_band() AqBand {
+    $y0 := AQ_H
+    $y1 := 0
+    if d.menu_open >= 0 {
+        y0 = 0
+        items := d.menu_items(d.menu_open)
+        my1 := AQ_MENUBAR_H + 34 + aq_menu_dropdown_height(&items)
+        if my1 > y1 { y1 = my1 }
+    }
+    if d.cc_open {
+        y0 = 0
+        if AQ_MENUBAR_H + 312 > y1 { y1 = AQ_MENUBAR_H + 312 }
+    }
+    if d.ctx_open {
+        cy0 := aq_max_i(0, d.ctx_y - 24)
+        cy1 := aq_min_i(AQ_H, d.ctx_y + 216)
+        if cy0 < y0 { y0 = cy0 }
+        if cy1 > y1 { y1 = cy1 }
+    }
+    if d.spotlight_open {
+        if 116 < y0 { y0 = 116 }
+        if 450 > y1 { y1 = 450 }
+    }
+    if d.ql_open {
+        qy := (AQ_H - 406) / 2 - 14
+        if qy - 28 < y0 { y0 = qy - 28 }
+        if qy + 446 > y1 { y1 = qy + 446 }
+    }
+    if d.hud_ttl > 0 && d.hud_msg.len > 0 {
+        if AQ_MENUBAR_H < y0 { y0 = AQ_MENUBAR_H }
+        if AQ_MENUBAR_H + 60 > y1 { y1 = AQ_MENUBAR_H + 60 }
+    }
+    << AqBand{y0: y0, y1: y1}
+}
+
+pub fn (d $&AqDesktop) render(r $&SwRaster, fstack &font.FontStack, atl $&font.GlyphAtlas, mx int, my int) {
+    base := r.pix_ptr()
+    wp_ptr := aq_slice_ptr(&d.wp_pixels)
+    sc_ptr := aq_slice_ptr(&d.win_scene_cache)
+    dg_ptr := aq_slice_ptr(&d.drag_bg_cache)
+    tb_ptr := aq_slice_ptr(&d.top_bg_cache)
+
+    if d.drag_win >= 0 {
+        wid := d.drag_win
+        if d.drag_cache_wid != wid {
+            aq_copy_rows_ptr(dg_ptr, wp_ptr, 0, AQ_H)
+            d.render_desktop_volumes(dg_ptr, fstack, atl, -100, -100)
+            for oi in 0:d.win_order.len {
+                bg_id := d.win_order[oi]
+                if bg_id != wid && d.wins[bg_id].vis == 1 {
+                    d.render_one_win(dg_ptr, bg_id, fstack, atl, false, -100, -100, false, 0)
+                }
+            }
+            d.drag_cache_wid = wid
+            d.prev_drag_y0 = 0
+            d.prev_drag_y1 = AQ_H
+        }
+
+        w := d.wins[wid]
+        $cur_y0 := aq_clamp_i(w.y - 20, 0, AQ_H)
+        $cur_y1 := aq_clamp_i(w.y + w.h + 30, 0, AQ_H)
+        if d.snap_zone > 0 {
+            cur_y0 = 0
+            cur_y1 = AQ_H
+        }
+        $u_y0 := aq_clamp_i(aq_min_i(cur_y0, d.prev_drag_y0), 0, AQ_H)
+        $u_y1 := aq_clamp_i(aq_max_i(cur_y1, d.prev_drag_y1), 0, AQ_H)
+        if u_y0 <= AQ_MENUBAR_H + 4 {
+            u_y0 = 0
+        }
+        if u_y1 >= AQ_DOCK_Y - 46 {
+            u_y1 = AQ_H
+        }
+
+        aq_copy_rows_ptr(base, dg_ptr, u_y0, u_y1)
+
+        if d.snap_zone > 0 {
+            $sx := 12
+            sy := AQ_MENUBAR_H + 10
+            $sw := (AQ_W - 36) / 2
+            sh := AQ_DOCK_Y - AQ_MENUBAR_H - 20
+            if d.snap_zone == 2 {
+                sx = 24 + sw
+            } else if d.snap_zone == 3 {
+                sx = 16
+                sw = AQ_W - 32
+            }
+            aq_fill_rrect(base, f64(sx), f64(sy), f64(sw), f64(sh), 16.0, XU_BRAND_500, 62)
+            aq_stroke_rrect(base, f64(sx), f64(sy), f64(sw), f64(sh), 16.0, 2.0, XU_BRAND_GLOW, 215)
+        }
+
+        d.render_one_win(base, wid, fstack, atl, true, mx, my, true, 0)
+        if u_y0 <= AQ_MENUBAR_H + 2 {
+            d.render_menubar_strip(base, fstack, atl, mx, my, false)
+        }
+        if u_y1 >= AQ_DOCK_Y - 46 {
+            d.render_dock_bar(base, fstack, atl, mx, my)
+        }
+        if d.brightness < 0.96 {
+            dim_a := aq_clamp_i(int((0.96 - d.brightness) * 190.0), 0, 155)
+            if dim_a > 0 {
+                aq_fill_rrect(base, 0.0, f64(u_y0), f64(AQ_W), f64(u_y1 - u_y0), 0.0, 0x000000, dim_a)
+            }
+        }
+
+        d.prev_drag_y0 = cur_y0
+        d.prev_drag_y1 = cur_y1
+        d.scene_valid = false
+        d.menubar_cache_sig = -999999
+        d.menu_cache_sig = -999999
+        d.present_y0 = u_y0
+        d.present_y1 = u_y1
+        <<
+    }
+    d.drag_cache_wid = -1
+
+    // Fast path 1: Cached dropdown menu item-to-item hover (`< 0.6 ms`)
+    if d.scene_valid && d.menu_open >= 0 && d.win_dirty_mask == 0 && !d.vol_dirty && !d.resize_dirty &&
+       !d.ql_open && !d.cc_open && !d.ctx_open && !d.spotlight_open && d.hud_ttl == 0 && d.brightness >= 0.96 {
+        skey := d.dropdown_sig_key()
+        if skey > 0 && d.menu_cache_sig == skey && d.dirty_y0 >= AQ_MENUBAR_H {
+            items := d.menu_items(d.menu_open)
+            dh := aq_menu_dropdown_height(&items)
+            d.render_menubar_dropdown(base, fstack, atl, mx, my)
+            ov := d.current_overlay_band()
+            d.prev_ov_y0 = ov.y0
+            d.prev_ov_y1 = ov.y1
+            d.dirty_y0 = AQ_H
+            d.dirty_y1 = 0
+            d.present_y0 = AQ_MENUBAR_H
+            d.present_y1 = aq_clamp_i(AQ_MENUBAR_H + dh + 28, 0, AQ_H)
+            <<
+        }
+    }
+
+    // Fast path 2: Live window resize using cached `top_bg_cache` (`< 3.5 ms`)
+    if d.scene_valid && d.resize_dirty && d.resize_win >= 0 {
+        rwid := d.resize_win
+        if rwid == d.top_win() && d.top_bg_wid == rwid {
+            rw_cur := d.wins[rwid]
+            cur_ry0 := aq_clamp_i(rw_cur.y - 22, 0, AQ_H)
+            cur_ry1 := aq_clamp_i(rw_cur.y + rw_cur.h + 32, 0, AQ_H)
+            uy0 := aq_clamp_i(aq_min_i(cur_ry0, d.prev_rsz_y0), 0, AQ_H)
+            uy1 := aq_clamp_i(aq_max_i(cur_ry1, d.prev_rsz_y1), 0, AQ_H)
+            aq_copy_rows_ptr(sc_ptr, tb_ptr, uy0, uy1)
+            d.render_one_win(sc_ptr, rwid, fstack, atl, true, mx, my, true, 0)
+            d.win_glass_valid[rwid] = false
+            d.prev_rsz_y0 = cur_ry0
+            d.prev_rsz_y1 = cur_ry1
+            if uy0 < d.dirty_y0 { d.dirty_y0 = uy0 }
+            if uy1 > d.dirty_y1 { d.dirty_y1 = uy1 }
+            d.resize_dirty = false
+            d.win_dirty_mask = 0
+            d.menubar_cache_sig = -999999
+        } else {
+            d.scene_valid = false
+        }
+    }
+
+    // Fast path 3: Localized window hover / Finder row / Terminal key / Desktop volume hover (`< 1.2 ms`)
+    if d.scene_valid && (d.win_dirty_mask != 0 || d.vol_dirty) {
+        $can_fast := true
+        if d.vol_dirty && !d.is_rect_unoccluded(1160, 44, 1280, 344) {
+            can_fast = false
+        }
+        if can_fast && d.win_dirty_mask != 0 {
+            for wi in 0:AQ_NUM_WINS {
+                if (d.win_dirty_mask & (1 << wi)) != 0 {
+                    if !d.win_glass_valid[wi] || !d.is_win_unoccluded(wi) {
+                        can_fast = false
+                    }
+                }
+            }
+        }
+        if can_fast {
+            if d.vol_dirty {
+                aq_copy_subrect_ptr(sc_ptr, wp_ptr, 1160, 44, 120, 300)
+                d.render_desktop_volumes(sc_ptr, fstack, atl, mx, my)
+                d.vol_dirty = false
+            }
+            if d.win_dirty_mask != 0 {
+                top_w := d.top_win()
+                for wi in 0:AQ_NUM_WINS {
+                    if (d.win_dirty_mask & (1 << wi)) != 0 && d.wins[wi].vis == 1 {
+                        act := wi == top_w && !d.ql_open && !d.spotlight_open
+                        d.render_one_win(sc_ptr, wi, fstack, atl, act, mx, my, false, 2)
+                    }
+                }
+                d.win_dirty_mask = 0
+            }
+            if d.dirty_y0 <= AQ_MENUBAR_H {
+                d.menubar_cache_sig = -999999
+            }
+            d.menu_cache_sig = -999999
+        } else {
+            keep_y0 := d.dirty_y0
+            keep_y1 := d.dirty_y1
+            aq_copy_rows_ptr(sc_ptr, wp_ptr, 0, AQ_H)
+            d.render_desktop_volumes(sc_ptr, fstack, atl, mx, my)
+            top_w := d.top_win()
+            d.top_bg_wid = -1
+            for oi in 0:d.win_order.len {
+                wid := d.win_order[oi]
+                if d.wins[wid].vis == 1 {
+                    if wid == top_w {
+                        aq_copy_rows_ptr(tb_ptr, sc_ptr, 0, AQ_H)
+                        d.top_bg_wid = top_w
+                    }
+                    act := wid == top_w && !d.ql_open && !d.spotlight_open
+                    d.render_one_win(sc_ptr, wid, fstack, atl, act, mx, my, false, 1)
+                }
+            }
+            d.vol_dirty = false
+            d.win_dirty_mask = 0
+            d.menubar_cache_sig = -999999
+            d.menu_cache_sig = -999999
+            d.dirty_y0 = keep_y0
+            d.dirty_y1 = keep_y1
+        }
+    }
+
+    $full_rebuild := !d.scene_valid
+    if full_rebuild {
+        for wi in 0:AQ_NUM_WINS { d.win_glass_valid[wi] = false }
+        aq_copy_rows_ptr(sc_ptr, wp_ptr, 0, AQ_H)
+        d.render_desktop_volumes(sc_ptr, fstack, atl, mx, my)
+        top_w := d.top_win()
+        d.top_bg_wid = -1
+        fast_rsz := d.resize_win >= 0
+        cmode := aq_sel_i(fast_rsz, 0, 1)
+        for oi in 0:d.win_order.len {
+            wid := d.win_order[oi]
+            if d.wins[wid].vis == 1 {
+                if wid == top_w {
+                    aq_copy_rows_ptr(tb_ptr, sc_ptr, 0, AQ_H)
+                    d.top_bg_wid = top_w
+                }
+                act := wid == top_w && !d.ql_open && !d.spotlight_open
+                d.render_one_win(sc_ptr, wid, fstack, atl, act, mx, my, fast_rsz, cmode)
+            }
+        }
+        d.scene_valid = true
+        d.win_dirty_mask = 0
+        d.vol_dirty = false
+        d.resize_dirty = false
+        d.menubar_cache_sig = -999999
+        d.menu_cache_sig = -999999
+        d.dirty_y0 = 0
+        d.dirty_y1 = AQ_H
+    }
+
+    ov := d.current_overlay_band()
+    $py0 := d.dirty_y0
+    $py1 := d.dirty_y1
+    ov_changed := ov.y0 != d.prev_ov_y0 || ov.y1 != d.prev_ov_y1
+    if ov_changed {
+        if ov.y0 < py0 { py0 = ov.y0 }
+        if ov.y1 > py1 { py1 = ov.y1 }
+        if d.prev_ov_y0 < py0 { py0 = d.prev_ov_y0 }
+        if d.prev_ov_y1 > py1 { py1 = d.prev_ov_y1 }
+    } else if ov.y0 < ov.y1 && py0 < ov.y1 && py1 > ov.y0 {
+        if ov.y0 < py0 { py0 = ov.y0 }
+        if ov.y1 > py1 { py1 = ov.y1 }
+    }
+    if d.brightness < 0.96 && d.cc_drag_slider == 1 {
+        py0 = 0
+        py1 = AQ_H
+    }
+    py0 = aq_clamp_i(py0, 0, AQ_H)
+    py1 = aq_clamp_i(py1, 0, AQ_H)
+    if py0 >= py1 {
+        py0 = 0
+        py1 = AQ_H
+    }
+
+    in_dock_zone := my >= AQ_DOCK_Y - 14 && my <= AQ_DOCK_Y + AQ_DOCK_H
+    dock_thresh := aq_sel_i(in_dock_zone, AQ_DOCK_Y - 46, AQ_DOCK_Y - 2)
+    if py0 < AQ_MENUBAR_H { py0 = 0 }
+    if py1 >= dock_thresh { py1 = AQ_H }
+
+    aq_copy_rows_ptr(base, sc_ptr, py0, py1)
+
+    if py0 < AQ_MENUBAR_H {
+        d.render_menubar_strip(base, fstack, atl, mx, my, true)
+    }
+    if py1 >= dock_thresh {
+        d.render_dock_bar(base, fstack, atl, mx, my)
+    }
+
+    if d.ql_open && py0 < 640 && py1 > 140 {
+        d.render_quicklook(base, fstack, atl, mx, my)
+    }
+    if d.menu_open >= 0 && py0 < AQ_MENUBAR_H + 320 {
+        d.render_menubar_dropdown(base, fstack, atl, mx, my)
+    }
+    if d.cc_open && py0 < AQ_MENUBAR_H + 320 {
+        d.render_control_center(base, fstack, atl, mx, my)
+    }
+    if d.ctx_open {
+        d.render_context_menu(base, fstack, atl, mx, my)
+    }
+    if d.spotlight_open && py0 < 460 && py1 > 110 {
+        d.render_spotlight(base, fstack, atl, mx, my)
+    }
+
+    if d.hud_ttl > 0 && d.hud_msg.len > 0 && py0 < AQ_MENUBAR_H + 64 && py1 > AQ_MENUBAR_H {
+        hw_t := aq_text_width(fstack, atl, 12.6, &d.hud_msg) + 34.0
+        hx := f64(AQ_W) * 0.5 - hw_t * 0.5
+        hy := f64(AQ_MENUBAR_H + 10)
+        aq_drop_shadow(base, hx, hy + 4.0, hw_t, 30.0, 15.0, 10.0, 95)
+        aq_fill_rrect(base, hx, hy, hw_t, 30.0, 15.0, XU_DARK_SURFACE, 228)
+        aq_stroke_rrect(base, hx, hy, hw_t, 30.0, 15.0, 1.0, XU_BRAND_GLOW, 155)
+        aq_fill_circle(base, hx + 14.0, hy + 15.0, 4.2, XU_BRAND_GLOW, 255)
+        hm := d.hud_msg + ""
+        aq_text(base, fstack, atl, hx + 24.0, hy + 7.0, 12.6, 0xFFFFFF, 255, true, hm)
+    }
+
+    if d.brightness < 0.96 {
+        dim_a := aq_clamp_i(int((0.96 - d.brightness) * 190.0), 0, 155)
+        if dim_a > 0 {
+            aq_fill_rrect(base, 0.0, f64(py0), f64(AQ_W), f64(py1 - py0), 0.0, 0x000000, dim_a)
+        }
+    }
+
+    d.prev_ov_y0 = ov.y0
+    d.prev_ov_y1 = ov.y1
+    d.dirty_y0 = AQ_H
+    d.dirty_y1 = 0
+    d.present_y0 = py0
+    d.present_y1 = py1
+}
