@@ -10,7 +10,7 @@ pub const FB_HEIGHT = 800
 pub const FB_BPP = 32
 pub const FB_PITCH = 5120 // 1280 * 4
 pub const FB_BYTES = 4096000 // 1280 * 800 * 4
-const FB_PAGES = 1000 // 4096000 / 4096
+pub const FB_PAGES = 1000 // 4096000 / 4096
 
 const VBE_DISPI_IOPORT_INDEX = 0x01CE
 const VBE_DISPI_IOPORT_DATA = 0x01CF
@@ -31,6 +31,8 @@ pub struct FbState {
     pub hw_cur_visible int
     pub hw_cur_x int
     pub hw_cur_y int
+    pub cur_shape int
+    pub presenting int
     pub fb_phys u64
     pub back_addr u64
 }
@@ -40,6 +42,21 @@ static $g_fb_state FbState
 fn fb_state() *raw FbState {
     unsafe {
         << ($&g_fb_state) as *raw FbState
+    }
+}
+
+pub fn fb_back_addr() u64 {
+    unsafe {
+        << (*fb_state()).back_addr
+    }
+}
+
+pub fn fb_blit_from(src_addr u64) {
+    if src_addr == u64(0) { << }
+    unsafe {
+        st := fb_state()
+        if (*st).ready == 0 { << }
+        mem.memcpy((*st).back_addr as *raw u8, src_addr as *raw u8, FB_BYTES)
     }
 }
 
@@ -129,6 +146,8 @@ pub fn fb_init() bool {
             hw_cur_visible: 0,
             hw_cur_x: 0,
             hw_cur_y: 0,
+            cur_shape: 0,
+            presenting: 0,
             fb_phys: fb_phys,
             back_addr: back
         }
@@ -195,12 +214,163 @@ pub fn fb_fill_rect(x int, y int, w int, h int, color u32) {
     }
 }
 
+/// Fast integer alpha-blended rectangle (`alpha` in `0..256`) for macOS Aqua frosted-glass vibrancy!
+pub fn fb_blend_rect(x int, y int, w int, h int, color u32, alpha int) {
+    if w <= 0 || h <= 0 || alpha <= 0 { << }
+    if alpha >= 256 {
+        fb_fill_rect(x, y, w, h, color)
+        <<
+    }
+    $x0 := x
+    $y0 := y
+    $x1 := x + w
+    $y1 := y + h
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 > FB_WIDTH { x1 = FB_WIDTH }
+    if y1 > FB_HEIGHT { y1 = FB_HEIGHT }
+    if x0 >= x1 || y0 >= y1 { << }
+
+    sr := int((color >> u32(16)) & u32(0xFF)) * alpha
+    sg := int((color >> u32(8)) & u32(0xFF)) * alpha
+    sb := int(color & u32(0xFF)) * alpha
+    inv := 256 - alpha
+
+    unsafe {
+        st := fb_state()
+        if (*st).ready == 0 { << }
+        base := (*st).back_addr
+        $py := y0
+        while py < y1 {
+            row_addr := base + u64((py * FB_WIDTH) * 4)
+            $px := x0
+            while px < x1 {
+                p := (row_addr + u64(px * 4)) as *raw u32
+                dst := *p
+                dr := int((dst >> u32(16)) & u32(0xFF))
+                dg := int((dst >> u32(8)) & u32(0xFF))
+                db := int(dst & u32(0xFF))
+                nr := (sr + dr * inv) >> 8
+                ng := (sg + dg * inv) >> 8
+                nb := (sb + db * inv) >> 8
+                *p = u32((nr << 16) | (ng << 8) | nb)
+                px += 1
+            }
+            py += 1
+        }
+    }
+}
+
+pub fn fb_blend_round_rect(x int, y int, w int, h int, r int, color u32, alpha int) {
+    if w <= 0 || h <= 0 || alpha <= 0 { << }
+    $cr := r
+    if cr * 2 > w { cr = w / 2 }
+    if cr * 2 > h { cr = h / 2 }
+    if cr <= 1 {
+        fb_blend_rect(x, y, w, h, color, alpha)
+        <<
+    }
+    fb_blend_rect(x, y + cr, w, h - cr * 2, color, alpha)
+    limit := cr * cr + cr / 2
+    $row := 0
+    while row < cr {
+        dy := cr - 1 - row
+        $dx := 0
+        while dx < cr - 1 && (dx + 1) * (dx + 1) + dy * dy <= limit {
+            dx += 1
+        }
+        inset := cr - 1 - dx
+        span := w - inset * 2
+        if span > 0 {
+            fb_blend_rect(x + inset, y + row, span, 1, color, alpha)
+            fb_blend_rect(x + inset, y + h - 1 - row, span, 1, color, alpha)
+        }
+        row += 1
+    }
+}
+
 pub fn fb_draw_rect(x int, y int, w int, h int, color u32) {
     if w <= 0 || h <= 0 { << }
     fb_fill_rect(x, y, w, 1, color)
     fb_fill_rect(x, y + h - 1, w, 1, color)
     fb_fill_rect(x, y, 1, h, color)
     fb_fill_rect(x + w - 1, y, 1, h, color)
+}
+
+pub fn fb_fill_circle(cx int, cy int, r int, color u32) {
+    if r <= 0 {
+        fb_put_pixel(cx, cy, color)
+        <<
+    }
+    limit := r * r + r / 2
+    $dy := 0 - r
+    while dy <= r {
+        $dx := 0
+        while (dx + 1) * (dx + 1) + dy * dy <= limit {
+            dx += 1
+        }
+        fb_fill_rect(cx - dx, cy + dy, dx * 2 + 1, 1, color)
+        dy += 1
+    }
+}
+
+pub fn fb_fill_round_rect(x int, y int, w int, h int, r int, color u32) {
+    if w <= 0 || h <= 0 { << }
+    $cr := r
+    if cr * 2 > w { cr = w / 2 }
+    if cr * 2 > h { cr = h / 2 }
+    if cr <= 1 {
+        fb_fill_rect(x, y, w, h, color)
+        <<
+    }
+    fb_fill_rect(x, y + cr, w, h - cr * 2, color)
+    limit := cr * cr + cr / 2
+    $row := 0
+    while row < cr {
+        dy := cr - 1 - row
+        $dx := 0
+        while dx < cr - 1 && (dx + 1) * (dx + 1) + dy * dy <= limit {
+            dx += 1
+        }
+        inset := cr - 1 - dx
+        span := w - inset * 2
+        if span > 0 {
+            fb_fill_rect(x + inset, y + row, span, 1, color)
+            fb_fill_rect(x + inset, y + h - 1 - row, span, 1, color)
+        }
+        row += 1
+    }
+}
+
+pub fn fb_draw_round_rect(x int, y int, w int, h int, r int, color u32) {
+    if w <= 0 || h <= 0 { << }
+    $cr := r
+    if cr * 2 > w { cr = w / 2 }
+    if cr * 2 > h { cr = h / 2 }
+    if cr <= 1 {
+        fb_draw_rect(x, y, w, h, color)
+        <<
+    }
+    fb_fill_rect(x + cr, y, w - cr * 2, 1, color)
+    fb_fill_rect(x + cr, y + h - 1, w - cr * 2, 1, color)
+    fb_fill_rect(x, y + cr, 1, h - cr * 2, color)
+    fb_fill_rect(x + w - 1, y + cr, 1, h - cr * 2, color)
+    limit := cr * cr + cr / 2
+    $row := 0
+    while row < cr {
+        dy := cr - 1 - row
+        $dx := 0
+        while dx < cr - 1 && (dx + 1) * (dx + 1) + dy * dy <= limit {
+            dx += 1
+        }
+        lx := x + cr - 1 - dx
+        rx := x + w - cr + dx
+        fb_put_pixel(lx, y + row, color)
+        fb_put_pixel(rx, y + row, color)
+        fb_put_pixel(lx, y + h - 1 - row, color)
+        fb_put_pixel(rx, y + h - 1 - row, color)
+        row += 1
+    }
 }
 
 pub fn fb_fill_gradient_v(x int, y int, w int, h int, c_top u32, c_bot u32) {
@@ -219,6 +389,46 @@ pub fn fb_fill_gradient_v(x int, y int, w int, h int, c_top u32, c_bot u32) {
         col := u32((r << 16) | (g << 8) | b)
         fb_fill_rect(x, y + dy, w, 1, col)
         dy += 1
+    }
+}
+
+pub fn fb_fill_round_gradient_v(x int, y int, w int, h int, r int, c_top u32, c_bot u32) {
+    if w <= 0 || h <= 0 { << }
+    $cr := r
+    if cr * 2 > w { cr = w / 2 }
+    if cr * 2 > h { cr = h / 2 }
+    r0 := int((c_top >> u32(16)) & u32(0xFF))
+    g0 := int((c_top >> u32(8)) & u32(0xFF))
+    b0 := int(c_top & u32(0xFF))
+    r1 := int((c_bot >> u32(16)) & u32(0xFF))
+    g1 := int((c_bot >> u32(8)) & u32(0xFF))
+    b1 := int(c_bot & u32(0xFF))
+    limit := cr * cr + cr / 2
+    $row := 0
+    while row < h {
+        rc := r0 + ((r1 - r0) * row) / h
+        gc := g0 + ((g1 - g0) * row) / h
+        bc := b0 + ((b1 - b0) * row) / h
+        col := u32((rc << 16) | (gc << 8) | bc)
+        $inset := 0
+        if cr > 1 {
+            if row < cr {
+                dy := cr - 1 - row
+                $dx := 0
+                while dx < cr - 1 && (dx + 1) * (dx + 1) + dy * dy <= limit { dx += 1 }
+                inset = cr - 1 - dx
+            } else if row >= h - cr {
+                dy := row - (h - cr)
+                $dx := 0
+                while dx < cr - 1 && (dx + 1) * (dx + 1) + dy * dy <= limit { dx += 1 }
+                inset = cr - 1 - dx
+            }
+        }
+        span := w - inset * 2
+        if span > 0 {
+            fb_fill_rect(x + inset, y + row, span, 1, col)
+        }
+        row += 1
     }
 }
 
@@ -274,6 +484,15 @@ pub fn fb_draw_str(x int, y int, s string, fg u32) {
     $i := 0
     while i < s.len {
         fb_draw_char(x + i * 8, y, u8(s[i]), fg, u32(0), true)
+        i += 1
+    }
+}
+
+pub fn fb_draw_str_bold(x int, y int, s string, fg u32) {
+    $i := 0
+    while i < s.len {
+        fb_draw_char(x + i * 8, y, u8(s[i]), fg, u32(0), true)
+        fb_draw_char(x + i * 8 + 1, y, u8(s[i]), fg, u32(0), true)
         i += 1
     }
 }
@@ -348,8 +567,29 @@ pub fn fb_present() {
     unsafe {
         st := fb_state()
         if (*st).ready == 0 { << }
-        (*st).hw_cur_visible = 0
-        mem.memcpy((*st).fb_phys as *raw u8, (*st).back_addr as *raw u8, FB_BYTES)
+        (*st).presenting = 1
+        if (*st).hw_cur_visible != 0 {
+            fb_restore_hw_cursor(st)
+            (*st).hw_cur_visible = 0
+        }
+        fb := (*st).fb_phys
+        bk := (*st).back_addr
+        qwords := FB_BYTES / 8
+        $qi := 0
+        while qi + 4 <= qwords {
+            o := u64(qi * 8)
+            *((fb + o) as *raw u64) = *((bk + o) as *raw u64)
+            *((fb + o + u64(8)) as *raw u64) = *((bk + o + u64(8)) as *raw u64)
+            *((fb + o + u64(16)) as *raw u64) = *((bk + o + u64(16)) as *raw u64)
+            *((fb + o + u64(24)) as *raw u64) = *((bk + o + u64(24)) as *raw u64)
+            qi += 4
+        }
+        while qi < qwords {
+            o := u64(qi * 8)
+            *((fb + o) as *raw u64) = *((bk + o) as *raw u64)
+            qi += 1
+        }
+        (*st).presenting = 0
     }
 }
 
@@ -371,18 +611,118 @@ static hw_cur_fill [22]int = [
     0x0000, 0x0000
 ]
 
+fn fb_cur_mask_at(cx int, cy int) int {
+    if cy < 0 || cy >= 22 || cx < 0 || cx >= 16 {
+        << 0
+    }
+    $shape := 0
+    unsafe { shape = (*fb_state()).cur_shape }
+    if shape == 1 {
+        dy := cy - 8
+        $ady := dy
+        if ady < 0 { ady = 0 - ady }
+        if ady <= 1 && cx >= 2 && cx <= 13 { << 2 }
+        if cx >= 1 && cx <= 4 && ady <= (cx - 1) { << 2 }
+        if cx >= 11 && cx <= 14 && ady <= (14 - cx) { << 2 }
+        if ady <= 2 && cx >= 0 && cx <= 15 {
+            if ady == 2 && cx >= 2 && cx <= 13 { << 1 }
+            if (cx == 0 || cx == 15) && ady <= 1 { << 1 }
+            if cx >= 1 && cx <= 5 && ady == cx { << 1 }
+            if cx >= 10 && cx <= 14 && ady == (15 - cx) { << 1 }
+        }
+        << 0
+    }
+    if shape == 2 {
+        dx := cx - 6
+        $adx := dx
+        if adx < 0 { adx = 0 - adx }
+        if adx <= 1 && cy >= 2 && cy <= 15 { << 2 }
+        if cy >= 1 && cy <= 4 && adx <= (cy - 1) { << 2 }
+        if cy >= 13 && cy <= 16 && adx <= (16 - cy) { << 2 }
+        if adx == 2 && cy >= 2 && cy <= 15 { << 1 }
+        if (cy == 0 || cy == 17) && adx <= 1 { << 1 }
+        if cy >= 1 && cy <= 5 && adx == cy { << 1 }
+        if cy >= 12 && cy <= 16 && adx == (17 - cy) { << 1 }
+        << 0
+    }
+    if shape == 3 {
+        if cx >= 1 && cx <= 13 && cy >= 1 && cy <= 13 {
+            $df := cx - cy
+            if df < 0 { df = 0 - df }
+            if df <= 1 { << 2 }
+            if (cx <= 4 && cy <= 1) || (cy <= 4 && cx <= 1) { << 2 }
+            if (cx >= 10 && cy == 13) || (cy >= 10 && cx == 13) { << 2 }
+            if df == 2 { << 1 }
+        }
+        if (cx <= 5 && cy == 0) || (cy <= 5 && cx == 0) { << 1 }
+        if (cx >= 9 && cx <= 14 && cy == 14) || (cy >= 9 && cy <= 14 && cx == 14) { << 1 }
+        << 0
+    }
+    if shape == 4 {
+        if cy >= 2 && cy <= 16 {
+            if cx == 6 { << 2 }
+            if (cy == 2 || cy == 16) && cx >= 4 && cx <= 8 { << 2 }
+            if (cx == 5 || cx == 7) && cy >= 3 && cy <= 15 { << 1 }
+            if (cy == 1 || cy == 17) && cx >= 4 && cx <= 8 { << 1 }
+        }
+        << 0
+    }
+    bit := 1 << (15 - cx)
+    unsafe {
+        if (int(hw_cur_fill[cy]) & bit) != 0 {
+            << 2
+        }
+        if (int(hw_cur_outline[cy]) & bit) != 0 {
+            << 1
+        }
+    }
+    << 0
+}
+
+pub fn fb_set_cursor_shape(shape int) {
+    $s := shape
+    if s < 0 || s > 4 { s = 0 }
+    unsafe {
+        st := fb_state()
+        if (*st).ready == 0 || (*st).cur_shape == s { << }
+        if (*st).hw_cur_visible != 0 {
+            fb_restore_hw_cursor(st)
+            (*st).cur_shape = s
+            fb_draw_hw_cursor(st, (*st).hw_cur_x, (*st).hw_cur_y)
+        } else {
+            (*st).cur_shape = s
+        }
+    }
+}
+
+fn fb_blend_rgb(dst u32, src_rgb int, alpha int) u32 {
+    if alpha <= 0 { << dst }
+    if alpha >= 256 { << u32(0xFF000000) | u32(src_rgb) }
+    dr := int((dst >> u32(16)) & u32(0xFF))
+    dg := int((dst >> u32(8)) & u32(0xFF))
+    db := int(dst & u32(0xFF))
+    sr := (src_rgb >> 16) & 255
+    sg := (src_rgb >> 8) & 255
+    sb := src_rgb & 255
+    inv := 256 - alpha
+    nr := (sr * alpha + dr * inv) >> 8
+    ng := (sg * alpha + dg * inv) >> 8
+    nb := (sb * alpha + db * inv) >> 8
+    << u32(0xFF000000) | u32((nr << 16) | (ng << 8) | nb)
+}
+
 fn fb_restore_hw_cursor(st *raw FbState) {
     unsafe {
         ox := (*st).hw_cur_x
         oy := (*st).hw_cur_y
         fb := (*st).fb_phys
         bk := (*st).back_addr
-        $dy := 0
-        while dy < 22 {
+        $dy := -1
+        while dy < 25 {
             py := oy + dy
             if py >= 0 && py < FB_HEIGHT {
-                $dx := 0
-                while dx < 16 {
+                $dx := -1
+                while dx < 19 {
                     px := ox + dx
                     if px >= 0 && px < FB_WIDTH {
                         off := u64((py * FB_WIDTH + px) * 4)
@@ -399,24 +739,52 @@ fn fb_restore_hw_cursor(st *raw FbState) {
 fn fb_draw_hw_cursor(st *raw FbState, mx int, my int) {
     unsafe {
         fb := (*st).fb_phys
-        $dy := 0
-        while dy < 22 {
+        bk := (*st).back_addr
+        $dy := -1
+        while dy < 25 {
             py := my + dy
             if py >= 0 && py < FB_HEIGHT {
-                om := int(hw_cur_outline[dy])
-                fm := int(hw_cur_fill[dy])
-                $dx := 0
-                while dx < 16 {
+                $dx := -1
+                while dx < 19 {
                     px := mx + dx
                     if px >= 0 && px < FB_WIDTH {
-                        bit := 1 << (15 - dx)
-                        if (om & bit) != 0 {
-                            off := u64((py * FB_WIDTH + px) * 4)
-                            *((fb + off) as *raw u32) = u32(0xFFFFFFFF)
-                        } else if (fm & bit) != 0 {
-                            off := u64((py * FB_WIDTH + px) * 4)
-                            *((fb + off) as *raw u32) = u32(0xFF0F172A)
+                        off := u64((py * FB_WIDTH + px) * 4)
+                        $px_col := *((bk + off) as *raw u32)
+
+                        // Soft multi-tap macOS pointer drop shadow
+                        $sh := 0
+                        if fb_cur_mask_at(dx - 1, dy - 1) != 0 { sh += 54 }
+                        if fb_cur_mask_at(dx - 1, dy - 2) != 0 { sh += 42 }
+                        if fb_cur_mask_at(dx - 2, dy - 2) != 0 { sh += 28 }
+                        if sh > 0 {
+                            px_col = fb_blend_rgb(px_col, 0x020617, sh)
                         }
+
+                        m := fb_cur_mask_at(dx, dy)
+                        if m == 2 {
+                            px_col = u32(0xFF0B0F19)
+                        } else if m == 1 {
+                            $fn_cnt := 0
+                            if fb_cur_mask_at(dx - 1, dy) == 2 { fn_cnt += 1 }
+                            if fb_cur_mask_at(dx + 1, dy) == 2 { fn_cnt += 1 }
+                            if fb_cur_mask_at(dx, dy - 1) == 2 { fn_cnt += 1 }
+                            if fb_cur_mask_at(dx, dy + 1) == 2 { fn_cnt += 1 }
+                            if fn_cnt >= 3 {
+                                px_col = fb_blend_rgb(u32(0xFFFFFFFF), 0x0B0F19, 64)
+                            } else {
+                                px_col = u32(0xFFFFFFFF)
+                            }
+                        } else {
+                            $on_cnt := 0
+                            if fb_cur_mask_at(dx - 1, dy) != 0 { on_cnt += 1 }
+                            if fb_cur_mask_at(dx + 1, dy) != 0 { on_cnt += 1 }
+                            if fb_cur_mask_at(dx, dy - 1) != 0 { on_cnt += 1 }
+                            if fb_cur_mask_at(dx, dy + 1) != 0 { on_cnt += 1 }
+                            if on_cnt >= 2 {
+                                px_col = fb_blend_rgb(px_col, 0xFFFFFF, 118)
+                            }
+                        }
+                        *((fb + off) as *raw u32) = px_col
                     }
                     dx += 1
                 }
@@ -443,8 +811,22 @@ pub fn fb_sync_hw_cursor(mx int, my int) {
     }
 }
 
-pub fn fb_present_raw(src *raw u8, nbytes int) bool {
-    if src == 0 as *raw u8 || nbytes <= 0 || nbytes > FB_BYTES {
+pub fn fb_irq_sync_cursor(mx int, my int) {
+    unsafe {
+        st := fb_state()
+        if (*st).ready == 0 || (*st).presenting != 0 {
+            <<
+        }
+        cl := cpu_local()
+        if (*cl).ui_smoke_mode != u64(0) {
+            <<
+        }
+        fb_sync_hw_cursor(mx, my)
+    }
+}
+
+pub fn fb_present_at(byte_off int, src *raw u8, nbytes int) bool {
+    if src == 0 as *raw u8 || byte_off < 0 || nbytes <= 0 || byte_off > FB_BYTES || nbytes > FB_BYTES - byte_off {
         << false
     }
     unsafe {
@@ -452,46 +834,102 @@ pub fn fb_present_raw(src *raw u8, nbytes int) bool {
         if (*st).ready == 0 {
             << false
         }
-        bk := usize((*st).back_addr)
-        fb := usize((*st).fb_phys)
+        (*st).presenting = 1
+        bk := usize((*st).back_addr) + usize(byte_off)
+        fb := usize((*st).fb_phys) + usize(byte_off)
         sa := src as usize
-        qwords := nbytes / 8
 
-        // Erase current cursor from back_addr -> fb_phys before diff-copying unchanged areas
-        if (*st).hw_cur_visible != 0 {
+        y0 := byte_off / FB_PITCH
+        y1 := (byte_off + nbytes + FB_PITCH - 1) / FB_PITCH
+        cur_overlap := (*st).hw_cur_visible == 0 || (y1 >= (*st).hw_cur_y - 2 && y0 <= (*st).hw_cur_y + 26)
+
+        if cur_overlap && (*st).hw_cur_visible != 0 {
             fb_restore_hw_cursor(st)
             (*st).hw_cur_visible = 0
         }
 
         // Keep interrupts enabled while diff-copying so PS/2/vmmouse IRQ12 packets never drop
         arch.sti()
-        $qi := 0
-        while qi < qwords {
-            off := usize(qi * 8)
-            v := *((sa + off) as *raw u64)
-            bp := (bk + off) as *raw u64
-            if *bp != v {
-                *bp = v
-                *((fb + off) as *raw u64) = v
+        if (byte_off & 7) == 0 {
+            qwords := nbytes / 8
+            $qi := 0
+            while qi + 4 <= qwords {
+                o0 := usize(qi * 8)
+                v0 := *((sa + o0) as *raw u64)
+                b0 := (bk + o0) as *raw u64
+                if *b0 != v0 {
+                    *b0 = v0
+                    *((fb + o0) as *raw u64) = v0
+                }
+                o1 := o0 + usize(8)
+                v1 := *((sa + o1) as *raw u64)
+                b1 := (bk + o1) as *raw u64
+                if *b1 != v1 {
+                    *b1 = v1
+                    *((fb + o1) as *raw u64) = v1
+                }
+                o2 := o0 + usize(16)
+                v2 := *((sa + o2) as *raw u64)
+                b2 := (bk + o2) as *raw u64
+                if *b2 != v2 {
+                    *b2 = v2
+                    *((fb + o2) as *raw u64) = v2
+                }
+                o3 := o0 + usize(24)
+                v3 := *((sa + o3) as *raw u64)
+                b3 := (bk + o3) as *raw u64
+                if *b3 != v3 {
+                    *b3 = v3
+                    *((fb + o3) as *raw u64) = v3
+                }
+                qi += 4
             }
-            qi += 1
-        }
-        rem_start := qwords * 8
-        $bi := rem_start
-        while bi < nbytes {
-            off := usize(bi)
-            vb := *((sa + off) as *raw u8)
-            bb := (bk + off) as *raw u8
-            if *bb != vb {
-                *bb = vb
-                *((fb + off) as *raw u8) = vb
+            while qi < qwords {
+                off := usize(qi * 8)
+                v := *((sa + off) as *raw u64)
+                bp := (bk + off) as *raw u64
+                if *bp != v {
+                    *bp = v
+                    *((fb + off) as *raw u64) = v
+                }
+                qi += 1
             }
-            bi += 1
+            $bi := qwords * 8
+            while bi < nbytes {
+                off := usize(bi)
+                vb := *((sa + off) as *raw u8)
+                bb := (bk + off) as *raw u8
+                if *bb != vb {
+                    *bb = vb
+                    *((fb + off) as *raw u8) = vb
+                }
+                bi += 1
+            }
+        } else {
+            $bi := 0
+            while bi < nbytes {
+                off := usize(bi)
+                vb := *((sa + off) as *raw u8)
+                bb := (bk + off) as *raw u8
+                if *bb != vb {
+                    *bb = vb
+                    *((fb + off) as *raw u8) = vb
+                }
+                bi += 1
+            }
         }
         arch.cli()
+        (*st).presenting = 0
 
-        (*st).hw_cur_visible = 0
-        fb_sync_hw_cursor(mouse_get_x(), mouse_get_y())
+        mx_now := mouse_get_x()
+        my_now := mouse_get_y()
+        if cur_overlap || mx_now != (*st).hw_cur_x || my_now != (*st).hw_cur_y {
+            fb_sync_hw_cursor(mx_now, my_now)
+        }
     }
     << true
+}
+
+pub fn fb_present_raw(src *raw u8, nbytes int) bool {
+    << fb_present_at(0, src, nbytes)
 }

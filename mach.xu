@@ -1,0 +1,771 @@
+@main
+$freestanding
+
+#core/fmt
+#core/mem
+#core/sync
+
+// XNU Mach trap numbers (SYSCALL_CLASS_MACH = 0x01000000 | trap_idx)
+pub const MACH_TRAP_CLASS = 0x01000000u64
+pub const MACH_TRAP_MASK = 0xFF000000u64
+pub const MACH_TRAP_REPLY_PORT = 0x0100001Au64
+pub const MACH_TRAP_THREAD_SELF = 0x0100001Bu64
+pub const MACH_TRAP_TASK_SELF = 0x0100001Cu64
+pub const MACH_TRAP_HOST_SELF = 0x0100001Du64
+pub const MACH_TRAP_MSG = 0x0100001Fu64
+pub const MACH_TRAP_PORT_ALLOC = 0x01000023u64
+pub const MACH_TRAP_PORT_DEALLOC = 0x01000024u64
+pub const MACH_TRAP_TIMEBASE_INFO = 0x01000059u64
+
+// Mach return codes (kern_return_t / mach_msg_return_t)
+pub const KERN_SUCCESS = 0u64
+pub const KERN_INVALID_ARGUMENT = 4u64
+pub const KERN_INVALID_CAPABILITY = 15u64
+pub const KERN_NO_SPACE = 3u64
+pub const MACH_SEND_INVALID_DEST = 0x10000003u64
+pub const MACH_SEND_INVALID_DATA = 0x10000002u64
+pub const MACH_SEND_NO_BUFFER = 0x1000000Du64
+pub const MACH_RCV_INVALID_NAME = 0x10004002u64
+pub const MACH_RCV_TIMED_OUT = 0x10004003u64
+pub const MACH_RCV_TOO_LARGE = 0x10004004u64
+
+// Mach port rights & disposition bits
+pub const MACH_PORT_NULL = 0
+pub const MACH_PORT_TASK_SELF = 1
+pub const MACH_PORT_THREAD_SELF = 2
+pub const MACH_PORT_HOST_SELF = 3
+
+pub const MACH_PORT_RIGHT_SEND = 1
+pub const MACH_PORT_RIGHT_RECEIVE = 2
+pub const MACH_PORT_RIGHT_SEND_ONCE = 4
+
+pub const MACH_MSG_TYPE_MOVE_SEND = 17
+pub const MACH_MSG_TYPE_MOVE_SEND_ONCE = 18
+pub const MACH_MSG_TYPE_COPY_SEND = 19
+pub const MACH_MSG_TYPE_MAKE_SEND = 20
+pub const MACH_MSG_TYPE_MAKE_SEND_ONCE = 21
+
+pub const MACH_MSGH_BITS_COMPLEX = 0x80000000
+pub const MACH_SEND_MSG = 0x00000001u64
+pub const MACH_RCV_MSG = 0x00000002u64
+
+pub const MACH_MSG_OOL_DESCRIPTOR = 1
+pub const MACH_MSG_PHYSICAL_COPY = 0
+pub const MACH_MSG_VIRTUAL_COPY = 1
+
+// Built-in kernel Mach RPC IDs serviced on MACH_PORT_HOST_SELF (port 3)
+pub const MACH_RPC_HOST_PING = 2000
+pub const MACH_RPC_OOL_COW_ECHO = 2024
+
+const MACH_MAX_PORTS = 32
+const MACH_QUEUE_CAP = 8
+const MACH_INLINE_CAP = 128
+const MACH_ADDR_MASK = 0x000FFFFFFFFFF000u64
+
+@repr("C")
+pub struct MachMsgHeader {
+    pub msgh_bits u32
+    pub msgh_size u32
+    pub msgh_remote_port u32
+    pub msgh_local_port u32
+    pub msgh_voucher_port u32
+    pub msgh_id i32
+}
+
+@repr("C")
+pub struct MachMsgBody {
+    pub msgh_descriptor_count u32
+}
+
+@repr("C")
+pub struct MachMsgOolDescriptor {
+    pub address u64
+    pub size u32
+    pub deallocate u8
+    pub copy u8
+    pub pad0 u8
+    pub descriptor_type u8
+}
+
+static_assert(sizeof(MachMsgHeader) == 24, "MachMsgHeader ABI mismatch")
+static_assert(sizeof(MachMsgBody) == 4, "MachMsgBody ABI mismatch")
+static_assert(sizeof(MachMsgOolDescriptor) == 16, "MachMsgOolDescriptor ABI mismatch")
+
+@repr("C")
+struct MachQueuedMsg {
+    used u8
+    has_ool u8
+    ool_copy_mode u8
+    pad0 u8
+    bits u32
+    reply_port u32
+    msg_id i32
+    inline_len u32
+    ool_size u32
+    ool_pa u64
+    inline_buf [MACH_INLINE_CAP]u8
+}
+
+@repr("C")
+struct MachPort {
+    active u8
+    is_system u8
+    has_receive u8
+    owner_user u8
+    send_refs u16
+    send_once_refs u16
+    q_head u16
+    q_tail u16
+    q_count u16
+    seqno u16
+    queue [MACH_QUEUE_CAP]MachQueuedMsg
+}
+
+static $g_mach_ready int
+static $g_mach_lock sync.IrqSpinlock
+static $g_mach_ports [MACH_MAX_PORTS]MachPort
+static $g_mach_msgs_sent u64
+static $g_mach_msgs_rcvd u64
+static $g_mach_ool_cow_pages u64
+static $g_mach_rpc_calls u64
+
+fn mach_ensure_init() {
+    unsafe {
+        if g_mach_ready != 0 {
+            <<
+        }
+        mem.memset((($&g_mach_ports[0]) as *raw MachPort) as *raw u8, u8(0), sizeof([MACH_MAX_PORTS]MachPort))
+        g_mach_lock = sync.irq_spinlock_new()
+        // Reserve system ports 1 (task_self), 2 (thread_self), 3 (host_self) at indices 0..2
+        $si := 0
+        while si < 3 {
+            g_mach_ports[si].active = u8(1)
+            g_mach_ports[si].is_system = u8(1)
+            g_mach_ports[si].has_receive = u8(1)
+            g_mach_ports[si].send_refs = u16(1)
+            si += 1
+        }
+        g_mach_ready = 1
+    }
+}
+
+fn mach_port_idx(name u32) int {
+    if name == u32(0) || name > u32(MACH_MAX_PORTS) {
+        << -1
+    }
+    << int(name) - 1
+}
+
+fn mach_free_queued_msg(qm *raw MachQueuedMsg) {
+    unsafe {
+        if (*qm).used != u8(0) && (*qm).has_ool != u8(0) && (*qm).ool_pa != u64(0) {
+            pmm_free_frame((*qm).ool_pa)
+            (*qm).ool_pa = u64(0)
+        }
+        (*qm).used = u8(0)
+        (*qm).has_ool = u8(0)
+    }
+}
+
+pub fn mach_port_allocate_kernel(is_user bool) u32 {
+    mach_ensure_init()
+    unsafe {
+        _g := g_mach_lock.acquire()
+        $i := 3
+        while i < MACH_MAX_PORTS {
+            if g_mach_ports[i].active == u8(0) {
+                mem.memset((($&g_mach_ports[i]) as *raw MachPort) as *raw u8, u8(0), sizeof(MachPort))
+                g_mach_ports[i].active = u8(1)
+                g_mach_ports[i].has_receive = u8(1)
+                if is_user {
+                    g_mach_ports[i].owner_user = u8(1)
+                }
+                << u32(i + 1)
+            }
+            i += 1
+        }
+    }
+    << u32(MACH_PORT_NULL)
+}
+
+pub fn mach_port_insert_right_kernel(name u32, right u32) bool {
+    mach_ensure_init()
+    idx := mach_port_idx(name)
+    if idx < 0 {
+        << false
+    }
+    unsafe {
+        _g := g_mach_lock.acquire()
+        if g_mach_ports[idx].active == u8(0) {
+            << false
+        }
+        if (right & u32(MACH_PORT_RIGHT_SEND)) != u32(0) {
+            g_mach_ports[idx].send_refs += u16(1)
+        }
+        if (right & u32(MACH_PORT_RIGHT_SEND_ONCE)) != u32(0) {
+            g_mach_ports[idx].send_once_refs += u16(1)
+        }
+        << true
+    }
+}
+
+pub fn mach_port_destroy_kernel(name u32) bool {
+    mach_ensure_init()
+    idx := mach_port_idx(name)
+    if idx < 3 {
+        << false
+    }
+    unsafe {
+        _g := g_mach_lock.acquire()
+        if g_mach_ports[idx].active == u8(0) {
+            << false
+        }
+        $qi := 0
+        while qi < MACH_QUEUE_CAP {
+            mach_free_queued_msg(($&g_mach_ports[idx].queue[qi]) as *raw MachQueuedMsg)
+            qi += 1
+        }
+        mem.memset((($&g_mach_ports[idx]) as *raw MachPort) as *raw u8, u8(0), sizeof(MachPort))
+    }
+    << true
+}
+
+pub fn mach_cleanup_user_ports() {
+    mach_ensure_init()
+    unsafe {
+        _g := g_mach_lock.acquire()
+        $i := 3
+        while i < MACH_MAX_PORTS {
+            if g_mach_ports[i].active != u8(0) && g_mach_ports[i].owner_user != u8(0) {
+                $qi := 0
+                while qi < MACH_QUEUE_CAP {
+                    mach_free_queued_msg(($&g_mach_ports[i].queue[qi]) as *raw MachQueuedMsg)
+                    qi += 1
+                }
+                mem.memset((($&g_mach_ports[i]) as *raw MachPort) as *raw u8, u8(0), sizeof(MachPort))
+            }
+            i += 1
+        }
+    }
+}
+
+fn mach_enqueue_locked(dst_idx int, bits u32, reply_port u32, msg_id i32, payload *raw u8, payload_len u32, has_ool bool, ool_pa u64, ool_sz u32, copy_mode u8) u64 {
+    unsafe {
+        if g_mach_ports[dst_idx].active == u8(0) || g_mach_ports[dst_idx].has_receive == u8(0) {
+            << MACH_SEND_INVALID_DEST
+        }
+        if int(g_mach_ports[dst_idx].q_count) >= MACH_QUEUE_CAP {
+            << MACH_SEND_NO_BUFFER
+        }
+        slot := int(g_mach_ports[dst_idx].q_tail) % MACH_QUEUE_CAP
+        qm := ($&g_mach_ports[dst_idx].queue[slot]) as *raw MachQueuedMsg
+        mem.memset(qm as *raw u8, u8(0), sizeof(MachQueuedMsg))
+        (*qm).used = u8(1)
+        (*qm).bits = bits
+        (*qm).reply_port = reply_port
+        (*qm).msg_id = msg_id
+        $plen := payload_len
+        if plen > u32(MACH_INLINE_CAP) {
+            plen = u32(MACH_INLINE_CAP)
+        }
+        (*qm).inline_len = plen
+        if plen > u32(0) && (payload as usize) != usize(0) {
+            mem.memcpy(($&g_mach_ports[dst_idx].queue[slot].inline_buf[0]) as *raw u8, payload, int(plen))
+        }
+        if has_ool {
+            (*qm).has_ool = u8(1)
+            (*qm).ool_copy_mode = copy_mode
+            (*qm).ool_pa = ool_pa
+            (*qm).ool_size = ool_sz
+        }
+        g_mach_ports[dst_idx].q_tail = u16((slot + 1) % MACH_QUEUE_CAP)
+        g_mach_ports[dst_idx].q_count += u16(1)
+        g_mach_ports[dst_idx].seqno += u16(1)
+        g_mach_msgs_sent += u64(1)
+        << KERN_SUCCESS
+    }
+}
+
+fn mach_check_and_consume_send_locked(dst_idx int, remote_disp u32) bool {
+    unsafe {
+        if g_mach_ports[dst_idx].active == u8(0) {
+            << false
+        }
+        if g_mach_ports[dst_idx].is_system != u8(0) {
+            << true
+        }
+        if remote_disp == u32(MACH_MSG_TYPE_MOVE_SEND_ONCE) {
+            if g_mach_ports[dst_idx].send_once_refs == u16(0) {
+                << false
+            }
+            g_mach_ports[dst_idx].send_once_refs -= u16(1)
+            << true
+        }
+        if remote_disp == u32(MACH_MSG_TYPE_MOVE_SEND) {
+            if g_mach_ports[dst_idx].send_refs == u16(0) {
+                << false
+            }
+            g_mach_ports[dst_idx].send_refs -= u16(1)
+            << true
+        }
+        if remote_disp == u32(MACH_MSG_TYPE_COPY_SEND) {
+            << g_mach_ports[dst_idx].send_refs > u16(0)
+        }
+        if remote_disp == u32(MACH_MSG_TYPE_MAKE_SEND) || remote_disp == u32(MACH_MSG_TYPE_MAKE_SEND_ONCE) {
+            << g_mach_ports[dst_idx].has_receive != u8(0)
+        }
+        << g_mach_ports[dst_idx].send_refs > u16(0) || g_mach_ports[dst_idx].send_once_refs > u16(0) || g_mach_ports[dst_idx].has_receive != u8(0)
+    }
+}
+
+fn mach_grant_reply_right_locked(reply_port u32, local_disp u32) {
+    if reply_port == u32(MACH_PORT_NULL) {
+        <<
+    }
+    ridx := mach_port_idx(reply_port)
+    if ridx < 0 {
+        <<
+    }
+    unsafe {
+        if g_mach_ports[ridx].active == u8(0) {
+            <<
+        }
+        if local_disp == u32(MACH_MSG_TYPE_MAKE_SEND_ONCE) {
+            g_mach_ports[ridx].send_once_refs += u16(1)
+        } else if local_disp == u32(MACH_MSG_TYPE_MAKE_SEND) {
+            g_mach_ports[ridx].send_refs += u16(1)
+        }
+    }
+}
+
+pub fn mach_trap_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
+    mach_ensure_init()
+    if nr == MACH_TRAP_TASK_SELF {
+        << u64(MACH_PORT_TASK_SELF)
+    }
+    if nr == MACH_TRAP_THREAD_SELF {
+        << u64(MACH_PORT_THREAD_SELF)
+    }
+    if nr == MACH_TRAP_HOST_SELF {
+        << u64(MACH_PORT_HOST_SELF)
+    }
+    if nr == MACH_TRAP_REPLY_PORT || nr == MACH_TRAP_PORT_ALLOC {
+        p := mach_port_allocate_kernel(true)
+        << u64(p)
+    }
+    if nr == MACH_TRAP_PORT_DEALLOC {
+        // mach_port_deallocate_trap(task, name)
+        _ := a0
+        if mach_port_destroy_kernel(u32(a1)) {
+            << KERN_SUCCESS
+        }
+        << KERN_INVALID_CAPABILITY
+    }
+    if nr == MACH_TRAP_TIMEBASE_INFO {
+        // mach_timebase_info_trap(info_va): numer=1, denom=1 (nanoseconds)
+        $tb := [2]u32{}
+        tb[0] = u32(1)
+        tb[1] = u32(1)
+        unsafe {
+            if !user_export_copy_to_user(a0, ($&tb[0]) as *raw u8, usize(8)) {
+                << KERN_INVALID_ARGUMENT
+            }
+        }
+        << KERN_SUCCESS
+    }
+    if nr == MACH_TRAP_MSG {
+        << mach_msg_trap_impl(a0, a1, u32(a2), u32(a3), u32(a4))
+    }
+    << KERN_INVALID_ARGUMENT
+}
+
+fn mach_msg_trap_impl(msg_va u64, option u64, send_size u32, rcv_size u32, rcv_name u32) u64 {
+    if (option & (MACH_SEND_MSG | MACH_RCV_MSG)) == u64(0) {
+        << KERN_INVALID_ARGUMENT
+    }
+    if (option & MACH_SEND_MSG) != u64(0) {
+        if send_size < u32(24) || send_size > u32(24 + MACH_INLINE_CAP) {
+            << MACH_SEND_INVALID_DATA
+        }
+        $kmsg := [160]u8{}
+        unsafe {
+            kp := ($&kmsg[0]) as *raw u8
+            if !user_export_copy_from_user(kp, msg_va, usize(send_size)) {
+                << MACH_SEND_INVALID_DATA
+            }
+            hdr := kp as *raw MachMsgHeader
+            dst_port := (*hdr).msgh_remote_port
+            reply_port := (*hdr).msgh_local_port
+            bits := (*hdr).msgh_bits
+            msg_id := (*hdr).msgh_id
+            remote_disp := bits & u32(0x1F)
+            local_disp := (bits >> u32(8)) & u32(0x1F)
+
+            dst_idx := mach_port_idx(dst_port)
+            if dst_idx < 0 {
+                << MACH_SEND_INVALID_DEST
+            }
+
+            $has_ool := false
+            $ool_pa := u64(0)
+            $ool_sz := u32(0)
+            $copy_mode := u8(0)
+
+            if (bits & u32(MACH_MSGH_BITS_COMPLEX)) != u32(0) {
+                if send_size < u32(44) {
+                    << MACH_SEND_INVALID_DATA
+                }
+                body := ((kp as usize) + usize(24)) as *raw MachMsgBody
+                if (*body).msgh_descriptor_count != u32(1) {
+                    << MACH_SEND_INVALID_DATA
+                }
+                desc := ((kp as usize) + usize(28)) as *raw MachMsgOolDescriptor
+                if (*desc).descriptor_type != u8(MACH_MSG_OOL_DESCRIPTOR) || (*desc).size != u32(4096) {
+                    << MACH_SEND_INVALID_DATA
+                }
+                src_va := (*desc).address
+                if (src_va & u64(0xFFF)) != u64(0) {
+                    << MACH_SEND_INVALID_DATA
+                }
+                cl := cpu_local()
+                pml4 := (*cl).active_user_pml4
+                if pml4 == u64(0) {
+                    << MACH_SEND_INVALID_DATA
+                }
+                if vmm_translate(pml4, src_va) == u64(0) {
+                    _ := user_handle_demand_pf(src_va, u64(0))
+                }
+                src_pa := vmm_translate(pml4, src_va) & MACH_ADDR_MASK
+                if src_pa == u64(0) {
+                    << MACH_SEND_INVALID_DATA
+                }
+                copy_mode = (*desc).copy
+                if copy_mode == u8(MACH_MSG_VIRTUAL_COPY) {
+                    if pmm_ref_inc(src_pa) == u16(0) {
+                        << KERN_NO_SPACE
+                    }
+                    cow_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) | VMM_PAGE_COW | vmm_nx_bit()
+                    if !vmm_protect_page(pml4, src_va, cow_flags) {
+                        pmm_free_frame(src_pa)
+                        << KERN_NO_SPACE
+                    }
+                    ool_pa = src_pa
+                    ool_sz = u32(4096)
+                    has_ool = true
+                    g_mach_ool_cow_pages += u64(1)
+                } else {
+                    dup_pa := pmm_alloc_frame()
+                    if dup_pa == u64(0) {
+                        << KERN_NO_SPACE
+                    }
+                    mem.memcpy(dup_pa as *raw u8, src_pa as *raw u8, 4096)
+                    ool_pa = dup_pa
+                    ool_sz = u32(4096)
+                    has_ool = true
+                }
+            }
+
+            payload_ptr := ((kp as usize) + usize(24)) as *raw u8
+            payload_len := send_size - u32(24)
+            $boot_lookup_port := u32(0)
+            if dst_port == u32(MACH_PORT_HOST_SELF) && msg_id == i32(MACH_RPC_BOOTSTRAP_LOOKUP) && payload_len > u32(0) {
+                boot_lookup_port = launchd_bootstrap_lookup(payload_ptr, int(payload_len), true)
+            }
+
+            $send_rc := KERN_SUCCESS
+            if true {
+                _g := g_mach_lock.acquire()
+                if !mach_check_and_consume_send_locked(dst_idx, remote_disp) {
+                    send_rc = MACH_SEND_INVALID_DEST
+                } else {
+                    mach_grant_reply_right_locked(reply_port, local_disp)
+                    // Built-in synchronous XNU host_self RPC responder (port 3)
+                    if dst_port == u32(MACH_PORT_HOST_SELF) && reply_port != u32(MACH_PORT_NULL) {
+                        ridx := mach_port_idx(reply_port)
+                        if ridx < 0 {
+                            send_rc = MACH_SEND_INVALID_DEST
+                        } else if msg_id == i32(MACH_RPC_HOST_PING) {
+                            $rep_buf := [16]u8{}
+                            *(($&rep_buf[0]) as *raw u64) = 0x584E555F4D414348u64 // "XNU_MACH"
+                            *((($&rep_buf[8]) as *raw u64)) = commpage_tsc_khz()
+                            if g_mach_ports[ridx].send_once_refs > u16(0) {
+                                g_mach_ports[ridx].send_once_refs -= u16(1)
+                            }
+                            send_rc = mach_enqueue_locked(ridx, u32(0), u32(MACH_PORT_NULL), msg_id + i32(100), ($&rep_buf[0]) as *raw u8, u32(16), false, u64(0), u32(0), u8(0))
+                            g_mach_rpc_calls += u64(1)
+                        } else if msg_id == i32(MACH_RPC_BOOTSTRAP_LOOKUP) {
+                            $rep_b := [8]u8{}
+                            *(($&rep_b[0]) as *raw u32) = boot_lookup_port
+                            *(($&rep_b[4]) as *raw u32) = u32(launchd_service_count())
+                            if g_mach_ports[ridx].send_once_refs > u16(0) {
+                                g_mach_ports[ridx].send_once_refs -= u16(1)
+                            }
+                            send_rc = mach_enqueue_locked(ridx, u32(0), u32(MACH_PORT_NULL), msg_id + i32(100), ($&rep_b[0]) as *raw u8, u32(8), false, u64(0), u32(0), u8(0))
+                            g_mach_rpc_calls += u64(1)
+                        } else if msg_id == i32(MACH_RPC_OOL_COW_ECHO) && has_ool {
+                            if g_mach_ports[ridx].send_once_refs > u16(0) {
+                                g_mach_ports[ridx].send_once_refs -= u16(1)
+                            }
+                            send_rc = mach_enqueue_locked(ridx, u32(MACH_MSGH_BITS_COMPLEX), u32(MACH_PORT_NULL), msg_id + i32(100), payload_ptr, payload_len, true, ool_pa, ool_sz, copy_mode)
+                            if send_rc == KERN_SUCCESS {
+                                has_ool = false // ownership transferred to reply queue
+                                g_mach_rpc_calls += u64(1)
+                            }
+                        } else {
+                            send_rc = mach_enqueue_locked(dst_idx, bits, reply_port, msg_id, payload_ptr, payload_len, has_ool, ool_pa, ool_sz, copy_mode)
+                            if send_rc == KERN_SUCCESS {
+                                has_ool = false
+                            }
+                        }
+                    } else {
+                        send_rc = mach_enqueue_locked(dst_idx, bits, reply_port, msg_id, payload_ptr, payload_len, has_ool, ool_pa, ool_sz, copy_mode)
+                        if send_rc == KERN_SUCCESS {
+                            has_ool = false
+                        }
+                    }
+                }
+            }
+            if send_rc != KERN_SUCCESS {
+                if has_ool && ool_pa != u64(0) {
+                    pmm_free_frame(ool_pa)
+                }
+                << send_rc
+            }
+        }
+    }
+
+    if (option & MACH_RCV_MSG) != u64(0) {
+        if rcv_size < u32(24) {
+            << MACH_RCV_TOO_LARGE
+        }
+        ridx := mach_port_idx(rcv_name)
+        if ridx < 0 {
+            << MACH_RCV_INVALID_NAME
+        }
+        $dq := MachQueuedMsg{
+            used: u8(0), has_ool: u8(0), ool_copy_mode: u8(0), pad0: u8(0),
+            bits: u32(0), reply_port: u32(0), msg_id: i32(0), inline_len: u32(0),
+            ool_size: u32(0), ool_pa: u64(0), inline_buf: [128]u8{}
+        }
+        $rcv_err := KERN_SUCCESS
+        unsafe {
+            if true {
+                _g := g_mach_lock.acquire()
+                if g_mach_ports[ridx].active == u8(0) || g_mach_ports[ridx].has_receive == u8(0) {
+                    rcv_err = MACH_RCV_INVALID_NAME
+                } else if g_mach_ports[ridx].q_count == u16(0) {
+                    rcv_err = MACH_RCV_TIMED_OUT
+                } else {
+                    total_sz := u32(24) + g_mach_ports[ridx].queue[int(g_mach_ports[ridx].q_head)].inline_len
+                    if total_sz > rcv_size {
+                        rcv_err = MACH_RCV_TOO_LARGE
+                    } else {
+                        h := int(g_mach_ports[ridx].q_head)
+                        dq = g_mach_ports[ridx].queue[h]
+                        g_mach_ports[ridx].queue[h].used = u8(0)
+                        g_mach_ports[ridx].queue[h].has_ool = u8(0)
+                        g_mach_ports[ridx].queue[h].ool_pa = u64(0)
+                        g_mach_ports[ridx].q_head = u16((h + 1) % MACH_QUEUE_CAP)
+                        g_mach_ports[ridx].q_count -= u16(1)
+                        g_mach_msgs_rcvd += u64(1)
+                    }
+                }
+            }
+            if rcv_err != KERN_SUCCESS {
+                << rcv_err
+            }
+
+            $out_buf := [160]u8{}
+            op := ($&out_buf[0]) as *raw u8
+            mem.memset(op, u8(0), 160)
+            out_hdr := op as *raw MachMsgHeader
+            $out_bits := u32(0)
+            if dq.has_ool != u8(0) {
+                out_bits = u32(MACH_MSGH_BITS_COMPLEX)
+            }
+            (*out_hdr).msgh_bits = out_bits
+            (*out_hdr).msgh_size = u32(24) + dq.inline_len
+            (*out_hdr).msgh_remote_port = dq.reply_port
+            (*out_hdr).msgh_local_port = rcv_name
+            (*out_hdr).msgh_voucher_port = u32(0)
+            (*out_hdr).msgh_id = dq.msg_id
+
+            if dq.inline_len > u32(0) {
+                mem.memcpy(((op as usize) + usize(24)) as *raw u8, (&dq.inline_buf[0]) as *raw u8, int(dq.inline_len))
+            }
+
+            $mapped_rx_va := u64(0)
+            if dq.has_ool != u8(0) && dq.ool_pa != u64(0) {
+                cl := cpu_local()
+                pml4 := (*cl).active_user_pml4
+                rx_va := user_export_mmap_anon(u64(4096))
+                if pml4 == u64(0) || rx_va >= 0xFFFFFFFFFFFFF000u64 {
+                    pmm_free_frame(dq.ool_pa)
+                    << KERN_NO_SPACE
+                }
+                $pte_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) | vmm_nx_bit()
+                if dq.ool_copy_mode == u8(MACH_MSG_VIRTUAL_COPY) {
+                    pte_flags = pte_flags | VMM_PAGE_COW
+                } else {
+                    pte_flags = pte_flags | u64(VMM_PAGE_WRITABLE)
+                }
+                if !vmm_map_page(pml4, rx_va, dq.ool_pa, pte_flags) {
+                    pmm_free_frame(dq.ool_pa)
+                    << KERN_NO_SPACE
+                }
+                mapped_rx_va = rx_va
+                if dq.inline_len >= u32(20) {
+                    out_desc := ((op as usize) + usize(28)) as *raw MachMsgOolDescriptor
+                    (*out_desc).address = rx_va
+                    (*out_desc).size = dq.ool_size
+                    (*out_desc).copy = dq.ool_copy_mode
+                    (*out_desc).descriptor_type = u8(MACH_MSG_OOL_DESCRIPTOR)
+                }
+            }
+
+            total_out := usize(u32(24) + dq.inline_len)
+            if !user_export_copy_to_user(msg_va, op, total_out) {
+                if mapped_rx_va != u64(0) {
+                    cl := cpu_local()
+                    vmm_unmap_and_free_range((*cl).active_user_pml4, mapped_rx_va, u64(4096))
+                }
+                << KERN_INVALID_ARGUMENT
+            }
+        }
+    }
+    << KERN_SUCCESS
+}
+
+pub fn mach_format_proc(buf *raw u8, cap int) int {
+    mach_ensure_init()
+    unsafe {
+        $active_ports := 0
+        $i := 0
+        while i < MACH_MAX_PORTS {
+            if g_mach_ports[i].active != u8(0) {
+                active_ports += 1
+            }
+            i += 1
+        }
+        $fb := fmt.fmt_buf_new(buf, usize(cap))
+        fb.write_str("kernel=XNU-Hybrid-24.0.0")
+        fb.write_str(" mach_ports=")
+        fb.write_u64(u64(active_ports))
+        fb.write_str(" mach_sent=")
+        fb.write_u64(g_mach_msgs_sent)
+        fb.write_str(" mach_rcvd=")
+        fb.write_u64(g_mach_msgs_rcvd)
+        fb.write_str(" ool_cow_pages=")
+        fb.write_u64(g_mach_ool_cow_pages)
+        fb.write_str(" mach_rpcs=")
+        fb.write_u64(g_mach_rpc_calls)
+        fb.write_str(" kqueue_evts=")
+        fb.write_u64(kqueue_total_events())
+        fb.write_str(" gcd_blocks=")
+        fb.write_u64(gcd_total_completed())
+        fb.write_str(" apfs_snaps=")
+        fb.write_u64(apfs_snapshot_count())
+        fb.write_str(" wkdm_pages=")
+        fb.write_u64(vm_compressor_pages())
+        fb.write_str(" wkdm_saved=")
+        fb.write_u64(vm_compressor_saved_bytes())
+        fb.write_str(" cs_pages=")
+        fb.write_u64(cs_pages_verified())
+        fb.write_str(" sbx_denials=")
+        fb.write_u64(sandbox_denials_total())
+        fb.write_str(" launchd_svcs=")
+        fb.write_u64(u64(launchd_service_count()))
+        fb.write_str(" notify_posts=")
+        fb.write_u64(notify_total_posts())
+        fb.write_str(" tsc_khz=")
+        fb.write_u64(commpage_tsc_khz())
+        fb.write_byte(u8(10))
+        << int(fb.len)
+    }
+}
+
+pub fn mach_self_test() bool {
+    mach_ensure_init()
+    free_before := pmm_free_frames()
+
+    // 1. Kernel capability-rights unit test: RECEIVE + SEND + SEND_ONCE consumption
+    srv := mach_port_allocate_kernel(false)
+    rep := mach_port_allocate_kernel(false)
+    if srv < u32(4) || rep < u32(4) || srv == rep {
+        if srv >= u32(4) { _ := mach_port_destroy_kernel(srv) }
+        if rep >= u32(4) { _ := mach_port_destroy_kernel(rep) }
+        << false
+    }
+
+    $ok := true
+    if !mach_port_insert_right_kernel(srv, u32(MACH_PORT_RIGHT_SEND)) {
+        ok = false
+    }
+    if !mach_port_insert_right_kernel(rep, u32(MACH_PORT_RIGHT_SEND_ONCE)) {
+        ok = false
+    }
+
+    unsafe {
+        sidx := mach_port_idx(srv)
+        ridx := mach_port_idx(rep)
+        $pl := [8]u8{}
+        *(($&pl[0]) as *raw u64) = 0xCAFEBABE11223344u64
+
+        if true {
+            _g := g_mach_lock.acquire()
+            // Send request to srv using COPY_SEND, and reply to rep consuming SEND_ONCE
+            if !mach_check_and_consume_send_locked(sidx, u32(MACH_MSG_TYPE_COPY_SEND)) {
+                ok = false
+            }
+            if mach_enqueue_locked(sidx, u32(0), rep, i32(77), ($&pl[0]) as *raw u8, u32(8), false, u64(0), u32(0), u8(0)) != KERN_SUCCESS {
+                ok = false
+            }
+            // First consume of SEND_ONCE on rep must succeed; second must fail!
+            if !mach_check_and_consume_send_locked(ridx, u32(MACH_MSG_TYPE_MOVE_SEND_ONCE)) {
+                ok = false
+            }
+            if mach_check_and_consume_send_locked(ridx, u32(MACH_MSG_TYPE_MOVE_SEND_ONCE)) {
+                ok = false
+            }
+        }
+    }
+
+    if !mach_port_destroy_kernel(srv) { ok = false }
+    if !mach_port_destroy_kernel(rep) { ok = false }
+
+    // 2. Full Ring 3 Mach trap + 4 KiB Zero-Copy OOL CoW Descriptor + #PF CoW split test
+    $cow_before := u64(0)
+    $ool_before := u64(0)
+    unsafe {
+        cow_before = (*vmm_state()).cow_faults
+        ool_before = g_mach_ool_cow_pages
+    }
+    if !user_darwin_xnu_self_test() {
+        ok = false
+    }
+    $cow_after := u64(0)
+    $ool_after := u64(0)
+    unsafe {
+        cow_after = (*vmm_state()).cow_faults
+        ool_after = g_mach_ool_cow_pages
+    }
+    if ool_after <= ool_before || cow_after <= cow_before {
+        ok = false
+    }
+
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+
+    if ok {
+        unsafe {
+            $buf := [128]u8{}
+            $fb := fmt.fmt_buf_new(($&buf[0]) as *raw u8, usize(128))
+            fb.write_str("[MACH] ports=R/S/SO rpc=OK ool_cow_4k=")
+            fb.write_u64(ool_after)
+            fb.write_str(" cow_split=OK reclaim=OK\n")
+            serial_put_buf(fb.buf, int(fb.len))
+        }
+    }
+    << ok
+}

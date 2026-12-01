@@ -1,0 +1,419 @@
+@main
+$freestanding
+
+#core/fmt
+#core/mem
+
+// Apple Code Signing magic constants (big-endian wire values from <kern/cs_blobs.h>)
+pub const CS_MAGIC_REQUIREMENT = 0xFADE0C00
+pub const CS_MAGIC_CODEDIRECTORY = 0xFADE0C02
+pub const CS_MAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
+pub const CS_MAGIC_ENTITLEMENTS = 0xFADE7171
+
+pub const CSSLOT_CODEDIRECTORY = 0
+pub const CSSLOT_ENTITLEMENTS = 5
+
+// Code Signing runtime enforcement flags (<sys/codesign.h>)
+pub const CS_VALID = 0x00000001
+pub const CS_ADHOC = 0x00000002
+pub const CS_HARD = 0x00000100
+pub const CS_KILL = 0x00000200
+pub const CS_RESTRICT = 0x00000800
+pub const CS_ENFORCEMENT = 0x00001000
+pub const CS_RUNTIME = 0x00010000
+pub const CS_LINKER_SIGNED = 0x00020000
+pub const CS_KILLED = 0x01000000
+
+pub const CS_OPS_STATUS = 0
+pub const CS_OPS_ENTITLEMENTS_BLOB = 7
+pub const CS_HASHTYPE_SHA256 = 2
+
+static sha256_k [64]u32 = [
+    0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5,
+    0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+    0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3,
+    0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+    0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC,
+    0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+    0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7,
+    0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+    0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13,
+    0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+    0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3,
+    0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+    0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5,
+    0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+    0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208,
+    0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2
+]
+
+static $g_cs_active_flags u32 = 0x00031303
+static $g_cs_pages_verified u64
+static $g_cs_violations u64
+static $g_cs_blobs_parsed u64
+
+fn cs_rotr32(x u32, n u32) u32 {
+    << (x >> n) | (x << (u32(32) - n))
+}
+
+fn cs_read_be32(p *raw u8, off int) u32 {
+    unsafe {
+        b0 := u32(*(((p as usize) + usize(off)) as *raw u8))
+        b1 := u32(*(((p as usize) + usize(off + 1)) as *raw u8))
+        b2 := u32(*(((p as usize) + usize(off + 2)) as *raw u8))
+        b3 := u32(*(((p as usize) + usize(off + 3)) as *raw u8))
+        << (b0 << u32(24)) | (b1 << u32(16)) | (b2 << u32(8)) | b3
+    }
+}
+
+fn cs_write_be32(p *raw u8, off int, v u32) {
+    unsafe {
+        *(((p as usize) + usize(off)) as *raw u8) = u8((v >> u32(24)) & u32(0xFF))
+        *(((p as usize) + usize(off + 1)) as *raw u8) = u8((v >> u32(16)) & u32(0xFF))
+        *(((p as usize) + usize(off + 2)) as *raw u8) = u8((v >> u32(8)) & u32(0xFF))
+        *(((p as usize) + usize(off + 3)) as *raw u8) = u8(v & u32(0xFF))
+    }
+}
+
+fn cs_sha256_block(state *raw u32, blk *raw u8) {
+    $w := [64]u32{}
+    unsafe {
+        $i := 0
+        while i < 16 {
+            w[i] = cs_read_be32(blk, i * 4)
+            i += 1
+        }
+        while i < 64 {
+            x15 := w[i - 15]
+            s0 := cs_rotr32(x15, u32(7)) ^ cs_rotr32(x15, u32(18)) ^ (x15 >> u32(3))
+            x2 := w[i - 2]
+            s1 := cs_rotr32(x2, u32(17)) ^ cs_rotr32(x2, u32(19)) ^ (x2 >> u32(10))
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+            i += 1
+        }
+
+        $a := *(((state as usize) + usize(0)) as *raw u32)
+        $b := *(((state as usize) + usize(4)) as *raw u32)
+        $c := *(((state as usize) + usize(8)) as *raw u32)
+        $d := *(((state as usize) + usize(12)) as *raw u32)
+        $e := *(((state as usize) + usize(16)) as *raw u32)
+        $f := *(((state as usize) + usize(20)) as *raw u32)
+        $g := *(((state as usize) + usize(24)) as *raw u32)
+        $h := *(((state as usize) + usize(28)) as *raw u32)
+
+        $r := 0
+        while r < 64 {
+            ep1 := cs_rotr32(e, u32(6)) ^ cs_rotr32(e, u32(11)) ^ cs_rotr32(e, u32(25))
+            ch := (e & f) ^ ((e ^ u32(0xFFFFFFFF)) & g)
+            t1 := h + ep1 + ch + sha256_k[r] + w[r]
+            ep0 := cs_rotr32(a, u32(2)) ^ cs_rotr32(a, u32(13)) ^ cs_rotr32(a, u32(22))
+            maj := (a & b) ^ (a & c) ^ (b & c)
+            t2 := ep0 + maj
+
+            h = g
+            g = f
+            f = e
+            e = d + t1
+            d = c
+            c = b
+            b = a
+            a = t1 + t2
+            r += 1
+        }
+
+        *(((state as usize) + usize(0)) as *raw u32) = *(((state as usize) + usize(0)) as *raw u32) + a
+        *(((state as usize) + usize(4)) as *raw u32) = *(((state as usize) + usize(4)) as *raw u32) + b
+        *(((state as usize) + usize(8)) as *raw u32) = *(((state as usize) + usize(8)) as *raw u32) + c
+        *(((state as usize) + usize(12)) as *raw u32) = *(((state as usize) + usize(12)) as *raw u32) + d
+        *(((state as usize) + usize(16)) as *raw u32) = *(((state as usize) + usize(16)) as *raw u32) + e
+        *(((state as usize) + usize(20)) as *raw u32) = *(((state as usize) + usize(20)) as *raw u32) + f
+        *(((state as usize) + usize(24)) as *raw u32) = *(((state as usize) + usize(24)) as *raw u32) + g
+        *(((state as usize) + usize(28)) as *raw u32) = *(((state as usize) + usize(28)) as *raw u32) + h
+    }
+}
+
+/// Computes FIPS 180-4 SHA-256 digest (`32` bytes) for `data[0..len)` (bounded up to 64 KiB).
+pub fn cs_sha256(data *raw u8, len int, out32 *raw u8) {
+    $st := [8]u32{
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+    }
+    $pad := [128]u8{}
+    unsafe {
+        sp := ($&st[0]) as *raw u32
+        pad_p := ($&pad[0]) as *raw u8
+        $off := 0
+        $blocks := 0
+        while off + 64 <= len && blocks < 1024 {
+            cs_sha256_block(sp, ((data as usize) + usize(off)) as *raw u8)
+            off += 64
+            blocks += 1
+        }
+        rem := len - off
+        mem.memset(pad_p, u8(0), 128)
+        $ri := 0
+        while ri < rem && ri < 64 {
+            pad[ri] = *(((data as usize) + usize(off + ri)) as *raw u8)
+            ri += 1
+        }
+        pad[rem] = u8(0x80)
+        bit_len := u64(len) * u64(8)
+        $total_pad := 64
+        if rem >= 56 {
+            total_pad = 128
+        }
+        cs_write_be32(pad_p, total_pad - 8, u32((bit_len >> u64(32)) & u64(0xFFFFFFFF)))
+        cs_write_be32(pad_p, total_pad - 4, u32(bit_len & u64(0xFFFFFFFF)))
+        cs_sha256_block(sp, pad_p)
+        if total_pad == 128 {
+            cs_sha256_block(sp, ((pad_p as usize) + usize(64)) as *raw u8)
+        }
+        for hi in 0:8 {
+            cs_write_be32(out32, hi * 4, st[hi])
+        }
+    }
+}
+
+pub fn cs_pages_verified() u64 {
+    unsafe { << g_cs_pages_verified }
+}
+
+pub fn cs_violations_total() u64 {
+    unsafe { << g_cs_violations }
+}
+
+/// Handles Darwin `SYS_csops` (`0x020000A9`): `CS_OPS_STATUS` returns active hardened runtime flags.
+pub fn cs_syscall_csops(pid u64, ops u32, useraddr u64, usersize u64) u64 {
+    _ := pid
+    if ops == u32(CS_OPS_STATUS) {
+        if usersize < u64(4) || !user_range_ok(useraddr, u64(4), u64(64)) {
+            << 0xFFFFFFFFFFFFFFEAu64
+        }
+        $fl := u32(0)
+        unsafe {
+            fl = g_cs_active_flags
+            if !user_copy_to_user(useraddr, ($&fl) as *raw u8, usize(4)) {
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
+        }
+        << u64(0)
+    }
+    << 0xFFFFFFFFFFFFFFEAu64
+}
+
+/// Builds an embedded Apple `CS_SuperBlob` (`CodeDirectory` + `Entitlements`) in `blob_buf` for `npages` 4K pages.
+pub fn cs_build_superblob(pages_base *raw u8, npages int, flags u32, blob_buf *raw u8, cap int) int {
+    if npages <= 0 || npages > 8 || cap < 512 {
+        << -1
+    }
+    ent_xml := "<?xml version=\"1.0\"?><plist><dict><key>com.apple.security.cs.allow-jit</key><false/><key>com.apple.security.app-sandbox</key><true/></dict></plist>"
+    ident := "com.xuos.darwin.xnu"
+
+    sb_hdr_len := 28
+    cd_ident_off := 44
+    cd_hash_off := cd_ident_off + ident.len + 1
+    cd_len := cd_hash_off + npages * 32
+    ent_off := sb_hdr_len + cd_len
+    ent_blob_len := 8 + ent_xml.len
+    total_len := ent_off + ent_blob_len
+    if total_len > cap {
+        << -1
+    }
+
+    unsafe {
+        mem.memset(blob_buf, u8(0), total_len)
+        cs_write_be32(blob_buf, 0, u32(CS_MAGIC_EMBEDDED_SIGNATURE))
+        cs_write_be32(blob_buf, 4, u32(total_len))
+        cs_write_be32(blob_buf, 8, u32(2))
+        cs_write_be32(blob_buf, 12, u32(CSSLOT_CODEDIRECTORY))
+        cs_write_be32(blob_buf, 16, u32(sb_hdr_len))
+        cs_write_be32(blob_buf, 20, u32(CSSLOT_ENTITLEMENTS))
+        cs_write_be32(blob_buf, 24, u32(ent_off))
+
+        cd := ((blob_buf as usize) + usize(sb_hdr_len)) as *raw u8
+        cs_write_be32(cd, 0, u32(CS_MAGIC_CODEDIRECTORY))
+        cs_write_be32(cd, 4, u32(cd_len))
+        cs_write_be32(cd, 8, u32(0x20400))
+        cs_write_be32(cd, 12, flags)
+        cs_write_be32(cd, 16, u32(cd_hash_off))
+        cs_write_be32(cd, 20, u32(cd_ident_off))
+        cs_write_be32(cd, 24, u32(0))
+        cs_write_be32(cd, 28, u32(npages))
+        cs_write_be32(cd, 32, u32(npages * 4096))
+        *(((cd as usize) + usize(36)) as *raw u8) = u8(32)
+        *(((cd as usize) + usize(37)) as *raw u8) = u8(CS_HASHTYPE_SHA256)
+        *(((cd as usize) + usize(39)) as *raw u8) = u8(12)
+
+        for ii in 0:ident.len {
+            *(((cd as usize) + usize(cd_ident_off + ii)) as *raw u8) = u8(ident[ii] & 255)
+        }
+        $pi := 0
+        while pi < npages {
+            pg_ptr := ((pages_base as usize) + usize(pi * 4096)) as *raw u8
+            slot_ptr := ((cd as usize) + usize(cd_hash_off + pi * 32)) as *raw u8
+            cs_sha256(pg_ptr, 4096, slot_ptr)
+            pi += 1
+        }
+
+        eb := ((blob_buf as usize) + usize(ent_off)) as *raw u8
+        cs_write_be32(eb, 0, u32(CS_MAGIC_ENTITLEMENTS))
+        cs_write_be32(eb, 4, u32(ent_blob_len))
+        for ei in 0:ent_xml.len {
+            *(((eb as usize) + usize(8 + ei)) as *raw u8) = u8(ent_xml[ei] & 255)
+        }
+        g_cs_blobs_parsed += u64(1)
+    }
+    << total_len
+}
+
+/// Validates a 4 KiB executable page `page_idx` against its SHA-256 slot inside an Apple `CS_SuperBlob`.
+pub fn cs_validate_page(blob_buf *raw u8, blob_len int, page_idx int, page_ptr *raw u8, out_flags *raw u32) bool {
+    if blob_len < 72 || page_idx < 0 {
+        << false
+    }
+    if cs_read_be32(blob_buf, 0) != u32(CS_MAGIC_EMBEDDED_SIGNATURE) {
+        << false
+    }
+    count := int(cs_read_be32(blob_buf, 8))
+    if count <= 0 || count > 16 {
+        << false
+    }
+    $cd_off := -1
+    $i := 0
+    while i < count {
+        idx_off := 12 + i * 8
+        if idx_off + 8 > blob_len { << false }
+        slot_type := cs_read_be32(blob_buf, idx_off)
+        slot_off := int(cs_read_be32(blob_buf, idx_off + 4))
+        if slot_type == u32(CSSLOT_CODEDIRECTORY) {
+            cd_off = slot_off
+        }
+        i += 1
+    }
+    if cd_off < 0 || cd_off + 44 > blob_len {
+        << false
+    }
+    unsafe {
+        cd := ((blob_buf as usize) + usize(cd_off)) as *raw u8
+        if cs_read_be32(cd, 0) != u32(CS_MAGIC_CODEDIRECTORY) {
+            << false
+        }
+        flags := cs_read_be32(cd, 12)
+        hash_off := int(cs_read_be32(cd, 16))
+        nslots := int(cs_read_be32(cd, 28))
+        hash_sz := int(*(((cd as usize) + usize(36)) as *raw u8))
+        hash_tp := int(*(((cd as usize) + usize(37)) as *raw u8))
+        if hash_sz != 32 || hash_tp != CS_HASHTYPE_SHA256 || page_idx >= nslots {
+            << false
+        }
+        slot_pos := cd_off + hash_off + page_idx * 32
+        if slot_pos + 32 > blob_len {
+            << false
+        }
+
+        $actual := [32]u8{}
+        cs_sha256(page_ptr, 4096, ($&actual[0]) as *raw u8)
+        expected := ((blob_buf as usize) + usize(slot_pos)) as *raw u8
+        $match_ok := true
+        for bi in 0:32 {
+            if actual[bi] != *(((expected as usize) + usize(bi)) as *raw u8) {
+                match_ok = false
+            }
+        }
+        if match_ok {
+            g_cs_pages_verified += u64(1)
+            if (out_flags as usize) != usize(0) {
+                *out_flags = flags | u32(CS_VALID)
+            }
+            << true
+        }
+        g_cs_violations += u64(1)
+        if (out_flags as usize) != usize(0) {
+            $kill_f := flags & (u32(CS_VALID) ^ u32(0xFFFFFFFF))
+            if (flags & u32(CS_KILL)) != u32(0) {
+                kill_f = kill_f | u32(CS_KILLED)
+            }
+            *out_flags = kill_f
+        }
+    }
+    << false
+}
+
+pub fn codesign_self_test() bool {
+    free_before := pmm_free_frames()
+
+    // 1. Verify FIPS 180-4 SHA-256 test vector ("abc" -> ba7816bf 8f01cfea ... f20015ad)
+    $abc := [3]u8{u8(97), u8(98), u8(99)}
+    $dig := [32]u8{}
+    unsafe {
+        cs_sha256(($&abc[0]) as *raw u8, 3, ($&dig[0]) as *raw u8)
+    }
+    if dig[0] != u8(0xBA) || dig[1] != u8(0x78) || dig[2] != u8(0x16) || dig[3] != u8(0xBF) ||
+       dig[28] != u8(0xF2) || dig[29] != u8(0x00) || dig[30] != u8(0x15) || dig[31] != u8(0xAD) {
+        << false
+    }
+
+    // 2. Allocate 2 contiguous 4 KiB code pages + 1 4 KiB SuperBlob scratch page
+    code_pa := pmm_alloc_contiguous(2)
+    blob_pa := pmm_alloc_frame()
+    if code_pa == u64(0) || blob_pa == u64(0) {
+        if code_pa != u64(0) { pmm_free_contiguous(code_pa, 2) }
+        if blob_pa != u64(0) { pmm_free_frame(blob_pa) }
+        << false
+    }
+
+    $ok := true
+    $blen := 0
+    $out_fl := u32(0)
+    unsafe {
+        $i := 0
+        while i < 8192 {
+            *((code_pa + u64(i)) as *raw u8) = u8(((i * 37) + 0x5A) & 255)
+            i += 1
+        }
+        flags := u32(CS_ADHOC | CS_HARD | CS_KILL | CS_RUNTIME | CS_ENFORCEMENT)
+        blen = cs_build_superblob(code_pa as *raw u8, 2, flags, blob_pa as *raw u8, 4096)
+        if blen <= 160 {
+            ok = false
+        }
+
+        if !cs_validate_page(blob_pa as *raw u8, blen, 0, code_pa as *raw u8, ($&out_fl) as *raw u32) {
+            ok = false
+        }
+        if (out_fl & u32(CS_VALID)) == u32(0) || (out_fl & u32(CS_HARD)) == u32(0) {
+            ok = false
+        }
+        if !cs_validate_page(blob_pa as *raw u8, blen, 1, (code_pa + u64(4096)) as *raw u8, ($&out_fl) as *raw u32) {
+            ok = false
+        }
+
+        // Flip 1 bit in executable page 1 -> CS_HARD|CS_KILL must immediately invalidate & mark CS_KILLED!
+        *((code_pa + u64(4096 + 511)) as *raw u8) = *((code_pa + u64(4096 + 511)) as *raw u8) ^ u8(0x01)
+        if cs_validate_page(blob_pa as *raw u8, blen, 1, (code_pa + u64(4096)) as *raw u8, ($&out_fl) as *raw u32) {
+            ok = false
+        }
+        if (out_fl & u32(CS_KILLED)) == u32(0) || (out_fl & u32(CS_VALID)) != u32(0) {
+            ok = false
+        }
+    }
+
+    pmm_free_frame(blob_pa)
+    pmm_free_contiguous(code_pa, 2)
+
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+
+    if ok {
+        oslog_record(0, "com.apple.securityd", "CodeDirectory SHA-256 2x4K & CS_HARD|CS_KILL verified")
+        unsafe {
+            $buf := [128]u8{}
+            $fb := fmt.fmt_buf_new(($&buf[0]) as *raw u8, usize(128))
+            fb.write_str("[CODESIGN] magic=0xfade0cc0/0xfade0c02 sha256=NIST_OK pages=2 cs_hard_kill=OK blob=")
+            fb.write_u64(u64(blen))
+            fb.write_str("B OK\n")
+            serial_put_buf(fb.buf, int(fb.len))
+        }
+    }
+    << ok
+}

@@ -1,0 +1,272 @@
+@main
+$freestanding
+
+#core/fmt
+#core/mem
+
+// Apple Seatbelt / TrustedBSD MAC Framework (<security/mac_policy.h>, SYS___mac_syscall = 381)
+pub const SBX_PROFILE_NONE = 0
+pub const SBX_PROFILE_NO_INTERNET = 1
+pub const SBX_PROFILE_NO_WRITE_EXCEPT_TMP = 2
+pub const SBX_PROFILE_PURE_COMPUTATION = 3
+
+pub const SBX_OP_FILE_READ = 1
+pub const SBX_OP_FILE_WRITE = 2
+pub const SBX_OP_NET_OUTBOUND = 3
+pub const SBX_OP_MACH_LOOKUP = 4
+pub const SBX_OP_SYSCTL_READ = 5
+
+pub const MAC_SYSCALL_CMD_INIT_PROFILE = 0
+pub const MAC_SYSCALL_CMD_CHECK_OP = 1
+pub const MAC_SYSCALL_CMD_RESET = 2
+
+const SBX_MAX_RULES = 16
+
+@repr("C")
+struct SbxRule {
+    active u8
+    allow u8
+    op u8
+    prefix_len u8
+    prefix [28]u8
+}
+
+static $g_sbx_profile int
+static $g_sbx_rule_count int
+static $g_sbx_rules [SBX_MAX_RULES]SbxRule
+static $g_sbx_allows u64
+static $g_sbx_denials u64
+
+fn sbx_cstr_prefix_match(target *raw u8, target_len int, pref *raw u8, plen int) bool {
+    if plen == 0 {
+        << true
+    }
+    if target_len < plen {
+        << false
+    }
+    unsafe {
+        $i := 0
+        while i < plen {
+            if *(((target as usize) + usize(i)) as *raw u8) != *(((pref as usize) + usize(i)) as *raw u8) {
+                << false
+            }
+            i += 1
+        }
+    }
+    << true
+}
+
+fn sbx_add_rule(allow bool, op int, pref string) {
+    unsafe {
+        if g_sbx_rule_count >= SBX_MAX_RULES {
+            <<
+        }
+        idx := g_sbx_rule_count
+        g_sbx_rules[idx].active = u8(1)
+        if allow { g_sbx_rules[idx].allow = u8(1) } else { g_sbx_rules[idx].allow = u8(0) }
+        g_sbx_rules[idx].op = u8(op)
+        $plen := pref.len
+        if plen > 27 { plen = 27 }
+        g_sbx_rules[idx].prefix_len = u8(plen)
+        mem.memset(($&g_sbx_rules[idx].prefix[0]) as *raw u8, u8(0), 28)
+        for i in 0:plen {
+            g_sbx_rules[idx].prefix[i] = u8(pref[i] & 255)
+        }
+        g_sbx_rule_count += 1
+    }
+}
+
+pub fn sandbox_reset_process() {
+    unsafe {
+        g_sbx_profile = SBX_PROFILE_NONE
+        g_sbx_rule_count = 0
+        mem.memset(($&g_sbx_rules[0]) as *raw u8, u8(0), sizeof([SBX_MAX_RULES]SbxRule))
+    }
+}
+
+/// Compiles an Apple Seatbelt profile (`kSBXProfile*`) into ordered MAC enforcement rules (last matching rule wins).
+pub fn sandbox_apply_profile(profile_id int) bool {
+    sandbox_reset_process()
+    if profile_id == SBX_PROFILE_NONE {
+        << true
+    }
+    unsafe {
+        g_sbx_profile = profile_id
+    }
+    if profile_id == SBX_PROFILE_NO_INTERNET {
+        sbx_add_rule(true, 0, "")
+        sbx_add_rule(false, SBX_OP_NET_OUTBOUND, "")
+        << true
+    }
+    if profile_id == SBX_PROFILE_NO_WRITE_EXCEPT_TMP {
+        // (version 1) (allow default) (deny file-write*) (allow file-write* (subpath "/tmp/"))
+        // (deny mach-lookup (global-name "com.apple.private"))
+        sbx_add_rule(true, 0, "")
+        sbx_add_rule(false, SBX_OP_FILE_WRITE, "")
+        sbx_add_rule(true, SBX_OP_FILE_WRITE, "/tmp/")
+        sbx_add_rule(false, SBX_OP_MACH_LOOKUP, "com.apple.private")
+        << true
+    }
+    if profile_id == SBX_PROFILE_PURE_COMPUTATION {
+        // Deny everything except sysctl read & /dev/null
+        sbx_add_rule(false, 0, "")
+        sbx_add_rule(true, SBX_OP_SYSCTL_READ, "hw.")
+        << true
+    }
+    sandbox_reset_process()
+    << false
+}
+
+/// Evaluates the active TrustedBSD MAC / Seatbelt policy on `(op, target[0..target_len))`.
+pub fn sandbox_check_op(op int, target *raw u8, target_len int) bool {
+    unsafe {
+        if g_sbx_profile == SBX_PROFILE_NONE || g_sbx_rule_count == 0 {
+            << true
+        }
+        $decision := false
+        $i := 0
+        while i < g_sbx_rule_count {
+            if g_sbx_rules[i].active != u8(0) {
+                rop := int(g_sbx_rules[i].op)
+                if rop == 0 || rop == op {
+                    plen := int(g_sbx_rules[i].prefix_len)
+                    pp := ($&g_sbx_rules[i].prefix[0]) as *raw u8
+                    if sbx_cstr_prefix_match(target, target_len, pp, plen) {
+                        decision = g_sbx_rules[i].allow != u8(0)
+                    }
+                }
+            }
+            i += 1
+        }
+        if decision {
+            g_sbx_allows += u64(1)
+        } else {
+            g_sbx_denials += u64(1)
+        }
+        << decision
+    }
+}
+
+pub fn sandbox_denials_total() u64 {
+    unsafe { << g_sbx_denials }
+}
+
+pub fn sandbox_allows_total() u64 {
+    unsafe { << g_sbx_allows }
+}
+
+/// Handles Darwin `SYS___mac_syscall` (`381` -> `0x0200017D`):
+/// `call == 0`: `sandbox_init(profile_id)` (`arg = profile_id`)
+/// `call == 1`: `sandbox_check(op, target_cstr_va)` -> returns `0` if allowed, `-1` (`-EPERM`) if denied!
+/// `call == 2`: reset active sandbox (for test cleanup).
+pub fn sandbox_mac_syscall(policy_ptr u64, call u64, arg0 u64, arg1 u64) u64 {
+    _ := policy_ptr
+    if call == u64(MAC_SYSCALL_CMD_INIT_PROFILE) {
+        if sandbox_apply_profile(int(arg0)) {
+            << u64(0)
+        }
+        << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
+    }
+    if call == u64(MAC_SYSCALL_CMD_RESET) {
+        sandbox_reset_process()
+        << u64(0)
+    }
+    if call == u64(MAC_SYSCALL_CMD_CHECK_OP) {
+        $tbuf := [64]u8{}
+        $tlen := 0
+        if arg1 != u64(0) {
+            if !user_range_ok(arg1, u64(1), u64(64)) {
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
+            unsafe {
+                $k := 0
+                while k < 63 {
+                    $ch := u8(0)
+                    if !user_copy_from_user(($&ch) as *raw u8, arg1 + u64(k), usize(1)) {
+                        <-
+                    }
+                    if ch == u8(0) {
+                        <-
+                    }
+                    tbuf[k] = ch
+                    tlen += 1
+                    k += 1
+                }
+            }
+        }
+        $allowed := false
+        unsafe {
+            allowed = sandbox_check_op(int(arg0), ($&tbuf[0]) as *raw u8, tlen)
+        }
+        if allowed {
+            << u64(0)
+        }
+        << 0xFFFFFFFFFFFFFFFFu64 // -EPERM (-1)
+    }
+    << 0xFFFFFFFFFFFFFFEAu64
+}
+
+fn sbx_check_str(op int, s string) bool {
+    $b := [64]u8{}
+    $n := s.len
+    if n > 63 { n = 63 }
+    for i in 0:n {
+        b[i] = u8(s[i] & 255)
+    }
+    unsafe {
+        << sandbox_check_op(op, ($&b[0]) as *raw u8, n)
+    }
+}
+
+pub fn sandbox_self_test() bool {
+    free_before := pmm_free_frames()
+    den_before := sandbox_denials_total()
+    $ok := true
+
+    // 1. Test kSBXProfileNoWriteExceptTemporary:
+    //    - Read /etc/motd -> ALLOW
+    //    - Write /tmp/scratch.txt -> ALLOW
+    //    - Write /etc/motd -> DENY (-EPERM)
+    //    - Mach lookup com.apple.WindowServer -> ALLOW
+    //    - Mach lookup com.apple.private.tcc -> DENY
+    if !sandbox_apply_profile(SBX_PROFILE_NO_WRITE_EXCEPT_TMP) {
+        ok = false
+    }
+    if !sbx_check_str(SBX_OP_FILE_READ, "/etc/motd") { ok = false }
+    if !sbx_check_str(SBX_OP_FILE_WRITE, "/tmp/scratch.txt") { ok = false }
+    if sbx_check_str(SBX_OP_FILE_WRITE, "/etc/motd") { ok = false }
+    if !sbx_check_str(SBX_OP_MACH_LOOKUP, "com.apple.WindowServer") { ok = false }
+    if sbx_check_str(SBX_OP_MACH_LOOKUP, "com.apple.private.tcc") { ok = false }
+
+    // 2. Test kSBXProfilePureComputation:
+    //    - Denies file read, file write, and outbound network; allows hw.pagesize sysctl read
+    if !sandbox_apply_profile(SBX_PROFILE_PURE_COMPUTATION) {
+        ok = false
+    }
+    if sbx_check_str(SBX_OP_FILE_READ, "/etc/motd") { ok = false }
+    if sbx_check_str(SBX_OP_NET_OUTBOUND, "10.0.2.2:80") { ok = false }
+    if !sbx_check_str(SBX_OP_SYSCTL_READ, "hw.pagesize") { ok = false }
+
+    sandbox_reset_process()
+
+    den_after := sandbox_denials_total()
+    if den_after < den_before + u64(4) {
+        ok = false
+    }
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+
+    if ok {
+        oslog_record(0, "com.apple.sandbox", "Seatbelt MAC profiles enforced (4 unauthorized ops denied)")
+        unsafe {
+            $buf := [128]u8{}
+            $fb := fmt.fmt_buf_new(($&buf[0]) as *raw u8, usize(128))
+            fb.write_str("[SANDBOX] policy=Seatbelt profiles=3 tmp_w=ALLOW sys_w=EPERM pure_comp=OK denials=")
+            fb.write_u64(den_after)
+            fb.write_str(" OK\n")
+            serial_put_buf(fb.buf, int(fb.len))
+        }
+    }
+    << ok
+}

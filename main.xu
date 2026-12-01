@@ -74,7 +74,7 @@ fn main() int {
     }
 
     idt_init()
-    serial_puts("[BOOT] IDT (48 vectors), PIC 8259A, PIT 100 Hz initialized.\n")
+    serial_puts("[BOOT] IDT (48 vectors), PIC 8259A, PIT 1000 Hz initialized.\n")
 
     pmm_init()
     serial_puts("[BOOT] PMM bitmap frame allocator initialized (")
@@ -97,6 +97,8 @@ fn main() int {
 
     user_init()
     serial_puts("[BOOT] GDT/TSS (64-bit) & SYSCALL/SYSRET MSRs configured.\n")
+    commpage_init()
+    serial_puts("[BOOT] XNU 64-bit CommPage & Darwin hybrid layer ready.\n")
 
     if fb_init() {
         input_init()
@@ -130,6 +132,11 @@ fn main() int {
     } else {
         serial_puts("[BOOT] VirtIO-Net PCI device not attached.\n")
     }
+
+    iokit_init()
+    oslog_init()
+    launchd_init()
+    notify_init()
 
     sched_init()
     if coop_switch_self_test() {

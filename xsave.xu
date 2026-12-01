@@ -1,0 +1,153 @@
+@main
+$freestanding
+
+#core/arch
+#core/mem
+
+const XSAVE_FEATURE_X87_SSE_AVX = 0x7u64
+const XSAVE_HDR_OFF = 512
+const XSAVE_YMM_HI_OFF = 576
+
+extern "C" {
+    fn os_xgetbv(idx u32) u64
+    fn os_xsetbv(idx u32, val u64)
+    fn os_xsave64(buf *raw u8, mask u64)
+    fn os_xrstor64(buf *raw u8, mask u64)
+}
+
+@align(64)
+static $g_xsave_orig [1024]u8
+
+@align(64)
+static $g_xsave_mod [1024]u8
+
+@align(64)
+static $g_xsave_out [1024]u8
+
+/// Read XCR0 via XGETBV(0) on the calling CPU core.
+pub fn xsave_read_xcr0() u64 {
+    unsafe {
+        << os_xgetbv(u32(0))
+    }
+}
+
+/// Verify hardware CR4.OSXSAVE, XCR0[x87|SSE|AVX], 832B XSAVE/XRSTOR YMM_Hi128 state, and AP AVX state.
+pub fn xsave_self_test() bool {
+    $cp1 := arch.CpuidResult{eax: u32(0), ebx: u32(0), ecx: u32(0), edx: u32(0)}
+    $cp7 := arch.CpuidResult{eax: u32(0), ebx: u32(0), ecx: u32(0), edx: u32(0)}
+    $cpd0 := arch.CpuidResult{eax: u32(0), ebx: u32(0), ecx: u32(0), edx: u32(0)}
+    $cpd2 := arch.CpuidResult{eax: u32(0), ebx: u32(0), ecx: u32(0), edx: u32(0)}
+
+    unsafe {
+        arch.cpuid(u32(1), u32(0), (&cp1) as *raw arch.CpuidResult)
+        // ECX bit 26 = XSAVE, bit 27 = OSXSAVE, bit 28 = AVX
+        if (cp1.ecx & u32(0x1C000000)) != u32(0x1C000000) {
+            serial_puts("[XSAVE-AVX] FAIL: CPUID.1:ECX missing XSAVE/OSXSAVE/AVX\n")
+            << false
+        }
+
+        if (arch.read_cr4() & u64(arch.CR4_OSXSAVE)) == u64(0) {
+            serial_puts("[XSAVE-AVX] FAIL: CR4.OSXSAVE not enabled on BSP\n")
+            << false
+        }
+
+        arch.cpuid(u32(7), u32(0), (&cp7) as *raw arch.CpuidResult)
+        // EBX bit 5 = AVX2
+        if (cp7.ebx & u32(1 << 5)) == u32(0) {
+            serial_puts("[XSAVE-AVX] FAIL: CPUID.7:EBX missing AVX2\n")
+            << false
+        }
+
+        arch.cpuid(u32(0xD), u32(0), (&cpd0) as *raw arch.CpuidResult)
+        arch.cpuid(u32(0xD), u32(2), (&cpd2) as *raw arch.CpuidResult)
+        area_bytes := int(cpd0.ebx)
+        ymm_size := int(cpd2.eax)
+        ymm_off := int(cpd2.ebx)
+        if (cpd0.eax & u32(0x7)) != u32(0x7) || area_bytes < 832 || area_bytes > 1024 {
+            serial_puts("[XSAVE-AVX] FAIL: invalid CPUID(0xD,0) area_bytes=")
+            serial_put_dec(area_bytes)
+            serial_puts("\n")
+            << false
+        }
+        if ymm_size != 256 || ymm_off != XSAVE_YMM_HI_OFF {
+            serial_puts("[XSAVE-AVX] FAIL: unexpected YMM_Hi128 layout\n")
+            << false
+        }
+
+        xcr0 := os_xgetbv(u32(0))
+        if (xcr0 & XSAVE_FEATURE_X87_SSE_AVX) != XSAVE_FEATURE_X87_SSE_AVX {
+            serial_puts("[XSAVE-AVX] FAIL: BSP XCR0 missing x87|SSE|AVX\n")
+            << false
+        }
+
+        // Verify AP core also has CR4.OSXSAVE=1 and XCR0[x87|SSE|AVX]=0x7
+        if !smp_ensure_online() {
+            serial_puts("[XSAVE-AVX] FAIL: AP not online\n")
+            << false
+        }
+        $ap_cr4 := u64(0)
+        $ap_xcr0 := u64(0)
+        if !smp_probe_ap_xsave(($&ap_cr4) as *raw u64, ($&ap_xcr0) as *raw u64) {
+            serial_puts("[XSAVE-AVX] FAIL: AP XSAVE probe timeout\n")
+            << false
+        }
+        if (ap_cr4 & u64(arch.CR4_OSXSAVE)) == u64(0) || (ap_xcr0 & XSAVE_FEATURE_X87_SSE_AVX) != XSAVE_FEATURE_X87_SSE_AVX {
+            serial_puts("[XSAVE-AVX] FAIL: AP OSXSAVE/XCR0 mismatch\n")
+            << false
+        }
+
+        // Perform IRQ-safe XSAVE64 -> mutate YMM0_Hi128 & YMM7_Hi128 -> XRSTOR64 -> XSAVE64 -> restore
+        orig_p := ($&g_xsave_orig[0]) as *raw u8
+        mod_p := ($&g_xsave_mod[0]) as *raw u8
+        out_p := ($&g_xsave_out[0]) as *raw u8
+        mem.memset(orig_p, u8(0), 1024)
+        mem.memset(mod_p, u8(0), 1024)
+        mem.memset(out_p, u8(0), 1024)
+
+        irq_flags := arch.irq_save()
+        os_xsave64(orig_p, XSAVE_FEATURE_X87_SSE_AVX)
+        mem.memcpy(mod_p, orig_p, 1024)
+
+        // Populate upper 128-bit lanes of YMM0 and YMM7 in XSAVE YMM_Hi128 component (offset 576)
+        ymm0_hi := ((mod_p as usize) + usize(XSAVE_YMM_HI_OFF)) as *raw u64
+        ymm7_hi := ((mod_p as usize) + usize(XSAVE_YMM_HI_OFF + 7 * 16)) as *raw u64
+        *ymm0_hi = 0xCAFEBABE11223344u64
+        *(((ymm0_hi as usize) + usize(8)) as *raw u64) = 0x55667788DEADBEEFu64
+        *ymm7_hi = 0xA55AF00D99887766u64
+        *(((ymm7_hi as usize) + usize(8)) as *raw u64) = 0x13572468ACE0BDF1u64
+
+        // Mark xstate_bv[2:0] = 0x7 in the 64-byte XSAVE header (offset 512)
+        hdr_bv := ((mod_p as usize) + usize(XSAVE_HDR_OFF)) as *raw u64
+        *hdr_bv = (*hdr_bv) | XSAVE_FEATURE_X87_SSE_AVX
+
+        os_xrstor64(mod_p, XSAVE_FEATURE_X87_SSE_AVX)
+        os_xsave64(out_p, XSAVE_FEATURE_X87_SSE_AVX)
+        os_xrstor64(orig_p, XSAVE_FEATURE_X87_SSE_AVX)
+        arch.irq_restore(irq_flags)
+
+        out_bv := *(((out_p as usize) + usize(XSAVE_HDR_OFF)) as *raw u64)
+        out_y0_lo := *(((out_p as usize) + usize(XSAVE_YMM_HI_OFF)) as *raw u64)
+        out_y0_hi := *(((out_p as usize) + usize(XSAVE_YMM_HI_OFF + 8)) as *raw u64)
+        out_y7_lo := *(((out_p as usize) + usize(XSAVE_YMM_HI_OFF + 7 * 16)) as *raw u64)
+        out_y7_hi := *(((out_p as usize) + usize(XSAVE_YMM_HI_OFF + 7 * 16 + 8)) as *raw u64)
+
+        if (out_bv & u64(0x4)) == u64(0) {
+            serial_puts("[XSAVE-AVX] FAIL: XSAVE xstate_bv AVX bit not set\n")
+            << false
+        }
+        if out_y0_lo != 0xCAFEBABE11223344u64 || out_y0_hi != 0x55667788DEADBEEFu64 ||
+           out_y7_lo != 0xA55AF00D99887766u64 || out_y7_hi != 0x13572468ACE0BDF1u64 {
+            serial_puts("[XSAVE-AVX] FAIL: 256-bit YMM_Hi128 round-trip mismatch\n")
+            << false
+        }
+
+        serial_puts("[XSAVE-AVX] cr4_osxsave=1 xcr0=")
+        serial_put_hex(xcr0 & u64(0xFF))
+        serial_puts(" area=")
+        serial_put_dec(area_bytes)
+        serial_puts("B ymm_hi128=OK ap_xcr0=")
+        serial_put_hex(ap_xcr0 & u64(0xFF))
+        serial_puts(" OK\n")
+    }
+    << true
+}

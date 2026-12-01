@@ -18,6 +18,7 @@ const XHCI_DEFAULT_MMIO_SPAN = 65536
 const XHCI_CAP_CAPLENGTH = 0x00
 const XHCI_CAP_HCIVERSION = 0x02
 const XHCI_CAP_HCSPARAMS1 = 0x04
+const XHCI_CAP_HCCPARAMS1 = 0x10
 const XHCI_CAP_DBOFF = 0x14
 const XHCI_CAP_RTSOFF = 0x18
 
@@ -42,12 +43,23 @@ const XHCI_STS_CNR = 0x00000800
 
 const XHCI_TRB_CYCLE = 0x00000001
 const XHCI_TRB_TC = 0x00000002
+const XHCI_TRB_IOC = 0x00000020
+const XHCI_TRB_IDT = 0x00000040
+const XHCI_TRB_DIR_IN = 0x00010000
+const XHCI_TRB_TRT_IN = 0x00030000
+
+const XHCI_TRB_TYPE_SETUP = 2
+const XHCI_TRB_TYPE_DATA = 3
+const XHCI_TRB_TYPE_STATUS = 4
 const XHCI_TRB_TYPE_LINK = 6
 const XHCI_TRB_TYPE_ENABLE_SLOT = 9
+const XHCI_TRB_TYPE_ADDR_DEV = 11
 const XHCI_TRB_TYPE_NOOP = 23
+const XHCI_TRB_TYPE_XFER_EVT = 32
 const XHCI_TRB_TYPE_CMD_COMP = 33
 const XHCI_TRB_TYPE_PORT_CHG = 34
 const XHCI_CC_SUCCESS = 1
+const XHCI_CC_SHORT_PKT = 13
 
 @align(4096)
 static $xhci_dcbaa [4096]u8
@@ -61,14 +73,29 @@ static $xhci_evt_ring [4096]u8
 @align(4096)
 static $xhci_erst [4096]u8
 
+@align(4096)
+static $xhci_in_ctx [4096]u8
+
+@align(4096)
+static $xhci_dev_ctx [4096]u8
+
+@align(4096)
+static $xhci_ep0_ring [4096]u8
+
+@align(4096)
+static $xhci_data_buf [4096]u8
+
 @repr("C")
 struct XhciRings {
     pub cmd_ring_pa u64
     pub evt_ring_pa u64
+    pub ep0_ring_pa u64
     pub cmd_idx u32
     pub cmd_pcs u32
     pub evt_idx u32
     pub evt_ccs u32
+    pub ep0_idx u32
+    pub ep0_pcs u32
 }
 
 /// Read a 32-bit MMIO register at `base + off`.
@@ -193,7 +220,7 @@ fn xhci_reset_controller(op_base u64) bool {
 }
 
 /// Enqueue a 16-byte command TRB on the Command Ring and return its physical address.
-fn xhci_enqueue_cmd(rings *raw XhciRings, dw0 u32, dw1 u32, dw2 u32, trb_type u32) u64 {
+fn xhci_enqueue_cmd_full(rings *raw XhciRings, dw0 u32, dw1 u32, dw2 u32, trb_type u32, slot_id u32) u64 {
     unsafe {
         if (*rings).cmd_idx >= u32(XHCI_RING_SIZE - 1) {
             link_pa := (*rings).cmd_ring_pa + u64((*rings).cmd_idx) * u64(XHCI_TRB_SIZE)
@@ -212,22 +239,31 @@ fn xhci_enqueue_cmd(rings *raw XhciRings, dw0 u32, dw1 u32, dw2 u32, trb_type u3
         volatile_write(usize(trb_pa + u64(4)) as *raw u32, dw1)
         volatile_write(usize(trb_pa + u64(8)) as *raw u32, dw2)
         arch.wmb()
-        ctrl := ((trb_type & u32(0x3F)) << u32(10)) | (*rings).cmd_pcs
+        ctrl := ((slot_id & u32(0xFF)) << u32(24)) | ((trb_type & u32(0x3F)) << u32(10)) | (*rings).cmd_pcs
         volatile_write(usize(trb_pa + u64(12)) as *raw u32, ctrl)
         (*rings).cmd_idx += u32(1)
         << trb_pa
     }
 }
 
-/// Submit a command TRB, ring Doorbell 0, drain port events, and wait for Command Completion.
-fn xhci_submit_cmd_and_wait(
+/// Submit a command TRB with 64-bit parameter and slot ID, ring Doorbell 0, and wait for completion.
+fn xhci_submit_cmd_param(
     rings *raw XhciRings,
     db_base u64,
     ir0 u64,
     trb_type u32,
+    param u64,
+    in_slot u32,
     out_slot *raw u32
 ) bool {
-    trb_pa := xhci_enqueue_cmd(rings, u32(0), u32(0), u32(0), trb_type)
+    trb_pa := xhci_enqueue_cmd_full(
+        rings,
+        u32(param & u64(0xFFFFFFFF)),
+        u32(param >> u64(32)),
+        u32(0),
+        trb_type,
+        in_slot
+    )
     arch.wmb()
     xhci_write32(db_base, u64(0), u32(0))
 
@@ -261,10 +297,10 @@ fn xhci_submit_cmd_and_wait(
                     ->
                 }
                 if evt_type == u32(XHCI_TRB_TYPE_CMD_COMP) {
-                    param := u64(dw0) | (u64(dw1) << u64(32))
+                    ev_param := u64(dw0) | (u64(dw1) << u64(32))
                     cc := (dw2 >> u32(24)) & u32(0xFF)
                     slot_id := (dw3_full >> u32(24)) & u32(0xFF)
-                    if param == trb_pa {
+                    if ev_param == trb_pa {
                         if (out_slot as usize) != usize(0) {
                             *out_slot = slot_id
                         }
@@ -279,25 +315,153 @@ fn xhci_submit_cmd_and_wait(
     << false
 }
 
-/// Probe and initialize the PCIe xHCI controller, verify NOOP/ENABLE_SLOT, and scan root ports.
-pub fn xhci_self_test() bool {
+fn xhci_submit_cmd_and_wait(
+    rings *raw XhciRings,
+    db_base u64,
+    ir0 u64,
+    trb_type u32,
+    out_slot *raw u32
+) bool {
+    << xhci_submit_cmd_param(rings, db_base, ir0, trb_type, u64(0), u32(0), out_slot)
+}
+
+/// Enqueue a 16-byte TRB onto the EP0 Control Transfer Ring.
+fn xhci_enqueue_ep0(rings *raw XhciRings, dw0 u32, dw1 u32, dw2 u32, ctrl_flags u32) u64 {
+    unsafe {
+        if (*rings).ep0_idx >= u32(XHCI_RING_SIZE - 1) {
+            link_pa := (*rings).ep0_ring_pa + u64((*rings).ep0_idx) * u64(XHCI_TRB_SIZE)
+            volatile_write(usize(link_pa) as *raw u32, u32((*rings).ep0_ring_pa & u64(0xFFFFFFFF)))
+            volatile_write(usize(link_pa + u64(4)) as *raw u32, u32((*rings).ep0_ring_pa >> u64(32)))
+            volatile_write(usize(link_pa + u64(8)) as *raw u32, u32(0))
+            arch.wmb()
+            link_ctrl := (u32(XHCI_TRB_TYPE_LINK) << u32(10)) | u32(XHCI_TRB_TC) | (*rings).ep0_pcs
+            volatile_write(usize(link_pa + u64(12)) as *raw u32, link_ctrl)
+            (*rings).ep0_idx = u32(0)
+            (*rings).ep0_pcs = (*rings).ep0_pcs ^ u32(1)
+        }
+
+        trb_pa := (*rings).ep0_ring_pa + u64((*rings).ep0_idx) * u64(XHCI_TRB_SIZE)
+        volatile_write(usize(trb_pa) as *raw u32, dw0)
+        volatile_write(usize(trb_pa + u64(4)) as *raw u32, dw1)
+        volatile_write(usize(trb_pa + u64(8)) as *raw u32, dw2)
+        arch.wmb()
+        volatile_write(usize(trb_pa + u64(12)) as *raw u32, ctrl_flags | (*rings).ep0_pcs)
+        (*rings).ep0_idx += u32(1)
+        << trb_pa
+    }
+}
+
+/// Wait for an EP0 Transfer Event TRB (type 32) matching `expect_trb_pa` on `slot_id`.
+fn xhci_wait_xfer_event(rings *raw XhciRings, ir0 u64, slot_id u32, expect_trb_pa u64) bool {
+    $steps := 0
+    while steps < XHCI_POLL_MAX {
+        unsafe {
+            evt_pa := (*rings).evt_ring_pa + u64((*rings).evt_idx) * u64(XHCI_TRB_SIZE)
+            arch.rmb()
+            dw3 := volatile_read(usize(evt_pa + u64(12)) as *raw u32)
+            if (dw3 & u32(XHCI_TRB_CYCLE)) == (*rings).evt_ccs {
+                arch.rmb()
+                dw0 := volatile_read(usize(evt_pa) as *raw u32)
+                dw1 := volatile_read(usize(evt_pa + u64(4)) as *raw u32)
+                dw2 := volatile_read(usize(evt_pa + u64(8)) as *raw u32)
+                dw3_full := volatile_read(usize(evt_pa + u64(12)) as *raw u32)
+
+                $next_idx := (*rings).evt_idx + u32(1)
+                if next_idx >= u32(XHCI_RING_SIZE) {
+                    next_idx = u32(0)
+                    (*rings).evt_ccs = (*rings).evt_ccs ^ u32(1)
+                }
+                (*rings).evt_idx = next_idx
+
+                next_evt_pa := (*rings).evt_ring_pa + u64(next_idx) * u64(XHCI_TRB_SIZE)
+                xhci_write64(ir0, u64(XHCI_IR_ERDP), next_evt_pa | u64(8))
+                xhci_write32(ir0, u64(XHCI_IR_IMAN), u32(1))
+
+                evt_type := (dw3_full >> u32(10)) & u32(0x3F)
+                if evt_type == u32(XHCI_TRB_TYPE_XFER_EVT) {
+                    ev_param := u64(dw0) | (u64(dw1) << u64(32))
+                    cc := (dw2 >> u32(24)) & u32(0xFF)
+                    ev_slot := (dw3_full >> u32(24)) & u32(0xFF)
+                    if ev_slot == slot_id && ev_param == expect_trb_pa {
+                        << cc == u32(XHCI_CC_SUCCESS) || cc == u32(XHCI_CC_SHORT_PKT)
+                    }
+                }
+            }
+        }
+        arch.pause()
+        steps += 1
+    }
+    << false
+}
+
+/// Execute a 3-stage Device-to-Host USB Control IN transfer (Setup -> Data IN -> Status OUT) on EP0.
+fn xhci_ep0_control_in(
+    rings *raw XhciRings,
+    db_base u64,
+    ir0 u64,
+    slot_id u32,
+    setup_dw0 u32,
+    setup_dw1 u32,
+    data_pa u64,
+    data_len u32
+) bool {
+    setup_ctrl := (u32(XHCI_TRB_TYPE_SETUP) << u32(10)) | u32(XHCI_TRB_TRT_IN) | u32(XHCI_TRB_IDT)
+    data_ctrl := (u32(XHCI_TRB_TYPE_DATA) << u32(10)) | u32(XHCI_TRB_DIR_IN)
+    status_ctrl := (u32(XHCI_TRB_TYPE_STATUS) << u32(10)) | u32(XHCI_TRB_IOC)
+
+    _ := xhci_enqueue_ep0(rings, setup_dw0, setup_dw1, u32(8), setup_ctrl)
+    _ := xhci_enqueue_ep0(rings, u32(data_pa & u64(0xFFFFFFFF)), u32(data_pa >> u64(32)), data_len, data_ctrl)
+    status_pa := xhci_enqueue_ep0(rings, u32(0), u32(0), u32(0), status_ctrl)
+
+    arch.wmb()
+    xhci_write32(db_base, u64(slot_id) * u64(4), u32(1))
+    << xhci_wait_xfer_event(rings, ir0, slot_id, status_pa)
+}
+
+/// Execute a 2-stage No-Data USB Control transfer (Setup -> Status IN) on EP0.
+fn xhci_ep0_control_nodata(
+    rings *raw XhciRings,
+    db_base u64,
+    ir0 u64,
+    slot_id u32,
+    setup_dw0 u32,
+    setup_dw1 u32
+) bool {
+    setup_ctrl := (u32(XHCI_TRB_TYPE_SETUP) << u32(10)) | u32(XHCI_TRB_IDT)
+    status_ctrl := (u32(XHCI_TRB_TYPE_STATUS) << u32(10)) | u32(XHCI_TRB_DIR_IN) | u32(XHCI_TRB_IOC)
+
+    _ := xhci_enqueue_ep0(rings, setup_dw0, setup_dw1, u32(8), setup_ctrl)
+    status_pa := xhci_enqueue_ep0(rings, u32(0), u32(0), u32(0), status_ctrl)
+
+    arch.wmb()
+    xhci_write32(db_base, u64(slot_id) * u64(4), u32(1))
+    << xhci_wait_xfer_event(rings, ir0, slot_id, status_pa)
+}
+
+fn xhci_bringup_host(
+    out_bar0 *raw u64,
+    out_op *raw u64,
+    out_db *raw u64,
+    out_ir0 *raw u64,
+    out_ver *raw u16,
+    out_ports *raw u32,
+    out_csz *raw u64,
+    out_rings *raw XhciRings
+) bool {
     $pdev := xhci_empty_pci_dev()
     $found := false
     unsafe {
         found = xhci_find_controller(($&pdev) as *raw pci.PciDevice)
     }
     if !found {
-        serial_puts("[XHCI] FAIL: PCIe USB xHCI controller (0C:03:30) not found\n")
         << false
     }
 
     bar0_pa := xhci_decode_bar0(&pdev)
     if bar0_pa == u64(0) || (bar0_pa & u64(0xFFF)) != u64(0) {
-        serial_puts("[XHCI] FAIL: invalid BAR0 MMIO address\n")
         << false
     }
 
-    // Enable PCI Memory Space + Bus Master (0x06) and set Interrupt Disable (bit 10) for polling
     pci_cmd := pci.pci_read16(pdev.bus, pdev.dev, pdev.func, u8(pci.PCI_CMD_OFFSET))
     pci.pci_write16(
         pdev.bus, pdev.dev, pdev.func, u8(pci.PCI_CMD_OFFSET),
@@ -305,7 +469,6 @@ pub fn xhci_self_test() bool {
     )
 
     if !xhci_map_mmio(bar0_pa, u64(XHCI_DEFAULT_MMIO_SPAN)) {
-        serial_puts("[XHCI] FAIL: initial BAR0 MMIO map failed\n")
         << false
     }
 
@@ -313,26 +476,25 @@ pub fn xhci_self_test() bool {
     caplength := u64(cap_ver & u32(0xFF))
     hci_version := u16((cap_ver >> u32(16)) & u32(0xFFFF))
     hcsparams1 := xhci_read32(bar0_pa, u64(XHCI_CAP_HCSPARAMS1))
+    hccparams1 := xhci_read32(bar0_pa, u64(XHCI_CAP_HCCPARAMS1))
     max_slots := hcsparams1 & u32(0xFF)
     max_ports := (hcsparams1 >> u32(24)) & u32(0xFF)
     dboff := u64(xhci_read32(bar0_pa, u64(XHCI_CAP_DBOFF)) & u32(0xFFFFFFFC))
     rtsoff := u64(xhci_read32(bar0_pa, u64(XHCI_CAP_RTSOFF)) & u32(0xFFFFFFE0))
 
     if caplength < u64(0x20) || max_slots == u32(0) || max_ports == u32(0) {
-        serial_puts("[XHCI] FAIL: invalid capability registers\n")
         << false
     }
 
     op_end := caplength + u64(XHCI_OP_PORTSC_BASE) + u64(max_ports) * u64(XHCI_PORT_STRIDE)
     rt_end := rtsoff + u64(0x40)
-    db_end := dboff + u64(0x20)
+    db_end := dboff + u64(0x100)
     $need_span := op_end
     if rt_end > need_span { need_span = rt_end }
     if db_end > need_span { need_span = db_end }
     if need_span > u64(XHCI_DEFAULT_MMIO_SPAN) {
         aligned_span := ((need_span + u64(4095)) / u64(4096)) * u64(4096)
         if !xhci_map_mmio(bar0_pa, aligned_span) {
-            serial_puts("[XHCI] FAIL: extended BAR0 MMIO map failed\n")
             << false
         }
     }
@@ -343,7 +505,6 @@ pub fn xhci_self_test() bool {
     ir0 := rt_base + u64(XHCI_IR0_OFF)
 
     if !xhci_reset_controller(op_base) {
-        serial_puts("[XHCI] FAIL: controller halt/reset timeout\n")
         << false
     }
 
@@ -351,17 +512,19 @@ pub fn xhci_self_test() bool {
     $cmd_ring_pa := u64(0)
     $evt_ring_pa := u64(0)
     $erst_pa := u64(0)
+    $ep0_ring_pa := u64(0)
     unsafe {
         dcbaa_pa = (($&xhci_dcbaa[0]) as *raw u8) as u64
         cmd_ring_pa = (($&xhci_cmd_ring[0]) as *raw u8) as u64
         evt_ring_pa = (($&xhci_evt_ring[0]) as *raw u8) as u64
         erst_pa = (($&xhci_erst[0]) as *raw u8) as u64
+        ep0_ring_pa = (($&xhci_ep0_ring[0]) as *raw u8) as u64
         mem.memset(dcbaa_pa as *raw u8, u8(0), 4096)
         mem.memset(cmd_ring_pa as *raw u8, u8(0), 4096)
         mem.memset(evt_ring_pa as *raw u8, u8(0), 4096)
         mem.memset(erst_pa as *raw u8, u8(0), 4096)
+        mem.memset(ep0_ring_pa as *raw u8, u8(0), 4096)
 
-        // Populate Event Ring Segment Table entry 0 (ring_base, ring_size=256, reserved=0)
         volatile_write(usize(erst_pa) as *raw u64, evt_ring_pa)
         volatile_write(usize(erst_pa + u64(8)) as *raw u32, u32(XHCI_RING_SIZE))
         volatile_write(usize(erst_pa + u64(12)) as *raw u32, u32(0))
@@ -383,17 +546,63 @@ pub fn xhci_self_test() bool {
     arch.wmb()
     xhci_write32(op_base, u64(XHCI_OP_USBCMD), u32(XHCI_CMD_RS))
     if !xhci_wait_reg_bits(op_base, u64(XHCI_OP_USBSTS), u32(XHCI_STS_HCH), u32(0)) {
-        serial_puts("[XHCI] FAIL: controller failed to start (HCH != 0)\n")
         << false
     }
 
+    $csz := u64(32)
+    if (hccparams1 & u32(4)) != u32(0) {
+        csz = u64(64)
+    }
+
+    unsafe {
+        *out_bar0 = bar0_pa
+        *out_op = op_base
+        *out_db = db_base
+        *out_ir0 = ir0
+        *out_ver = hci_version
+        *out_ports = max_ports
+        *out_csz = csz
+        *out_rings = XhciRings{
+            cmd_ring_pa: cmd_ring_pa,
+            evt_ring_pa: evt_ring_pa,
+            ep0_ring_pa: ep0_ring_pa,
+            cmd_idx: u32(0),
+            cmd_pcs: u32(1),
+            evt_idx: u32(0),
+            evt_ccs: u32(1),
+            ep0_idx: u32(0),
+            ep0_pcs: u32(1)
+        }
+    }
+    << true
+}
+
+/// Probe and initialize the PCIe xHCI controller, verify NOOP/ENABLE_SLOT, and scan root ports.
+pub fn xhci_self_test() bool {
+    $bar0_pa := u64(0)
+    $op_base := u64(0)
+    $db_base := u64(0)
+    $ir0 := u64(0)
+    $hci_version := u16(0)
+    $max_ports := u32(0)
+    $csz := u64(32)
     $rings := XhciRings{
-        cmd_ring_pa: cmd_ring_pa,
-        evt_ring_pa: evt_ring_pa,
-        cmd_idx: u32(0),
-        cmd_pcs: u32(1),
-        evt_idx: u32(0),
-        evt_ccs: u32(1)
+        cmd_ring_pa: u64(0), evt_ring_pa: u64(0), ep0_ring_pa: u64(0),
+        cmd_idx: u32(0), cmd_pcs: u32(1), evt_idx: u32(0), evt_ccs: u32(1),
+        ep0_idx: u32(0), ep0_pcs: u32(1)
+    }
+
+    $init_ok := false
+    unsafe {
+        init_ok = xhci_bringup_host(
+            ($&bar0_pa) as *raw u64, ($&op_base) as *raw u64, ($&db_base) as *raw u64,
+            ($&ir0) as *raw u64, ($&hci_version) as *raw u16, ($&max_ports) as *raw u32,
+            ($&csz) as *raw u64, ($&rings) as *raw XhciRings
+        )
+    }
+    if !init_ok {
+        serial_puts("[XHCI] FAIL: host controller bring-up failed\n")
+        << false
     }
 
     $noop_slot := u32(0)
@@ -438,5 +647,219 @@ pub fn xhci_self_test() bool {
     serial_puts(" noop=OK slot=")
     serial_put_dec(int(slot_id))
     serial_puts("\n")
+    << true
+}
+
+/// Subsystem 47 self-test: USB xHCI Port Reset, ADDRESS_DEVICE, and EP0 Control Descriptor + Boot HID Enumeration.
+pub fn xhci_usb_hid_self_test() bool {
+    $bar0_pa := u64(0)
+    $op_base := u64(0)
+    $db_base := u64(0)
+    $ir0 := u64(0)
+    $hci_version := u16(0)
+    $max_ports := u32(0)
+    $csz := u64(32)
+    $rings := XhciRings{
+        cmd_ring_pa: u64(0), evt_ring_pa: u64(0), ep0_ring_pa: u64(0),
+        cmd_idx: u32(0), cmd_pcs: u32(1), evt_idx: u32(0), evt_ccs: u32(1),
+        ep0_idx: u32(0), ep0_pcs: u32(1)
+    }
+
+    $init_ok := false
+    unsafe {
+        init_ok = xhci_bringup_host(
+            ($&bar0_pa) as *raw u64, ($&op_base) as *raw u64, ($&db_base) as *raw u64,
+            ($&ir0) as *raw u64, ($&hci_version) as *raw u16, ($&max_ports) as *raw u32,
+            ($&csz) as *raw u64, ($&rings) as *raw XhciRings
+        )
+    }
+    if !init_ok {
+        serial_puts("[USB-HID] FAIL: xHCI host bring-up failed\n")
+        << false
+    }
+
+    // Locate first connected root port and reset/enable it if needed
+    $port_num := u32(0)
+    $p := u32(1)
+    while p <= max_ports {
+        port_off := u64(XHCI_OP_PORTSC_BASE) + u64(p - u32(1)) * u64(XHCI_PORT_STRIDE)
+        sc := xhci_read32(op_base, port_off)
+        if (sc & u32(1)) != u32(0) {
+            port_num = p
+            if (sc & u32(2)) == u32(0) {
+                // Issue Port Reset (PR = bit 4) preserving Port Power (bit 9) without clearing RW1C bits
+                xhci_write32(op_base, port_off, (sc & u32(0x0E00C3E0)) | u32(0x10))
+                if !xhci_wait_reg_bits(op_base, port_off, u32(0x10), u32(0)) {
+                    serial_puts("[USB-HID] FAIL: root port reset timeout\n")
+                    << false
+                }
+                if !xhci_wait_reg_bits(op_base, port_off, u32(2), u32(2)) {
+                    serial_puts("[USB-HID] FAIL: root port did not enable (PED=0)\n")
+                    << false
+                }
+            }
+            <-
+        }
+        p += u32(1)
+    }
+    if port_num == u32(0) {
+        serial_puts("[USB-HID] FAIL: no connected USB device on root ports\n")
+        << false
+    }
+
+    port_off := u64(XHCI_OP_PORTSC_BASE) + u64(port_num - u32(1)) * u64(XHCI_PORT_STRIDE)
+    portsc := xhci_read32(op_base, port_off)
+    speed := (portsc >> u32(10)) & u32(0x0F)
+    $max_pkt := u32(64)
+    if speed == u32(1) || speed == u32(2) {
+        max_pkt = u32(8)
+    } else if speed >= u32(4) {
+        max_pkt = u32(512)
+    }
+
+    $slot_id := u32(0)
+    $ok := false
+    unsafe {
+        ok = xhci_submit_cmd_and_wait(($&rings) as *raw XhciRings, db_base, ir0, u32(XHCI_TRB_TYPE_ENABLE_SLOT), ($&slot_id) as *raw u32)
+    }
+    if !ok || slot_id < u32(1) || slot_id > u32(XHCI_MAX_SLOTS_CAP) {
+        serial_puts("[USB-HID] FAIL: ENABLE_SLOT failed\n")
+        << false
+    }
+
+    unsafe {
+        dcbaa_pa := (($&xhci_dcbaa[0]) as *raw u8) as u64
+        in_ctx_pa := (($&xhci_in_ctx[0]) as *raw u8) as u64
+        dev_ctx_pa := (($&xhci_dev_ctx[0]) as *raw u8) as u64
+        data_pa := (($&xhci_data_buf[0]) as *raw u8) as u64
+
+        mem.memset(in_ctx_pa as *raw u8, u8(0), 4096)
+        mem.memset(dev_ctx_pa as *raw u8, u8(0), 4096)
+        mem.memset(data_pa as *raw u8, u8(0), 4096)
+
+        // Point DCBAA[slot_id] at the Output Device Context
+        volatile_write(usize(dcbaa_pa + u64(slot_id) * u64(8)) as *raw u64, dev_ctx_pa)
+
+        // Input Control Context: Add Slot Context (bit 0) + EP0 Context (bit 1) = 0x3
+        volatile_write(usize(in_ctx_pa + u64(4)) as *raw u32, u32(0x3))
+
+        // Input Slot Context (at offset 1 * csz): ContextEntries=1, Speed, RootHubPortNumber
+        slot_ctx := in_ctx_pa + csz
+        volatile_write(usize(slot_ctx) as *raw u32, (u32(1) << u32(27)) | (speed << u32(20)))
+        volatile_write(usize(slot_ctx + u64(4)) as *raw u32, (port_num & u32(0xFF)) << u32(16))
+
+        // Input EP0 Context (at offset 2 * csz): EPType=4 (Control), MaxPacketSize, CErr=3, DeqPtr|DCS
+        ep0_ctx := in_ctx_pa + csz * u64(2)
+        volatile_write(usize(ep0_ctx + u64(4)) as *raw u32, (max_pkt << u32(16)) | (u32(4) << u32(3)) | (u32(3) << u32(1)))
+        volatile_write(usize(ep0_ctx + u64(8)) as *raw u32, u32(rings.ep0_ring_pa & u64(0xFFFFFFFF)) | u32(1))
+        volatile_write(usize(ep0_ctx + u64(12)) as *raw u32, u32(rings.ep0_ring_pa >> u64(32)))
+        volatile_write(usize(ep0_ctx + u64(16)) as *raw u32, u32(8))
+        arch.wmb()
+
+        // Issue ADDRESS_DEVICE command TRB (type 11)
+        $addr_slot := u32(0)
+        if !xhci_submit_cmd_param(
+            ($&rings) as *raw XhciRings, db_base, ir0,
+            u32(XHCI_TRB_TYPE_ADDR_DEV), in_ctx_pa, slot_id, ($&addr_slot) as *raw u32
+        ) {
+            serial_puts("[USB-HID] FAIL: ADDRESS_DEVICE command failed\n")
+            << false
+        }
+
+        // Control Transfer 1: GET_DESCRIPTOR(DEVICE, 18 bytes)
+        if !xhci_ep0_control_in(
+            ($&rings) as *raw XhciRings, db_base, ir0, slot_id,
+            u32(0x01000680), u32(18) << u32(16), data_pa, u32(18)
+        ) {
+            serial_puts("[USB-HID] FAIL: GET_DESCRIPTOR(DEVICE) transfer failed\n")
+            << false
+        }
+
+        arch.rmb()
+        b_len := volatile_read(usize(data_pa) as *raw u8)
+        b_type := volatile_read(usize(data_pa + u64(1)) as *raw u8)
+        vid := u16(volatile_read(usize(data_pa + u64(8)) as *raw u8)) |
+               (u16(volatile_read(usize(data_pa + u64(9)) as *raw u8)) << u16(8))
+        pid := u16(volatile_read(usize(data_pa + u64(10)) as *raw u8)) |
+               (u16(volatile_read(usize(data_pa + u64(11)) as *raw u8)) << u16(8))
+        if b_len != u8(18) || b_type != u8(1) || vid == u16(0) {
+            serial_puts("[USB-HID] FAIL: invalid USB Device Descriptor\n")
+            << false
+        }
+
+        // Control Transfer 2: GET_DESCRIPTOR(CONFIGURATION, 64 bytes)
+        mem.memset(data_pa as *raw u8, u8(0), 128)
+        if !xhci_ep0_control_in(
+            ($&rings) as *raw XhciRings, db_base, ir0, slot_id,
+            u32(0x02000680), u32(64) << u32(16), data_pa, u32(64)
+        ) {
+            serial_puts("[USB-HID] FAIL: GET_DESCRIPTOR(CONFIGURATION) transfer failed\n")
+            << false
+        }
+
+        arch.rmb()
+        cfg_type := volatile_read(usize(data_pa + u64(1)) as *raw u8)
+        total_len := int(u16(volatile_read(usize(data_pa + u64(2)) as *raw u8)) |
+                         (u16(volatile_read(usize(data_pa + u64(3)) as *raw u8)) << u16(8)))
+        cfg_val := volatile_read(usize(data_pa + u64(5)) as *raw u8)
+        if cfg_type != u8(2) || total_len < 18 || cfg_val == u8(0) {
+            serial_puts("[USB-HID] FAIL: invalid USB Configuration Descriptor\n")
+            << false
+        }
+
+        $scan_end := total_len
+        if scan_end > 64 {
+            scan_end = 64
+        }
+        $if_class := u8(0)
+        $if_sub := u8(0)
+        $if_proto := u8(0)
+        $doff := 0
+        $dsteps := 0
+        while doff + 2 <= scan_end && dsteps < 16 {
+            dlen := int(volatile_read(usize(data_pa + u64(doff)) as *raw u8))
+            dtype := volatile_read(usize(data_pa + u64(doff + 1)) as *raw u8)
+            if dlen < 2 || doff + dlen > scan_end {
+                <-
+            }
+            if dtype == u8(4) && dlen >= 9 {
+                if_class = volatile_read(usize(data_pa + u64(doff + 5)) as *raw u8)
+                if_sub = volatile_read(usize(data_pa + u64(doff + 6)) as *raw u8)
+                if_proto = volatile_read(usize(data_pa + u64(doff + 7)) as *raw u8)
+                <-
+            }
+            doff += dlen
+            dsteps += 1
+        }
+        if if_class != u8(3) || if_sub != u8(1) || if_proto != u8(1) {
+            serial_puts("[USB-HID] FAIL: expected USB Boot HID Keyboard (3:1:1)\n")
+            << false
+        }
+
+        // Control Transfer 3: SET_CONFIGURATION(cfg_val)
+        set_cfg_dw0 := u32(0x00000900) | (u32(cfg_val) << u32(16))
+        if !xhci_ep0_control_nodata(($&rings) as *raw XhciRings, db_base, ir0, slot_id, set_cfg_dw0, u32(0)) {
+            serial_puts("[USB-HID] FAIL: SET_CONFIGURATION failed\n")
+            << false
+        }
+
+        serial_puts("[USB-HID] port=")
+        serial_put_dec(int(port_num))
+        serial_puts(" speed=")
+        serial_put_dec(int(speed))
+        serial_puts(" vid=0x")
+        serial_put_hex_padded(u64(vid), 4)
+        serial_puts(" pid=0x")
+        serial_put_hex_padded(u64(pid), 4)
+        serial_puts(" class=")
+        serial_put_dec(int(if_class))
+        serial_puts(":")
+        serial_put_dec(int(if_sub))
+        serial_puts(":")
+        serial_put_dec(int(if_proto))
+        serial_puts(" cfg=")
+        serial_put_dec(int(cfg_val))
+        serial_puts(" OK\n")
+    }
     << true
 }

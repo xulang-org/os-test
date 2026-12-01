@@ -20,6 +20,28 @@ const VMMOUSE_CMD_ABSPOINTER_COMMAND = 41
 const VMMOUSE_SUB_READ_ID = 0x45414552
 const VMMOUSE_SUB_REQ_ABS = 0x53424152
 
+// Special non-ASCII key codes emitted on /dev/input (kind == 6, low 16 bits)
+pub const KEY_UP = 256
+pub const KEY_DOWN = 257
+pub const KEY_LEFT = 258
+pub const KEY_RIGHT = 259
+pub const KEY_HOME = 260
+pub const KEY_END = 261
+pub const KEY_PGUP = 262
+pub const KEY_PGDN = 263
+pub const KEY_DEL = 264
+pub const KEY_F1 = 270
+pub const KEY_F2 = 271
+pub const KEY_F3 = 272
+pub const KEY_F4 = 273
+pub const KEY_F5 = 274
+
+// Modifier flags packed into bits 16..19 of InputEventRec.val on kind == 6
+pub const KMOD_SHIFT = 1
+pub const KMOD_CTRL = 2
+pub const KMOD_ALT = 4
+pub const KMOD_CMD = 8
+
 extern "C" {
     fn vmmouse_cmd_asm(cmd u32, arg u32, out_eax *raw u32, out_ebx *raw u32, out_ecx *raw u32, out_edx *raw u32)
 }
@@ -61,7 +83,12 @@ pub struct InputState {
     pub kbd_head int
     pub kbd_tail int
     pub shift_down int
+    pub ctrl_down int
+    pub alt_down int
+    pub cmd_down int
     pub caps_lock int
+    pub e0_prefix int
+    pub ps2_has_wheel int
     pub mouse_x int
     pub mouse_y int
     pub mouse_buttons int
@@ -89,11 +116,15 @@ fn ev_push_irq(kind i32, x i32, y i32, val i32) {
         st := input_state()
         head := (*st).ev_head
         tail := (*st).ev_tail
-        // Coalesce consecutive mouse move events (kind == 1) so the ring never drops clicks/keys
-        if kind == i32(1) && head != tail {
+        if head != tail {
             prev := (head - 1) & (EV_RING_SIZE - 1)
-            if ev_ring[prev].kind == i32(1) {
+            // Coalesce consecutive mouse moves (kind == 1) and scroll wheel ticks (kind == 7)
+            if kind == i32(1) && ev_ring[prev].kind == i32(1) {
                 ev_ring[prev] = InputEventRec{kind: kind, x: x, y: y, val: val}
+                <<
+            }
+            if kind == i32(7) && ev_ring[prev].kind == i32(7) {
+                ev_ring[prev] = InputEventRec{kind: kind, x: x, y: y, val: ev_ring[prev].val + val}
                 <<
             }
         }
@@ -163,6 +194,14 @@ fn ps2_mouse_write(cmd u8) {
     }
 }
 
+fn ps2_mouse_read_id() u8 {
+    ps2_mouse_write(u8(0xF2))
+    if ps2_wait_read() {
+        unsafe { << arch.in8(u16(PS2_DATA)) }
+    }
+    << u8(0)
+}
+
 pub fn input_init() {
     unsafe {
         mem.memset((($&g_input_state) as *raw InputState) as *raw u8, u8(0), sizeof(InputState))
@@ -193,8 +232,20 @@ pub fn input_init() {
         }
     }
 
-    // Set defaults & enable packet streaming on PS/2 mouse
+    // Set defaults & negotiate PS/2 IntelliMouse 4-byte scroll wheel extension (200 -> 100 -> 80)
     ps2_mouse_write(u8(0xF6))
+    ps2_mouse_write(u8(0xF3))
+    ps2_mouse_write(u8(200))
+    ps2_mouse_write(u8(0xF3))
+    ps2_mouse_write(u8(100))
+    ps2_mouse_write(u8(0xF3))
+    ps2_mouse_write(u8(80))
+    if ps2_mouse_read_id() == u8(0x03) {
+        unsafe {
+            st := input_state()
+            (*st).ps2_has_wheel = 1
+        }
+    }
     ps2_mouse_write(u8(0xF4))
     ps2_drain()
     if vmmouse_init() {
@@ -232,7 +283,7 @@ fn vmmouse_init() bool {
     }
 }
 
-fn mouse_commit_state(st *raw InputState, raw_nx int, raw_ny int, btns int) {
+fn mouse_commit_state(st *raw InputState, raw_nx int, raw_ny int, btns int, wheel_dz int) {
     $nx := raw_nx
     $ny := raw_ny
     if nx < 0 { nx = 0 }
@@ -265,7 +316,21 @@ fn mouse_commit_state(st *raw InputState, raw_nx int, raw_ny int, btns int) {
         } else if (btns & 2) == 0 && (prev & 2) != 0 {
             ev_push_irq(i32(5), i32(nx), i32(ny), i32(btns))
         }
+        if wheel_dz != 0 {
+            ev_push_irq(i32(7), i32(nx), i32(ny), i32(wheel_dz))
+        }
         (*st).mouse_dirty = 1
+    }
+}
+
+fn input_cur_mods(st *raw InputState) int {
+    unsafe {
+        $m := 0
+        if (*st).shift_down != 0 { m = m | KMOD_SHIFT }
+        if (*st).ctrl_down != 0 { m = m | KMOD_CTRL }
+        if (*st).alt_down != 0 { m = m | KMOD_ALT }
+        if (*st).cmd_down != 0 { m = m | KMOD_CMD }
+        << m
     }
 }
 
@@ -283,12 +348,91 @@ pub fn input_on_kbd_irq() {
             sc := int(arch.in8(u16(PS2_DATA)))
             (*st).kbd_irqs += u64(1)
 
+            if sc == 0xE0 {
+                (*st).e0_prefix = 1
+                ->
+            }
+
+            if (*st).e0_prefix != 0 {
+                (*st).e0_prefix = 0
+                if sc == 0x1D {
+                    (*st).ctrl_down = 1
+                    ->
+                }
+                if sc == 0x9D {
+                    (*st).ctrl_down = 0
+                    ->
+                }
+                if sc == 0x38 {
+                    (*st).alt_down = 1
+                    ->
+                }
+                if sc == 0xB8 {
+                    (*st).alt_down = 0
+                    ->
+                }
+                if sc == 0x5B || sc == 0x5C {
+                    (*st).cmd_down = 1
+                    ->
+                }
+                if sc == 0xDB || sc == 0xDC {
+                    (*st).cmd_down = 0
+                    ->
+                }
+                if sc >= 0x80 {
+                    ->
+                }
+                $ekey := 0
+                if sc == 0x48 { ekey = KEY_UP }
+                else if sc == 0x50 { ekey = KEY_DOWN }
+                else if sc == 0x4B { ekey = KEY_LEFT }
+                else if sc == 0x4D { ekey = KEY_RIGHT }
+                else if sc == 0x47 { ekey = KEY_HOME }
+                else if sc == 0x4F { ekey = KEY_END }
+                else if sc == 0x49 { ekey = KEY_PGUP }
+                else if sc == 0x51 { ekey = KEY_PGDN }
+                else if sc == 0x53 { ekey = KEY_DEL }
+                else if sc == 0x1C { ekey = 10 }
+                else if sc == 0x35 { ekey = 47 }
+
+                if ekey != 0 {
+                    mods := input_cur_mods(st)
+                    ev_push_irq(i32(6), i32((*st).mouse_x), i32((*st).mouse_y), i32(ekey | (mods << 16)))
+                    if ekey < 128 && (mods & (KMOD_CTRL | KMOD_CMD)) == 0 {
+                        head := (*st).kbd_head
+                        tail := (*st).kbd_tail
+                        next_head := (head + 1) & (KBD_RING_SIZE - 1)
+                        if next_head != tail {
+                            kbd_ring[head] = u8(ekey)
+                            (*st).kbd_head = next_head
+                        }
+                    }
+                }
+                ->
+            }
+
             if sc == 0x2A || sc == 0x36 {
                 (*st).shift_down = 1
                 ->
             }
             if sc == 0xAA || sc == 0xB6 {
                 (*st).shift_down = 0
+                ->
+            }
+            if sc == 0x1D {
+                (*st).ctrl_down = 1
+                ->
+            }
+            if sc == 0x9D {
+                (*st).ctrl_down = 0
+                ->
+            }
+            if sc == 0x38 {
+                (*st).alt_down = 1
+                ->
+            }
+            if sc == 0xB8 {
+                (*st).alt_down = 0
                 ->
             }
             if sc == 0x3A {
@@ -299,23 +443,34 @@ pub fn input_on_kbd_irq() {
                 ->
             }
 
+            mods := input_cur_mods(st)
+            if sc >= 0x3B && sc <= 0x3F {
+                fkey := KEY_F1 + (sc - 0x3B)
+                ev_push_irq(i32(6), i32((*st).mouse_x), i32((*st).mouse_y), i32(fkey | (mods << 16)))
+                ->
+            }
+
             $ch := scancode_normal[sc]
-            if (*st).shift_down != 0 {
-                ch = scancode_shift[sc]
-            } else if (*st).caps_lock != 0 && ch >= u8(97) && ch <= u8(122) {
-                ch = u8(int(ch) - 32)
+            if (mods & (KMOD_CTRL | KMOD_CMD)) == 0 {
+                if (*st).shift_down != 0 {
+                    ch = scancode_shift[sc]
+                } else if (*st).caps_lock != 0 && ch >= u8(97) && ch <= u8(122) {
+                    ch = u8(int(ch) - 32)
+                }
             }
             if ch == u8(0) {
                 ->
             }
-            head := (*st).kbd_head
-            tail := (*st).kbd_tail
-            next_head := (head + 1) & (KBD_RING_SIZE - 1)
-            if next_head != tail {
-                kbd_ring[head] = ch
-                (*st).kbd_head = next_head
+            if (mods & (KMOD_CTRL | KMOD_CMD | KMOD_ALT)) == 0 {
+                head := (*st).kbd_head
+                tail := (*st).kbd_tail
+                next_head := (head + 1) & (KBD_RING_SIZE - 1)
+                if next_head != tail {
+                    kbd_ring[head] = ch
+                    (*st).kbd_head = next_head
+                }
             }
-            ev_push_irq(i32(6), i32((*st).mouse_x), i32((*st).mouse_y), i32(ch))
+            ev_push_irq(i32(6), i32((*st).mouse_x), i32((*st).mouse_y), i32(int(ch) | (mods << 16)))
         }
     }
 }
@@ -343,7 +498,9 @@ pub fn input_on_mouse_irq() {
             }
             g_input_state.mouse_pkt[cyc] = b
             cyc += 1
-            if cyc < 3 {
+            $pkt_len := 3
+            if (*st).ps2_has_wheel != 0 { pkt_len = 4 }
+            if cyc < pkt_len {
                 (*st).mouse_cycle = cyc
                 ->
             }
@@ -359,7 +516,13 @@ pub fn input_on_mouse_irq() {
                 if (b0 & 0x10) != 0 { dx = dx - 256 }
                 if (b0 & 0x20) != 0 { dy = dy - 256 }
             }
-            mouse_commit_state(st, (*st).mouse_x + dx, (*st).mouse_y - dy, b0 & 7)
+            $dz := 0
+            if pkt_len == 4 {
+                $rz := int(g_input_state.mouse_pkt[3] & u8(0x0F))
+                if rz >= 8 { rz = rz - 16 }
+                dz = 0 - rz
+            }
+            mouse_commit_state(st, (*st).mouse_x + dx, (*st).mouse_y - dy, b0 & 7, dz)
         }
 
         if (*st).vmmouse_active != 0 {
@@ -380,7 +543,10 @@ pub fn input_on_mouse_irq() {
                 if (ea & u32(0x20)) != u32(0) { btns = btns | 1 }
                 if (ea & u32(0x10)) != u32(0) { btns = btns | 2 }
                 if (ea & u32(0x08)) != u32(0) { btns = btns | 4 }
-                mouse_commit_state(st, nx, ny, btns)
+                $rz := int(ed & u32(0xFF))
+                if rz >= 128 { rz = rz - 256 }
+                dz := 0 - rz
+                mouse_commit_state(st, nx, ny, btns, dz)
                 vi += 1
             }
         }
@@ -400,6 +566,18 @@ pub fn kbd_try_getc() int {
         }
     }
     << -1
+}
+
+pub fn mouse_irq_x() int {
+    unsafe {
+        << (*input_state()).mouse_x
+    }
+}
+
+pub fn mouse_irq_y() int {
+    unsafe {
+        << (*input_state()).mouse_y
+    }
 }
 
 pub fn mouse_get_x() int {

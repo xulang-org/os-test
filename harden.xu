@@ -1,0 +1,208 @@
+@main
+$freestanding
+
+#core/arch
+#core/mem
+
+const HARDEN_PTE_PKEY1 = 0x0800000000000000u64 // PTE bits [62:59] = 1
+const HARDEN_PF_ERR_PK = 0x20u64               // #PF error code bit 5 (Protection Key violation)
+const HARDEN_CODE_VA = 0x0000008000000000u64
+const HARDEN_DATA_VA = 0x0000008000001000u64
+const HARDEN_STACK_VA = 0x0000008000002000u64
+const HARDEN_PKU_VA = 0x0000008000003000u64
+const HARDEN_FS_TARGET_VA = 0x0000008000001800u64
+
+extern "C" {
+    fn os_rdpkru() u32
+    fn os_wrpkru(pkru u32)
+    let harden_pku_code_start u8
+    let harden_pku_code_end u8
+    let harden_umip_code_start u8
+    let harden_umip_code_end u8
+}
+
+/// Reset hardware PKRU register to 0 (allow all user protection keys) when CR4.PKE is active.
+pub fn harden_reset_pkru() {
+    if vmm_pku_enabled() {
+        unsafe {
+            os_wrpkru(u32(0))
+        }
+    }
+}
+
+/// Subsystem 44 self-test: CR4.UMIP (#GP containment), CR4.FSGSBASE, and CR4.PKE (PKRU #PF key violation).
+pub fn harden_umip_pku_self_test() bool {
+    if !vmm_umip_enabled() || !vmm_fsgsbase_enabled() || !vmm_pku_enabled() {
+        serial_puts("[UMIP-PKU] FAIL: CPU/CR4 missing UMIP, FSGSBASE, or PKE\n")
+        << false
+    }
+    unsafe {
+        cr4 := arch.read_cr4()
+        if (cr4 & u64(arch.CR4_UMIP)) == u64(0) ||
+           (cr4 & u64(arch.CR4_FSGSBASE)) == u64(0) ||
+           (cr4 & u64(0x400000)) == u64(0) {
+            serial_puts("[UMIP-PKU] FAIL: CR4 bits not active\n")
+            << false
+        }
+        os_wrpkru(u32(0))
+        if os_rdpkru() != u32(0) {
+            serial_puts("[UMIP-PKU] FAIL: initial PKRU != 0\n")
+            << false
+        }
+    }
+
+    free_before := pmm_free_frames()
+    user_pml4 := vmm_create_user_pml4()
+    if user_pml4 == u64(0) {
+        << false
+    }
+
+    code_pa := pmm_alloc_frame()
+    data_pa := pmm_alloc_frame()
+    stack_pa := pmm_alloc_frame()
+    pku_pa := pmm_alloc_frame()
+    if code_pa == u64(0) || data_pa == u64(0) || stack_pa == u64(0) || pku_pa == u64(0) {
+        if code_pa != u64(0) { pmm_free_frame(code_pa) }
+        if data_pa != u64(0) { pmm_free_frame(data_pa) }
+        if stack_pa != u64(0) { pmm_free_frame(stack_pa) }
+        if pku_pa != u64(0) { pmm_free_frame(pku_pa) }
+        vmm_destroy_user_pml4(user_pml4)
+        << false
+    }
+
+    rx_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_USER)
+    rw_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_USER) | vmm_nx_bit()
+    pku_flags := rw_flags | HARDEN_PTE_PKEY1
+
+    if !vmm_map_page(user_pml4, HARDEN_CODE_VA, code_pa, rx_flags) {
+        pmm_free_frame(code_pa)
+        pmm_free_frame(data_pa)
+        pmm_free_frame(stack_pa)
+        pmm_free_frame(pku_pa)
+        vmm_destroy_user_pml4(user_pml4)
+        << false
+    }
+    if !vmm_map_page(user_pml4, HARDEN_DATA_VA, data_pa, rw_flags) {
+        pmm_free_frame(data_pa)
+        pmm_free_frame(stack_pa)
+        pmm_free_frame(pku_pa)
+        vmm_destroy_user_pml4(user_pml4)
+        << false
+    }
+    if !vmm_map_page(user_pml4, HARDEN_STACK_VA, stack_pa, rw_flags) {
+        pmm_free_frame(stack_pa)
+        pmm_free_frame(pku_pa)
+        vmm_destroy_user_pml4(user_pml4)
+        << false
+    }
+    if !vmm_map_page(user_pml4, HARDEN_PKU_VA, pku_pa, pku_flags) {
+        pmm_free_frame(pku_pa)
+        vmm_destroy_user_pml4(user_pml4)
+        << false
+    }
+
+    $ok := true
+    unsafe {
+        pku_src := ((&harden_pku_code_start) as *raw u8) as u64
+        pku_end := ((&harden_pku_code_end) as *raw u8) as u64
+        umip_src := ((&harden_umip_code_start) as *raw u8) as u64
+        umip_end := ((&harden_umip_code_end) as *raw u8) as u64
+        pku_len := int(pku_end - pku_src)
+        umip_len := int(umip_end - umip_src)
+        if pku_len <= 0 || pku_len > 256 || umip_len <= 0 || umip_len > 256 {
+            ok = false
+        } else {
+            mem.memset(code_pa as *raw u8, u8(0), 4096)
+            mem.memset(data_pa as *raw u8, u8(0), 4096)
+            mem.memset(stack_pa as *raw u8, u8(0), 4096)
+            mem.memset(pku_pa as *raw u8, u8(0), 4096)
+            mem.memcpy(code_pa as *raw u8, pku_src as *raw u8, pku_len)
+            mem.memcpy((code_pa + u64(0x200)) as *raw u8, umip_src as *raw u8, umip_len)
+
+            // Phase 1: Ring 3 WRFSBASE/RDFSBASE + PKRU allow + WRPKRU(WD1=1) -> #PF (PK violation)
+            cl := cpu_local()
+            saved_fs := arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
+            saved_gs := arch.rdmsr(u32(arch.MSR_IA32_GS_BASE))
+            os_wrpkru(u32(0))
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
+
+            (*cl).fault_vec = u64(0)
+            (*cl).fault_cr2 = u64(0)
+            (*cl).fault_err = u64(0)
+            (*cl).active_user_pml4 = user_pml4
+            (*cl).mmap_cursor = u64(0)
+            (*cl).guest_abi = u64(0)
+            (*cl).init_rdi = HARDEN_DATA_VA
+            (*cl).init_rsi = HARDEN_PKU_VA
+            (*cl).init_rdx = HARDEN_FS_TARGET_VA
+
+            rc1 := user_enter_ring3_raw(HARDEN_CODE_VA, HARDEN_STACK_VA + u64(0xFF0), cl as u64, user_pml4)
+            fs_after_ring3 := arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
+            pkru_from_ring3 := os_rdpkru()
+            os_wrpkru(u32(0))
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), saved_fs)
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), saved_gs)
+            arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
+
+            fs_readback := *(data_pa as *raw u64)
+            pku_allowed_readback := *((data_pa + u64(8)) as *raw u64)
+            wrpkru_marker := *((data_pa + u64(24)) as *raw u64)
+            pku_mem_val := *(pku_pa as *raw u64)
+
+            if rc1 != u64(0x100 + 14) || (*cl).fault_vec != u64(14) || (*cl).fault_cr2 != HARDEN_PKU_VA {
+                ok = false
+            }
+            if ((*cl).fault_err & HARDEN_PF_ERR_PK) == u64(0) {
+                ok = false
+            }
+            if fs_after_ring3 != HARDEN_FS_TARGET_VA || fs_readback != HARDEN_FS_TARGET_VA {
+                ok = false
+            }
+            if pkru_from_ring3 != u32(0x08) || wrpkru_marker != u64(1) {
+                ok = false
+            }
+            if pku_allowed_readback != 0x1122334455667788u64 || pku_mem_val != 0x1122334455667788u64 {
+                ok = false
+            }
+
+            // Phase 2: Ring 3 SGDT under CR4.UMIP -> #GP(0) (vec=13) contained cleanly
+            (*cl).fault_vec = u64(0)
+            (*cl).fault_cr2 = u64(0)
+            (*cl).fault_err = u64(0)
+            (*cl).active_user_pml4 = user_pml4
+            (*cl).init_rdi = u64(0)
+            (*cl).init_rsi = u64(0)
+            (*cl).init_rdx = u64(0)
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
+
+            rc2 := user_enter_ring3_raw(HARDEN_CODE_VA + u64(0x200), HARDEN_STACK_VA + u64(0xFF0), cl as u64, user_pml4)
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), saved_fs)
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), saved_gs)
+            arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
+            (*cl).active_user_pml4 = u64(0)
+
+            if rc2 != u64(0x100 + 13) || (*cl).fault_vec != u64(13) {
+                ok = false
+            }
+            if arch.read_cr3() != vmm_kernel_pml4() {
+                ok = false
+            }
+        }
+    }
+
+    vmm_destroy_user_pml4(user_pml4)
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+
+    if ok {
+        serial_puts("[UMIP-PKU] cr4_umip=1 fsgsbase=OK pke_pkru_pf=OK umip_gp=OK\n")
+    } else {
+        serial_puts("[UMIP-PKU] FAIL: verification check failed\n")
+    }
+    << ok
+}

@@ -10,7 +10,7 @@ const TCB_STRIDE = sizeof(TaskControlBlock)
 const MAX_TASKS = 16
 const TASK_STACK_PAGES = 4
 const TASK_STACK_BYTES = 16384
-const DEFAULT_QUANTUM = 5
+const DEFAULT_QUANTUM = 20
 
 @repr("C")
 pub struct SchedState {
@@ -345,7 +345,7 @@ pub fn worker_a_entry() {
                 (*ds).worker_a_iters += u64(1)
                 (*ds).shared_counter += u64(1)
             }
-            sched_sleep(2)
+            sched_sleep(20)
         }
     }
 }
@@ -369,7 +369,7 @@ pub fn worker_b_entry() {
                 (*ds).worker_b_iters += u64(1)
                 (*ds).shared_counter += u64(1)
             }
-            sched_sleep(3)
+            sched_sleep(30)
         }
     }
 }
@@ -384,7 +384,7 @@ pub fn dyn_worker_entry() {
                 (*ds).dyn_worker_iters += u64(1)
                 (*ds).shared_counter += u64(1)
             }
-            sched_sleep(1)
+            sched_sleep(10)
             i += 1
         }
     }

@@ -1,0 +1,531 @@
+@main
+$freestanding
+
+#core/acpi
+#core/arch
+#core/fmt
+#core/mem
+#core/pci
+
+const IOREG_MAX_NODES = 48
+const IODATAQ_BUF_BYTES = 512
+const IODATAQ_WRAP_SENTINEL = 0xFFFFFFFF
+
+@repr("C")
+struct IoRegNode {
+    used u8
+    depth u8
+    matched u8
+    name_len u8
+    class_len u8
+    prop_len u8
+    parent i16
+    probe_score i32
+    pad0 u32
+    addr_val u64
+    name [28]u8
+    class_name [28]u8
+    prop [48]u8
+}
+
+@repr("C")
+struct IoDataQueueMemory {
+    queue_size u32
+    head u32
+    tail u32
+    pad u32
+    data [IODATAQ_BUF_BYTES]u8
+}
+
+static $g_iokit_ready int
+static $g_ioreg_nodes [IOREG_MAX_NODES]IoRegNode
+static $g_ioreg_count int
+static $g_ioreg_matched int
+static $g_iodataq IoDataQueueMemory
+static $g_iodataq_enqueued u64
+static $g_iodataq_dequeued u64
+
+fn ioreg_copy_str(dst *raw u8, cap int, s &string) u8 {
+    $n := s.len
+    if n >= cap {
+        n = cap - 1
+    }
+    unsafe {
+        mem.memset(dst, u8(0), cap)
+        $i := 0
+        while i < n {
+            *(((dst as usize) + usize(i)) as *raw u8) = u8(s[i] & 255)
+            i += 1
+        }
+    }
+    << u8(n)
+}
+
+fn ioreg_add_node(parent int, depth int, name &string, cls &string, prop &string, score int, matched bool, addr u64) int {
+    unsafe {
+        if g_ioreg_count >= IOREG_MAX_NODES {
+            << -1
+        }
+        idx := g_ioreg_count
+        nd := ($&g_ioreg_nodes[idx]) as *raw IoRegNode
+        mem.memset(nd as *raw u8, u8(0), sizeof(IoRegNode))
+        (*nd).used = u8(1)
+        (*nd).depth = u8(depth)
+        if matched {
+            (*nd).matched = u8(1)
+            g_ioreg_matched += 1
+        }
+        (*nd).parent = i16(parent)
+        (*nd).probe_score = i32(score)
+        (*nd).addr_val = addr
+        (*nd).name_len = ioreg_copy_str(($&g_ioreg_nodes[idx].name[0]) as *raw u8, 28, name)
+        (*nd).class_len = ioreg_copy_str(($&g_ioreg_nodes[idx].class_name[0]) as *raw u8, 28, cls)
+        (*nd).prop_len = ioreg_copy_str(($&g_ioreg_nodes[idx].prop[0]) as *raw u8, 48, prop)
+        g_ioreg_count += 1
+        << idx
+    }
+}
+
+fn ioreg_hex_digit(v int) u8 {
+    if v < 10 {
+        << u8(48 + v)
+    }
+    << u8(87 + v)
+}
+
+fn ioreg_match_and_attach_pci(pci_parent int, d pci.PciDevice) {
+    bar0 := pci.pci_bar_addr64(d.bar0, d.bar1)
+    // Build "DEV@BB,DD,F" style PCI node name and "vendor=0xVVVV,device=0xDDDD" property
+    $p_idx := -1
+    unsafe {
+        if g_ioreg_count >= IOREG_MAX_NODES {
+            <<
+        }
+        idx := g_ioreg_count
+        nd := ($&g_ioreg_nodes[idx]) as *raw IoRegNode
+        mem.memset(nd as *raw u8, u8(0), sizeof(IoRegNode))
+        (*nd).used = u8(1)
+        (*nd).depth = u8(4)
+        (*nd).parent = i16(pci_parent)
+        (*nd).addr_val = bar0
+
+        $nf := fmt.fmt_buf_new(($&g_ioreg_nodes[idx].name[0]) as *raw u8, usize(27))
+        nf.write_str("PCIDev@")
+        nf.write_u64(u64(d.dev))
+        nf.write_byte(u8(44))
+        nf.write_u64(u64(d.func))
+        (*nd).name_len = u8(nf.len)
+
+        cls_s := "IOPCIDevice"
+        (*nd).class_len = ioreg_copy_str(($&g_ioreg_nodes[idx].class_name[0]) as *raw u8, 28, &cls_s)
+
+        $pf := fmt.fmt_buf_new(($&g_ioreg_nodes[idx].prop[0]) as *raw u8, usize(47))
+        pf.write_str("vid=0x")
+        pf.write_byte(ioreg_hex_digit(int((d.vendor_id >> u16(12)) & u16(0xF))))
+        pf.write_byte(ioreg_hex_digit(int((d.vendor_id >> u16(8)) & u16(0xF))))
+        pf.write_byte(ioreg_hex_digit(int((d.vendor_id >> u16(4)) & u16(0xF))))
+        pf.write_byte(ioreg_hex_digit(int(d.vendor_id & u16(0xF))))
+        pf.write_str(",did=0x")
+        pf.write_byte(ioreg_hex_digit(int((d.device_id >> u16(12)) & u16(0xF))))
+        pf.write_byte(ioreg_hex_digit(int((d.device_id >> u16(8)) & u16(0xF))))
+        pf.write_byte(ioreg_hex_digit(int((d.device_id >> u16(4)) & u16(0xF))))
+        pf.write_byte(ioreg_hex_digit(int(d.device_id & u16(0xF))))
+        (*nd).prop_len = u8(pf.len)
+
+        g_ioreg_count += 1
+        p_idx = idx
+    }
+    if p_idx < 0 {
+        <<
+    }
+
+    // Score-based IOKit personality matching (highest probeScore wins over generic IOPCIDriver=1000)
+    $best_score := 0
+    $drv_kind := 0
+    if d.vendor_id == u16(0x1AF4) {
+        if d.device_id == u16(0x1001) || d.device_id == u16(0x1042) {
+            best_score = 9200
+            drv_kind = 1
+        } else if d.device_id == u16(0x1000) || d.device_id == u16(0x1041) {
+            best_score = 9100
+            drv_kind = 2
+        } else if d.device_id == u16(0x1050) {
+            best_score = 9300
+            drv_kind = 3
+        } else if d.device_id == u16(0x1009) || d.device_id == u16(0x1049) {
+            best_score = 8900
+            drv_kind = 4
+        } else if d.device_id == u16(0x1005) || d.device_id == u16(0x1044) {
+            best_score = 8700
+            drv_kind = 5
+        }
+    }
+    if best_score < 9000 {
+        if d.class_code == u8(0x01) && d.subclass == u8(0x08) {
+            best_score = 9500
+            drv_kind = 6
+        } else if d.class_code == u8(0x01) && d.subclass == u8(0x06) {
+            best_score = 9150
+            drv_kind = 7
+        } else if d.class_code == u8(0x0C) && d.subclass == u8(0x03) && d.prog_if == u8(0x30) {
+            best_score = 9400
+            drv_kind = 8
+        } else if d.vendor_id == u16(0x1234) && d.device_id == u16(0x1111) {
+            best_score = 9000
+            drv_kind = 9
+        }
+    }
+
+    if drv_kind == 1 {
+        n := "VirtIOBlockStorage"
+        c := "IOBlockStorageDriver"
+        p := "IOMedia=XuFS,Modern=1"
+        _ := ioreg_add_node(p_idx, 5, &n, &c, &p, best_score, true, bar0)
+    } else if drv_kind == 2 {
+        n := "VirtIONetwork"
+        c := "IONetworkController"
+        p := "BSDName=en0,VirtIO=1.0"
+        _ := ioreg_add_node(p_idx, 5, &n, &c, &p, best_score, true, bar0)
+    } else if drv_kind == 3 {
+        n := "VirtIOGPU2D"
+        c := "IOAccelerator"
+        p := "Scanout=64x64,2D=true"
+        _ := ioreg_add_node(p_idx, 5, &n, &c, &p, best_score, true, bar0)
+    } else if drv_kind == 4 {
+        n := "VirtIO9PShare"
+        c := "IO9PFileSystemDriver"
+        p := "tag=hostshare,proto=9P2000.L"
+        _ := ioreg_add_node(p_idx, 5, &n, &c, &p, best_score, true, bar0)
+    } else if drv_kind == 5 {
+        n := "VirtIOEntropyRNG"
+        c := "IORandomNumberGenerator"
+        p := "entropy=hardware"
+        _ := ioreg_add_node(p_idx, 5, &n, &c, &p, best_score, true, bar0)
+    } else if drv_kind == 6 {
+        n := "IONVMeController"
+        c := "IONVMeBlockStorageDevice"
+        p := "Namespace=1,FS=FAT32"
+        _ := ioreg_add_node(p_idx, 5, &n, &c, &p, best_score, true, bar0)
+    } else if drv_kind == 7 {
+        n := "AppleAHCI"
+        c := "IOAHCIBlockStorageDriver"
+        p := "Port=0,DMA=FIS,FS=ext2"
+        _ := ioreg_add_node(p_idx, 5, &n, &c, &p, best_score, true, bar0)
+    } else if drv_kind == 8 {
+        n := "AppleUSBXHCI"
+        c := "AppleUSBXHCIPCI"
+        p := "USB=3.0,HIDBootKbd=true"
+        _ := ioreg_add_node(p_idx, 5, &n, &c, &p, best_score, true, bar0)
+    } else if drv_kind == 9 {
+        n := "AppleBochsFramebuffer"
+        c := "IOFramebuffer"
+        p := "res=1280x800x32,WindowServer=1"
+        _ := ioreg_add_node(p_idx, 5, &n, &c, &p, best_score, true, bar0)
+    }
+}
+
+pub fn iokit_init() {
+    unsafe {
+        if g_iokit_ready != 0 {
+            <<
+        }
+        mem.memset((($&g_ioreg_nodes[0]) as *raw IoRegNode) as *raw u8, u8(0), sizeof([IOREG_MAX_NODES]IoRegNode))
+        mem.memset((($&g_iodataq) as *raw IoDataQueueMemory) as *raw u8, u8(0), sizeof(IoDataQueueMemory))
+        g_iodataq.queue_size = u32(IODATAQ_BUF_BYTES)
+        g_ioreg_count = 0
+        g_ioreg_matched = 0
+
+        n_root := "Root"
+        c_root := "IORegistryEntry"
+        p_root := "IOKitPlane=IOService"
+        root_id := ioreg_add_node(-1, 0, &n_root, &c_root, &p_root, 10000, false, u64(0))
+
+        n_plat := "MacPro7,1"
+        c_plat := "IOPlatformExpertDevice"
+        p_plat := "model=MacPro7,1,os=Darwin-24.0"
+        plat_id := ioreg_add_node(root_id, 1, &n_plat, &c_plat, &p_plat, 10000, true, u64(0))
+
+        rsdp := acpi.find_rsdp()
+        n_acpi := "AppleACPIPlatformExpert"
+        c_acpi := "IOACPIPlatformDevice"
+        p_acpi := "ACPI=RSDP/MADT/FADT/HPET"
+        acpi_id := ioreg_add_node(plat_id, 2, &n_acpi, &c_acpi, &p_acpi, 9900, true, rsdp)
+
+        $cpu_cnt := 2
+        if rsdp != u64(0) {
+            madt_addr := acpi.find_table(rsdp, u8(65), u8(80), u8(73), u8(67))
+            if madt_addr != u64(0) {
+                $madt := acpi.MadtInfo{
+                    lapic_addr: u64(0), ioapic_addr: u64(0), ioapic_id: u8(0),
+                    ioapic_gsi_base: u32(0), lapic_count: 0, lapic_ids: [32]u8{},
+                    iso_count: 0, isos: [16]acpi.MadtIso{}
+                }
+                if acpi.parse_madt(madt_addr, ($&madt) as *raw acpi.MadtInfo) && madt.lapic_count > 0 {
+                    cpu_cnt = madt.lapic_count
+                    if cpu_cnt > 4 { cpu_cnt = 4 }
+                }
+            }
+            hpet_addr := acpi.find_hpet(rsdp)
+            if hpet_addr != u64(0) {
+                $hpet := acpi.HpetInfo{
+                    base_addr: u64(0), min_tick: u16(0), comparator_count: u8(0),
+                    counter_64bit: false, vendor_id: u16(0)
+                }
+                if acpi.parse_hpet(hpet_addr, ($&hpet) as *raw acpi.HpetInfo) {
+                    nh := "AppleHPET"
+                    ch := "AppleHPET"
+                    ph := "64bit=true,MMIO=0xfed00000"
+                    _ := ioreg_add_node(acpi_id, 3, &nh, &ch, &ph, 9600, true, hpet.base_addr)
+                }
+            }
+        }
+
+        $ci := 0
+        while ci < cpu_cnt {
+            if ci == 0 {
+                nc := "CPU0@0"
+                cc := "AppleACPICPU"
+                pc := "role=BSP,APIC=0"
+                _ := ioreg_add_node(acpi_id, 3, &nc, &cc, &pc, 9800, true, u64(0))
+            } else {
+                nc := "CPU1@1"
+                cc := "AppleACPICPU"
+                pc := "role=AP,APIC=1"
+                _ := ioreg_add_node(acpi_id, 3, &nc, &cc, &pc, 9800, true, u64(1))
+            }
+            ci += 1
+        }
+
+        n_pci := "PCI0@0"
+        c_pci := "AppleACPIPCI"
+        p_pci := "bus=0,IOPCIBridge=root"
+        pci_id := ioreg_add_node(acpi_id, 3, &n_pci, &c_pci, &p_pci, 9700, true, u64(0xCF8))
+
+        $devs := [32]pci.PciDevice{}
+        pcnt := pci.pci_scan_all(($&devs[0]) as *raw pci.PciDevice, 32)
+        $pi := 0
+        while pi < pcnt && pi < 16 {
+            ioreg_match_and_attach_pci(pci_id, devs[pi])
+            pi += 1
+        }
+
+        g_iokit_ready = 1
+    }
+}
+
+pub fn iokit_matched_count() int {
+    iokit_init()
+    unsafe {
+        << g_ioreg_matched
+    }
+}
+
+/// Lock-free SPSC `IOSharedDataQueue` enqueue (writes 4-byte entry size + payload, wrapping cleanly).
+pub fn iodataq_enqueue(payload *raw u8, len int) bool {
+    if len <= 0 || len > 128 || (payload as usize) == usize(0) {
+        << false
+    }
+    entry_bytes := u32(((len + 3) / 4) * 4)
+    needed := u32(4) + entry_bytes
+    unsafe {
+        q := ($&g_iodataq) as *raw IoDataQueueMemory
+        data_base := (($&g_iodataq.data[0]) as *raw u8) as usize
+        qsz := (*q).queue_size
+        head := volatile_read((&(*q).head) as *raw u32)
+        $tail := (*q).tail
+
+        if tail >= head {
+            tail_room := qsz - tail
+            if tail_room < needed {
+                // Need to wrap to offset 0; ensure we don't collide with head (keep >= 4B gap)
+                if head <= needed {
+                    << false
+                }
+                if tail_room >= u32(4) {
+                    *((data_base + usize(tail)) as *raw u32) = u32(IODATAQ_WRAP_SENTINEL)
+                }
+                tail = u32(0)
+            } else if tail_room == needed && head == u32(0) {
+                << false
+            }
+        } else {
+            if (head - tail) <= needed {
+                << false
+            }
+        }
+
+        dst_hdr := (data_base + usize(tail)) as *raw u32
+        *dst_hdr = u32(len)
+        dst_body := (data_base + usize(tail + u32(4))) as *raw u8
+        mem.memcpy(dst_body, payload, len)
+        arch.wmb()
+
+        $new_tail := tail + needed
+        if new_tail >= qsz {
+            new_tail = u32(0)
+        }
+        volatile_write((&(*q).tail) as *raw u32, new_tail)
+        g_iodataq_enqueued += u64(1)
+        << true
+    }
+}
+
+pub fn iodataq_dequeue(out_buf *raw u8, cap int) int {
+    if cap <= 0 || (out_buf as usize) == usize(0) {
+        << -1
+    }
+    unsafe {
+        q := ($&g_iodataq) as *raw IoDataQueueMemory
+        data_base := (($&g_iodataq.data[0]) as *raw u8) as usize
+        qsz := (*q).queue_size
+        $head := (*q).head
+        tail := volatile_read((&(*q).tail) as *raw u32)
+        if head == tail {
+            << 0
+        }
+        if qsz - head < u32(4) {
+            head = u32(0)
+        } else {
+            marker := *((data_base + usize(head)) as *raw u32)
+            if marker == u32(IODATAQ_WRAP_SENTINEL) {
+                head = u32(0)
+            }
+        }
+        if head == tail {
+            volatile_write((&(*q).head) as *raw u32, head)
+            << 0
+        }
+        raw_len := *((data_base + usize(head)) as *raw u32)
+        len := int(raw_len)
+        if len <= 0 || len > cap || len > 128 {
+            << -1
+        }
+        src_body := (data_base + usize(head + u32(4))) as *raw u8
+        mem.memcpy(out_buf, src_body, len)
+        arch.mb()
+
+        entry_bytes := u32(((len + 3) / 4) * 4)
+        $new_head := head + u32(4) + entry_bytes
+        if new_head >= qsz {
+            new_head = u32(0)
+        }
+        volatile_write((&(*q).head) as *raw u32, new_head)
+        g_iodataq_dequeued += u64(1)
+        << len
+    }
+}
+
+pub fn iokit_format_proc(buf *raw u8, cap int) int {
+    iokit_init()
+    unsafe {
+        $fb := fmt.fmt_buf_new(buf, usize(cap))
+        $i := 0
+        while i < g_ioreg_count {
+            nd := ($&g_ioreg_nodes[i]) as *raw IoRegNode
+            if (*nd).used != u8(0) {
+                $d := 0
+                while d < int((*nd).depth) {
+                    fb.write_str("  ")
+                    d += 1
+                }
+                fb.write_str("+-o ")
+                $ni := 0
+                while ni < int((*nd).name_len) {
+                    fb.write_byte(g_ioreg_nodes[i].name[ni])
+                    ni += 1
+                }
+                fb.write_str(" <class ")
+                $ci := 0
+                while ci < int((*nd).class_len) {
+                    fb.write_byte(g_ioreg_nodes[i].class_name[ci])
+                    ci += 1
+                }
+                if (*nd).matched != u8(0) {
+                    fb.write_str(", matched, score=")
+                    fb.write_u64(u64((*nd).probe_score))
+                }
+                fb.write_str("> {")
+                $pi := 0
+                while pi < int((*nd).prop_len) {
+                    fb.write_byte(g_ioreg_nodes[i].prop[pi])
+                    pi += 1
+                }
+                fb.write_str("}\n")
+            }
+            i += 1
+        }
+        << int(fb.len)
+    }
+}
+
+pub fn iokit_print_ioreg() {
+    page := pmm_alloc_frame()
+    if page == u64(0) {
+        <<
+    }
+    n := iokit_format_proc(page as *raw u8, 4096)
+    if n > 0 {
+        serial_put_buf(page as *raw u8, n)
+    }
+    pmm_free_frame(page)
+}
+
+pub fn iokit_self_test() bool {
+    iokit_init()
+    $ok := true
+    unsafe {
+        if g_ioreg_count < 10 || g_ioreg_matched < 6 {
+            serial_puts("[IOKIT] FAIL: insufficient IORegistry nodes or matched drivers\n")
+            << false
+        }
+
+        // Reset IOSharedDataQueue and run 24-message variable-length wrap-around ring test
+        g_iodataq.head = u32(0)
+        g_iodataq.tail = u32(0)
+        $tx := [40]u8{}
+        $rx := [40]u8{}
+        $round := 0
+        while round < 24 {
+            plen := 16 + (round % 20)
+            $bi := 0
+            while bi < plen {
+                tx[bi] = u8((round * 13 + bi * 7 + 0x21) & 0xFF)
+                bi += 1
+            }
+            if !iodataq_enqueue(($&tx[0]) as *raw u8, plen) {
+                ok = false
+                <-
+            }
+            got := iodataq_dequeue(($&rx[0]) as *raw u8, 40)
+            if got != plen {
+                ok = false
+                <-
+            }
+            $vj := 0
+            while vj < plen {
+                if rx[vj] != tx[vj] {
+                    ok = false
+                    <-
+                }
+                vj += 1
+            }
+            round += 1
+        }
+        // Empty queue must return 0
+        if iodataq_dequeue(($&rx[0]) as *raw u8, 40) != 0 {
+            ok = false
+        }
+
+        if ok {
+            $sbuf := [128]u8{}
+            $fb := fmt.fmt_buf_new(($&sbuf[0]) as *raw u8, usize(128))
+            fb.write_str("[IOKIT] plane=IOService nodes=")
+            fb.write_u64(u64(g_ioreg_count))
+            fb.write_str(" matched=")
+            fb.write_u64(u64(g_ioreg_matched))
+            fb.write_str(" dataq_wrap=24 OK\n")
+            serial_put_buf(fb.buf, int(fb.len))
+        }
+    }
+    << ok
+}

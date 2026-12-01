@@ -1,0 +1,458 @@
+@main
+$freestanding
+
+#core/arch
+
+// XNU Mach traps (SYSCALL_CLASS_MACH = 0x01000000)
+const MACH_TRAP_REPLY_PORT = 0x0100001Au64
+const MACH_TRAP_THREAD_SELF = 0x0100001Bu64
+const MACH_TRAP_TASK_SELF = 0x0100001Cu64
+const MACH_TRAP_HOST_SELF = 0x0100001Du64
+const MACH_TRAP_MSG = 0x0100001Fu64
+const MACH_TRAP_PORT_DEALLOC = 0x01000024u64
+const MACH_TRAP_TIMEBASE_INFO = 0x01000059u64
+
+const MACH_MSGH_BITS_COMPLEX = 0x80000000
+const MACH_SEND_MSG = 1u64
+const MACH_RCV_MSG = 2u64
+const MACH_MSG_TYPE_COPY_SEND = 19
+const MACH_MSG_TYPE_MAKE_SEND_ONCE = 21
+const MACH_MSG_OOL_DESCRIPTOR = 1
+const MACH_MSG_VIRTUAL_COPY = 1
+const MACH_RPC_HOST_PING = 2000
+const MACH_RPC_OOL_COW_ECHO = 2024
+const MACH_RPC_BOOTSTRAP_LOOKUP = 2040
+
+// Darwin BSD syscalls (SYSCALL_CLASS_UNIX = 0x02000000 + nr)
+const MAC_EXIT = 0x02000001u64
+const MAC_WRITE = 0x02000004u64
+const MAC_CLOSE = 0x02000006u64
+const MAC_MUNMAP = 0x02000049u64
+const MAC_CSOPS = 0x020000A9u64
+const MAC_MMAP = 0x020000C5u64
+const MAC_SYSCTL = 0x020000CAu64
+const MAC_KQUEUE = 0x0200016Au64
+const MAC_KEVENT64 = 0x02000171u64
+const MAC_SYSCALL = 0x0200017Du64
+
+// Pipe creation helper (shared VFS pipe table)
+const LNX_PIPE2 = 293u64
+
+// Darwin CommPage canonical x86_64 Read-Only shared VA
+const COMMPAGE_VA = 0x00007FFFFFE00000u64
+const CP_OFF_VERSION = 0x01E
+const CP_OFF_NCPUS = 0x028
+const CP_OFF_MEMSIZE = 0x038
+const CP_OFF_NT_GEN = 0x050
+const CP_OFF_NT_TSC_BASE = 0x058
+const CP_OFF_NT_NUMER = 0x060
+const CP_OFF_NT_DENOM = 0x064
+const CP_OFF_NT_NS_BASE = 0x068
+
+// kqueue / kevent64 constants
+const EVFILT_READ = -1
+const EVFILT_USER = -10
+const EV_ADD = 0x0001
+const EV_ONESHOT = 0x0010
+const EV_CLEAR = 0x0020
+const NOTE_TRIGGER = 0x01000000
+const NOTE_FFCOPY = 0xC0000000
+
+extern "C" fn darwin_syscall5(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 = "darwin_syscall5_asm"
+
+@naked
+@export("darwin_syscall5_asm")
+pub fn darwin_syscall5_asm() {
+    unsafe {
+        // clc ; mov rax,rdi ; mov rdi,rsi ; mov rsi,rdx ; mov rdx,rcx ; mov r10,r8 ; mov r8,r9 ; syscall ; jnc +3 ; neg rax ; ret
+        asm(".byte 0xF8, 0x48, 0x89, 0xF8, 0x48, 0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA, 0x4D, 0x89, 0xC2, 0x4D, 0x89, 0xC8, 0x0F, 0x05, 0x73, 0x03, 0x48, 0xF7, 0xD8, 0xC3")
+    }
+}
+
+@repr("C")
+struct Kevent64User {
+    ident u64
+    filter i16
+    flags u16
+    fflags u32
+    data i64
+    udata u64
+    ext0 u64
+    ext1 u64
+}
+
+static pipe_payload [16]u8 = "DARWIN-KQUEUE16!"
+static ws_svc_name [22]u8 = "com.apple.WindowServer"
+static sbx_tmp_path [12]u8 = "/tmp/sbx.ok"
+static sbx_etc_path [10]u8 = "/etc/motd"
+
+static $cs_flags_out u32
+static $mib_buf [2]i32
+static $sysctl_out [64]u8
+static $sysctl_len u64
+static $tb_info [2]u32
+static $mach_buf [96]u8
+static $pipe_fds [2]u32
+static $chg_list [2]Kevent64User
+static $evt_list [4]Kevent64User
+
+fn udiv64_user(num u64, den u64) u64 {
+    if den == u64(0) {
+        << u64(0)
+    }
+    $q := u64(0)
+    $r := u64(0)
+    $i := 63
+    while i >= 0 {
+        carry := (r >> u64(63)) & u64(1)
+        r = (r << u64(1)) | ((num >> u64(i)) & u64(1))
+        if carry != u64(0) || r >= den {
+            r = r - den
+            q = q | (u64(1) << u64(i))
+        }
+        i -= 1
+    }
+    << q
+}
+
+/// 0-syscall Darwin `mach_absolute_time()` reading SeqLock-protected CommPage + hardware RDTSC!
+fn commpage_mach_abs_time_ns() u64 {
+    unsafe {
+        $tries := 0
+        while tries < 64 {
+            gen1 := volatile_read((COMMPAGE_VA + u64(CP_OFF_NT_GEN)) as *raw u32)
+            if gen1 != u32(0) && (gen1 & u32(1)) == u32(0) {
+                tsc_base := volatile_read((COMMPAGE_VA + u64(CP_OFF_NT_TSC_BASE)) as *raw u64)
+                numer := u64(volatile_read((COMMPAGE_VA + u64(CP_OFF_NT_NUMER)) as *raw u32))
+                denom := u64(volatile_read((COMMPAGE_VA + u64(CP_OFF_NT_DENOM)) as *raw u32))
+                ns_base := volatile_read((COMMPAGE_VA + u64(CP_OFF_NT_NS_BASE)) as *raw u64)
+                now_tsc := arch.rdtsc()
+                gen2 := volatile_read((COMMPAGE_VA + u64(CP_OFF_NT_GEN)) as *raw u32)
+                if gen1 == gen2 && denom > u64(0) {
+                    $delta := u64(0)
+                    if now_tsc > tsc_base {
+                        dt := now_tsc - tsc_base
+                        q := udiv64_user(dt, denom)
+                        r := dt - q * denom
+                        delta = q * numer + udiv64_user(r * numer, denom)
+                    }
+                    << ns_base + delta
+                }
+            }
+            arch.pause()
+            tries += 1
+        }
+    }
+    << u64(0)
+}
+
+@noreturn
+fn fail_darwin(code u64) {
+    _ := arch.syscall1(MAC_EXIT, code)
+    while true {
+        arch.pause()
+    }
+}
+
+@export("_start")
+@noreturn
+pub fn user_start() {
+    unsafe {
+        // 1. Verify 64-bit CommPage signature ("commpage 64-bit"), version=14, ncpus=2, and 0-syscall RDTSC timebase
+        c0 := *((COMMPAGE_VA + u64(0)) as *raw u8)
+        c1 := *((COMMPAGE_VA + u64(1)) as *raw u8)
+        c9 := *((COMMPAGE_VA + u64(9)) as *raw u8)
+        ver := *((COMMPAGE_VA + u64(CP_OFF_VERSION)) as *raw u16)
+        ncpus := *((COMMPAGE_VA + u64(CP_OFF_NCPUS)) as *raw u8)
+        memsz := *((COMMPAGE_VA + u64(CP_OFF_MEMSIZE)) as *raw u64)
+        if c0 != u8(99) || c1 != u8(111) || c9 != u8(54) || ver != u16(14) || ncpus != u8(2) || memsz < u64(67108864) {
+            fail_darwin(u64(11))
+        }
+
+        t_ns0 := commpage_mach_abs_time_ns()
+        $sp := 0
+        while sp < 256 {
+            arch.pause()
+            sp += 1
+        }
+        t_ns1 := commpage_mach_abs_time_ns()
+        if t_ns1 < t_ns0 || t_ns1 == u64(0) {
+            fail_darwin(u64(12))
+        }
+
+        // 2. Verify Darwin BSD sysctl (0x020000CA): CTL_KERN.KERN_OSTYPE ("Darwin") & CTL_HW.HW_MODEL ("MacPro7,1")
+        mib_buf[0] = i32(1)
+        mib_buf[1] = i32(1)
+        sysctl_len = u64(64)
+        rc_s1 := darwin_syscall5(
+            MAC_SYSCTL,
+            (($&mib_buf[0]) as *raw i32) as u64,
+            u64(2),
+            (($&sysctl_out[0]) as *raw u8) as u64,
+            (($&sysctl_len) as *raw u64) as u64,
+            u64(0)
+        )
+        if rc_s1 != u64(0) || sysctl_len != u64(7) ||
+           sysctl_out[0] != u8(68) || sysctl_out[1] != u8(97) || sysctl_out[5] != u8(110) {
+            fail_darwin(u64(21))
+        }
+
+        mib_buf[0] = i32(6)
+        mib_buf[1] = i32(2)
+        sysctl_len = u64(64)
+        rc_s2 := darwin_syscall5(
+            MAC_SYSCTL,
+            (($&mib_buf[0]) as *raw i32) as u64,
+            u64(2),
+            (($&sysctl_out[0]) as *raw u8) as u64,
+            (($&sysctl_len) as *raw u64) as u64,
+            u64(0)
+        )
+        if rc_s2 != u64(0) || sysctl_len != u64(10) ||
+           sysctl_out[0] != u8(77) || sysctl_out[6] != u8(55) {
+            fail_darwin(u64(22))
+        }
+
+        // 3. Verify XNU Mach traps: task_self, thread_self, host_self, timebase_info, reply_port, inline RPC & OOL CoW 4K transfer
+        task_p := arch.syscall1(MACH_TRAP_TASK_SELF, u64(0))
+        thrd_p := arch.syscall1(MACH_TRAP_THREAD_SELF, u64(0))
+        host_p := arch.syscall1(MACH_TRAP_HOST_SELF, u64(0))
+        if task_p != u64(1) || thrd_p != u64(2) || host_p != u64(3) {
+            fail_darwin(u64(31))
+        }
+
+        if arch.syscall1(MACH_TRAP_TIMEBASE_INFO, (($&tb_info[0]) as *raw u32) as u64) != u64(0) {
+            fail_darwin(u64(32))
+        }
+        if tb_info[0] != u32(1) || tb_info[1] != u32(1) {
+            fail_darwin(u64(33))
+        }
+
+        reply_p := arch.syscall1(MACH_TRAP_REPLY_PORT, u64(0))
+        if reply_p < u64(4) {
+            fail_darwin(u64(34))
+        }
+
+        // 3a. Inline Mach RPC ping to host_self (port 3) with MAKE_SEND_ONCE on reply_p
+        mb := (($&mach_buf[0]) as *raw u8) as u64
+        for zi in 0:96 { mach_buf[zi] = u8(0) }
+        bits_ping := u32(MACH_MSG_TYPE_COPY_SEND) | (u32(MACH_MSG_TYPE_MAKE_SEND_ONCE) << u32(8))
+        *((mb + u64(0)) as *raw u32) = bits_ping
+        *((mb + u64(4)) as *raw u32) = u32(32)
+        *((mb + u64(8)) as *raw u32) = u32(host_p)
+        *((mb + u64(12)) as *raw u32) = u32(reply_p)
+        *((mb + u64(16)) as *raw u32) = u32(0)
+        *((mb + u64(20)) as *raw i32) = i32(MACH_RPC_HOST_PING)
+        *((mb + u64(24)) as *raw u64) = 0x12345678ABCDEF01u64
+
+        rc_ping := darwin_syscall5(
+            MACH_TRAP_MSG,
+            mb,
+            MACH_SEND_MSG | MACH_RCV_MSG,
+            u64(32),
+            u64(64),
+            reply_p
+        )
+        if rc_ping != u64(0) {
+            fail_darwin(u64(35))
+        }
+        if *((mb + u64(20)) as *raw i32) != i32(2100) ||
+           *((mb + u64(24)) as *raw u64) != 0x584E555F4D414348u64 {
+            fail_darwin(u64(36))
+        }
+
+        // 3b. Complex Mach OOL Descriptor (MACH_MSG_VIRTUAL_COPY) 4 KiB zero-copy CoW transfer + Ring 3 #PF split
+        tx_va := arch.syscall2(MAC_MMAP, u64(0), u64(4096))
+        if tx_va < u64(0x0000008010000000) {
+            fail_darwin(u64(37))
+        }
+        *(tx_va as *raw u64) = 0x214C4F4F4843414Du64 // "MACHOOL!"
+        *((tx_va + u64(8)) as *raw u64) = 0xCAFEBABE55667788u64
+        *((tx_va + u64(4088)) as *raw u64) = 0xA5A5F0F013572468u64
+
+        for zj in 0:96 { mach_buf[zj] = u8(0) }
+        bits_ool := u32(MACH_MSGH_BITS_COMPLEX) | u32(MACH_MSG_TYPE_COPY_SEND) | (u32(MACH_MSG_TYPE_MAKE_SEND_ONCE) << u32(8))
+        *((mb + u64(0)) as *raw u32) = bits_ool
+        *((mb + u64(4)) as *raw u32) = u32(44)
+        *((mb + u64(8)) as *raw u32) = u32(host_p)
+        *((mb + u64(12)) as *raw u32) = u32(reply_p)
+        *((mb + u64(16)) as *raw u32) = u32(0)
+        *((mb + u64(20)) as *raw i32) = i32(MACH_RPC_OOL_COW_ECHO)
+        // MachMsgBody (descriptor_count = 1) at +24
+        *((mb + u64(24)) as *raw u32) = u32(1)
+        // MachMsgOolDescriptor (16 bytes) at +28
+        *((mb + u64(28)) as *raw u64) = tx_va
+        *((mb + u64(36)) as *raw u32) = u32(4096)
+        *((mb + u64(40)) as *raw u8) = u8(0)
+        *((mb + u64(41)) as *raw u8) = u8(MACH_MSG_VIRTUAL_COPY)
+        *((mb + u64(42)) as *raw u8) = u8(0)
+        *((mb + u64(43)) as *raw u8) = u8(MACH_MSG_OOL_DESCRIPTOR)
+
+        rc_ool := darwin_syscall5(
+            MACH_TRAP_MSG,
+            mb,
+            MACH_SEND_MSG | MACH_RCV_MSG,
+            u64(44),
+            u64(64),
+            reply_p
+        )
+        if rc_ool != u64(0) {
+            fail_darwin(u64(38))
+        }
+        rx_va := *((mb + u64(28)) as *raw u64)
+        rx_sz := *((mb + u64(36)) as *raw u32)
+        if rx_va == u64(0) || rx_va == tx_va || rx_sz != u32(4096) {
+            fail_darwin(u64(39))
+        }
+        if *(rx_va as *raw u64) != 0x214C4F4F4843414Du64 ||
+           *((rx_va + u64(8)) as *raw u64) != 0xCAFEBABE55667788u64 ||
+           *((rx_va + u64(4088)) as *raw u64) != 0xA5A5F0F013572468u64 {
+            fail_darwin(u64(40))
+        }
+
+        // Write to rx_va -> triggers genuine Ring 3 CoW #PF split; tx_va must stay untouched!
+        *(rx_va as *raw u64) = 0x9988776655443322u64
+        if *(rx_va as *raw u64) != 0x9988776655443322u64 ||
+           *(tx_va as *raw u64) != 0x214C4F4F4843414Du64 {
+            fail_darwin(u64(41))
+        }
+
+        _ := arch.syscall2(MAC_MUNMAP, rx_va, u64(4096))
+        _ := arch.syscall2(MAC_MUNMAP, tx_va, u64(4096))
+        if arch.syscall2(MACH_TRAP_PORT_DEALLOC, task_p, reply_p) != u64(0) {
+            fail_darwin(u64(42))
+        }
+
+        // 4. Verify Darwin BSD kqueue (0x0200016A) + kevent64 (0x02000171) over Pipe + EVFILT_USER
+        kq := arch.syscall1(MAC_KQUEUE, u64(0))
+        if kq < u64(3) || kq >= u64(32) {
+            fail_darwin(u64(51))
+        }
+        if arch.syscall2(LNX_PIPE2, (($&pipe_fds[0]) as *raw u32) as u64, u64(0)) != u64(0) {
+            fail_darwin(u64(52))
+        }
+        rfd := u64(pipe_fds[0])
+        wfd := u64(pipe_fds[1])
+
+        chg_list[0] = Kevent64User{
+            ident: rfd,
+            filter: i16(EVFILT_READ),
+            flags: u16(EV_ADD | EV_CLEAR),
+            fflags: u32(0),
+            data: i64(0),
+            udata: 0x1111222233334444u64,
+            ext0: u64(0),
+            ext1: u64(0)
+        }
+        chg_list[1] = Kevent64User{
+            ident: u64(0x777),
+            filter: i16(EVFILT_USER),
+            flags: u16(EV_ADD | EV_ONESHOT),
+            fflags: u32(0),
+            data: i64(0),
+            udata: 0x5555666677778888u64,
+            ext0: u64(0),
+            ext1: u64(0)
+        }
+        rc_reg := darwin_syscall5(
+            MAC_KEVENT64,
+            kq,
+            (($&chg_list[0]) as *raw Kevent64User) as u64,
+            u64(2),
+            u64(0),
+            u64(0)
+        )
+        if rc_reg != u64(0) {
+            fail_darwin(u64(53))
+        }
+
+        // Write 16 bytes into pipe_wfd via Darwin MAC_WRITE
+        if arch.syscall3(MAC_WRITE, wfd, ((&pipe_payload[0]) as *raw u8) as u64, u64(16)) != u64(16) {
+            fail_darwin(u64(54))
+        }
+
+        // Trigger EVFILT_USER (ident=0x777) and harvest both ready events in one kevent64 call!
+        chg_list[0] = Kevent64User{
+            ident: u64(0x777),
+            filter: i16(EVFILT_USER),
+            flags: u16(0),
+            fflags: u32(NOTE_FFCOPY | NOTE_TRIGGER | 0x42),
+            data: i64(0),
+            udata: u64(0),
+            ext0: u64(0),
+            ext1: u64(0)
+        }
+        nev := darwin_syscall5(
+            MAC_KEVENT64,
+            kq,
+            (($&chg_list[0]) as *raw Kevent64User) as u64,
+            u64(1),
+            (($&evt_list[0]) as *raw Kevent64User) as u64,
+            u64(4)
+        )
+        if nev != u64(2) {
+            fail_darwin(u64(55))
+        }
+        if evt_list[0].ident != rfd || evt_list[0].data != i64(16) || evt_list[0].udata != 0x1111222233334444u64 {
+            fail_darwin(u64(56))
+        }
+        if evt_list[1].ident != u64(0x777) || evt_list[1].fflags != u32(0x42) || evt_list[1].udata != 0x5555666677778888u64 {
+            fail_darwin(u64(57))
+        }
+
+        _ := arch.syscall1(MAC_CLOSE, rfd)
+        _ := arch.syscall1(MAC_CLOSE, wfd)
+        _ := arch.syscall1(MAC_CLOSE, kq)
+
+        // 5. Verify Darwin Code Signing status (MAC_CSOPS = 0x020000A9) -> CS_VALID | CS_HARD | CS_RUNTIME
+        cs_flags_out = u32(0)
+        rc_cs := darwin_syscall5(MAC_CSOPS, u64(0), u64(0), (($&cs_flags_out) as *raw u32) as u64, u64(4), u64(0))
+        if rc_cs != u64(0) || (cs_flags_out & u32(0x00010101)) != u32(0x00010101) {
+            fail_darwin(u64(61))
+        }
+
+        // 6. Verify Apple Seatbelt MAC syscall (MAC_SYSCALL = 0x0200017D, profile 2 = kSBXProfileNoWriteExceptTemporary)
+        if darwin_syscall5(MAC_SYSCALL, u64(0), u64(0), u64(2), u64(0), u64(0)) != u64(0) {
+            fail_darwin(u64(62))
+        }
+        if darwin_syscall5(MAC_SYSCALL, u64(0), u64(1), u64(2), ((&sbx_tmp_path[0]) as *raw u8) as u64, u64(0)) != u64(0) {
+            fail_darwin(u64(63))
+        }
+        if darwin_syscall5(MAC_SYSCALL, u64(0), u64(1), u64(2), ((&sbx_etc_path[0]) as *raw u8) as u64, u64(0)) != 0xFFFFFFFFFFFFFFFFu64 {
+            fail_darwin(u64(64))
+        }
+        _ := darwin_syscall5(MAC_SYSCALL, u64(0), u64(2), u64(0), u64(0), u64(0))
+
+        // 7. Verify launchd Mach Bootstrap lookup for "com.apple.WindowServer" via MACH_RPC_BOOTSTRAP_LOOKUP
+        rep2 := arch.syscall1(MACH_TRAP_REPLY_PORT, u64(0))
+        if rep2 < u64(4) {
+            fail_darwin(u64(65))
+        }
+        for zk in 0:96 { mach_buf[zk] = u8(0) }
+        *((mb + u64(0)) as *raw u32) = bits_ping
+        *((mb + u64(4)) as *raw u32) = u32(24 + 22)
+        *((mb + u64(8)) as *raw u32) = u32(host_p)
+        *((mb + u64(12)) as *raw u32) = u32(rep2)
+        *((mb + u64(20)) as *raw i32) = i32(MACH_RPC_BOOTSTRAP_LOOKUP)
+        for wi in 0:22 {
+            *((mb + u64(24 + wi)) as *raw u8) = ws_svc_name[wi]
+        }
+        if darwin_syscall5(MACH_TRAP_MSG, mb, MACH_SEND_MSG | MACH_RCV_MSG, u64(46), u64(64), rep2) != u64(0) {
+            fail_darwin(u64(66))
+        }
+        ws_port := *((mb + u64(24)) as *raw u32)
+        if ws_port < u32(4) {
+            fail_darwin(u64(67))
+        }
+        _ := arch.syscall2(MACH_TRAP_PORT_DEALLOC, task_p, rep2)
+    }
+
+    _ := arch.syscall1(MAC_EXIT, u64(0))
+    while true {
+        arch.pause()
+    }
+}
+
+fn main() int {
+    << 0
+}
