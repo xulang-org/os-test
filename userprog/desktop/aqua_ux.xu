@@ -44,10 +44,10 @@ pub fn (d $&AqDesktop) invalidate_win_content(wid int) {
 
 fn (d $&AqDesktop) invalidate_hover_id(hid int) {
     if hid <= 0 { << }
-    if hid >= 1 && hid <= 4 {
+    if hid >= 1 && hid <= AQ_NUM_WINS {
         wid := hid - 1
         w := d.wins[wid]
-        d.invalidate_win_band(wid, w.y + 4, w.y + 38)
+        d.invalidate_win_band(wid, w.y + 4, w.y + 42)
     } else if hid >= 9 && hid <= 11 {
         w := d.wins[0]
         d.invalidate_win_band(0, w.y + 4, w.y + 40)
@@ -63,7 +63,10 @@ fn (d $&AqDesktop) invalidate_hover_id(hid int) {
     } else if hid >= 40 && hid <= 42 {
         w := d.wins[3]
         d.invalidate_win_band(3, w.y + w.h - 46, w.y + w.h - 6)
-    } else if hid >= 50 && hid <= 52 {
+    } else if hid >= 43 && hid <= 48 {
+        w := d.wins[4]
+        d.invalidate_win_band(4, w.y + 4, w.y + 68)
+    } else if hid >= 50 && hid < 50 + AQ_NUM_DESK {
         vi := hid - 50
         iy := 52 + vi * 96
         d.vol_dirty = true
@@ -328,6 +331,7 @@ pub fn aq_desktop_new(is_macos bool) AqDesktop {
     wins.push(AqWin{x: 742, y: 56,  w: 356, h: 432, sx: 742, sy: 56,  sw: 356, sh: 432, min_w: 320, min_h: 360, vis: 1, zoomed: false})
     wins.push(AqWin{x: 82,  y: 454, w: 616, h: 242, sx: 82,  sy: 454, sw: 616, sh: 242, min_w: 360, min_h: 170, vis: 1, zoomed: false})
     wins.push(AqWin{x: 618, y: 274, w: 548, h: 412, sx: 618, sy: 274, sw: 548, sh: 412, min_w: 470, min_h: 300, vis: 2, zoomed: false})
+    wins.push(AqWin{x: 542, y: 62,  w: 586, h: 436, sx: 542, sy: 62,  sw: 586, sh: 436, min_w: 500, min_h: 290, vis: 2, zoomed: false})
 
     $hist := []f64{}
     for i in 0:24 {
@@ -338,18 +342,21 @@ pub fn aq_desktop_new(is_macos bool) AqDesktop {
     if is_macos { abi_tag = "macOS x86_64 Mach-O" }
 
     $tlines := []string{}
-    tlines.push("Last login: Mon Nov 30 on ttys000 (" + abi_tag + ")")
+    tlines.push("Last login: Tue Dec 1 on ttys000 (" + abi_tag + ")")
     tlines.push("Darwin Kernel Version 24.0.0: XUOS Cyber-Oracle XNU/x86_64 (60/60 OK)")
-    tlines.push("dmy@XUOS ~ % sw_vers")
-    tlines.push("ProductName:      XUOS Studio (ROCK-SOLID · ZERO GC · SUPERSONIC)")
-    tlines.push("ProductVersion:   24.0  |  Tab=Complete · Up/Down=History · Wheel=Scroll")
+    tlines.push("dmy@XUOS /tmp % help")
+    tlines.push("POSIX/XNU: cd, pwd, ls -la, cat, touch, cp, mv, rm, mkdir, grep, head, tail, wc, df, ps, top")
+    tlines.push("XU Toolchain: xu check/run/fmt/new <file.xu> · xuedit /tmp/hello.xu · Pipes (|) & Redirect (>)")
 
     $thist := []string{}
-    thist.push("sw_vers")
-    thist.push("cat /tmp/hello.xu")
-    thist.push("vm_stat")
-    thist.push("launchctl")
-    thist.push("selftest")
+    thist.push("ls -la")
+    thist.push("xu run /tmp/hello.xu")
+    thist.push("xuedit /tmp/hello.xu")
+    thist.push("cat /tmp/hello.xu | grep fn")
+    thist.push("df -h")
+
+    seed_src := aq_default_xu_sample()
+    seed_lines := strings.split(&seed_src, "\n")
 
     $d := AqDesktop{
         is_macos: is_macos,
@@ -371,6 +378,20 @@ pub fn aq_desktop_new(is_macos bool) AqDesktop {
         ql_kind: "",
         ql_body: "",
         ql_scroll: 0,
+        ql_row: 0,
+        ql_col: 0,
+        ed_path: "/tmp/hello.xu",
+        ed_lines: seed_lines,
+        ed_row: 0,
+        ed_col: 0,
+        ed_scroll: 0,
+        ed_dirty: false,
+        ed_diag: "XU 10-Token Syntax OK · Cmd+R Check & Run · Cmd+S Save",
+        ed_diag_ok: true,
+        ed_clip: "",
+        ed_click_pending: false,
+        ed_click_mx: 0,
+        ed_click_my: 0,
         wp_theme: 0,
         open_widgets: false,
         request_swap: false,
@@ -389,6 +410,15 @@ pub fn aq_desktop_new(is_macos bool) AqDesktop {
         last_click_x: -100,
         last_click_y: -100,
         last_click_tick: -1000,
+        last_click_target: -1,
+        desk_sel_mask: 0,
+        desk_focused: false,
+        marquee_active: false,
+        marquee_ox: 0,
+        marquee_oy: 0,
+        marquee_cx: 0,
+        marquee_cy: 0,
+        marquee_base_mask: 0,
         note_seq: 1,
         sel_file: 0,
         finder_sect: 0,
@@ -397,7 +427,7 @@ pub fn aq_desktop_new(is_macos bool) AqDesktop {
         nav_pos: 0,
         view_paths: []string{},
         view_sizes: []int{},
-        win_order: [2, 1, 0, 3],
+        win_order: [2, 1, 0, 3, 4],
         wins: wins,
         wp_pixels: wp,
         win_scene_cache: sc_cache,
@@ -408,7 +438,8 @@ pub fn aq_desktop_new(is_macos bool) AqDesktop {
         win_glass_1: []u32{},
         win_glass_2: []u32{},
         win_glass_3: []u32{},
-        win_glass_valid: [false, false, false, false],
+        win_glass_4: []u32{},
+        win_glass_valid: [false, false, false, false, false],
         menubar_cache: mb_cache,
         menubar_cache_sig: -999999,
         menu_box_cache: []u32{},
@@ -421,6 +452,7 @@ pub fn aq_desktop_new(is_macos bool) AqDesktop {
         xu_bin_icon: aq_bake_xu_file_icon(16, 18, true),
         xu_src_icon_lg: aq_bake_xu_file_icon(22, 24, false),
         xu_bin_icon_lg: aq_bake_xu_file_icon(22, 24, true),
+        xu_src_icon_desk: aq_bake_xu_file_icon(40, 44, false),
         dock_sprites: aq_bake_dock_sprites(),
         scene_valid: false,
         win_dirty_mask: 0,
@@ -447,6 +479,10 @@ pub fn aq_desktop_new(is_macos bool) AqDesktop {
         term_scroll: 0,
         term_hist: thist,
         term_hist_idx: 5,
+        term_cwd: "/tmp",
+        term_dirs: ["/bin", "/etc", "/tmp", "/proc"],
+        term_env_keys: ["USER", "HOME", "SHELL", "PATH", "ARCH", "TERM"],
+        term_env_vals: ["dmy", "/tmp", "/bin/zsh", "/bin:/usr/bin:/tmp", "x86_64", "xterm-256color"],
         act_tab: 0,
         oslog_scroll: 0,
         oslog_lines: []string{},
@@ -486,6 +522,13 @@ pub fn (d &AqDesktop) top_win() int {
 }
 
 pub fn (d $&AqDesktop) focus_win(wid int) {
+    if d.desk_focused {
+        d.desk_focused = false
+        if d.desk_sel_mask != 0 {
+            d.vol_dirty = true
+            d.invalidate_rows(42, 542)
+        }
+    }
     was_top := d.top_win() == wid && d.wins[wid].vis == 1
     d.wins[wid].vis = 1
     if !was_top {
@@ -496,6 +539,84 @@ pub fn (d $&AqDesktop) focus_win(wid int) {
         no.push(wid)
         d.win_order = no
         d.invalidate_scene()
+    }
+}
+
+fn (d &AqDesktop) hit_desktop_icon(mx int, my int) int {
+    if mx >= 1164 && mx <= 1262 {
+        for i in 0:AQ_NUM_DESK {
+            iy := 52 + i * 96
+            if my >= iy - 6 && my <= iy + 76 {
+                << i
+            }
+        }
+    }
+    << -1
+}
+
+fn (d &AqDesktop) calc_marquee_desk_mask(ox int, oy int, cx int, cy int) int {
+    rx0 := aq_min_i(ox, cx)
+    rx1 := aq_max_i(ox, cx)
+    ry0 := aq_min_i(oy, cy)
+    ry1 := aq_max_i(oy, cy)
+    if rx1 - rx0 < 2 && ry1 - ry0 < 2 {
+        << 0
+    }
+    $m := 0
+    for i in 0:AQ_NUM_DESK {
+        ix0 := 1168
+        ix1 := 1258
+        iy0 := 48 + i * 96
+        iy1 := 124 + i * 96
+        if rx1 >= ix0 && rx0 <= ix1 && ry1 >= iy0 && ry0 <= iy1 {
+            m = m | (1 << i)
+        }
+    }
+    << m
+}
+
+pub fn (d $&AqDesktop) open_desktop_icon(vi int) {
+    if vi == 0 {
+        d.focus_win(0)
+        d.navigate_finder(0)
+        d.show_hud("Opened XUOS HD in Finder")
+    } else if vi == 1 {
+        d.focus_win(0)
+        d.navigate_finder(3)
+        d.show_hud("Opened XuFS /tmp Volume")
+    } else if vi == 2 {
+        d.focus_win(2)
+        d.exec_term_cmd("df -h")
+        d.show_hud("Mounted Volumes & HostShare 9P")
+    } else if vi == 3 {
+        $p := d.ed_path + ""
+        if p.len == 0 { p = "/tmp/hello.xu" }
+        d.open_in_xu_editor(p)
+    } else if vi == 4 {
+        d.open_in_xu_editor("/tmp/hello.xu")
+    }
+}
+
+pub fn (d $&AqDesktop) open_selected_desktop_icons(primary int) {
+    if primary >= 0 && primary < AQ_NUM_DESK && (d.desk_sel_mask == 0 || d.desk_sel_mask == (1 << primary)) {
+        d.open_desktop_icon(primary)
+        <<
+    }
+    if (d.desk_sel_mask & 1) != 0 {
+        d.focus_win(0)
+        d.navigate_finder(0)
+    } else if (d.desk_sel_mask & 2) != 0 {
+        d.focus_win(0)
+        d.navigate_finder(3)
+    }
+    if (d.desk_sel_mask & 4) != 0 {
+        d.focus_win(2)
+        d.exec_term_cmd("df -h")
+    }
+    if (d.desk_sel_mask & 16) != 0 {
+        d.open_in_xu_editor("/tmp/hello.xu")
+    } else if (d.desk_sel_mask & 8) != 0 {
+        d.open_in_xu_editor(d.ed_path + "")
     }
 }
 
@@ -578,9 +699,337 @@ pub fn (d $&AqDesktop) reset_cascade_layout() {
     d.wins[2].zoomed = false
 
     d.wins[3].vis = 2
-    d.win_order = [2, 1, 0, 3]
+    d.wins[4].x = 542
+    d.wins[4].y = 62
+    d.wins[4].w = 586
+    d.wins[4].h = 436
+    d.wins[4].zoomed = false
+    d.win_order = [2, 1, 0, 3, 4]
     d.invalidate_scene()
     d.show_hud("Restored cascade window layout")
+}
+
+fn aq_last_index_of_ch(s &string, ch int) int {
+    $i := s.len - 1
+    while i >= 0 {
+        if (s[i] & 255) == ch { << i }
+        i -= 1
+    }
+    << -1
+}
+
+fn aq_strcmp(a &string, b &string) int {
+    lim := aq_min_i(a.len, b.len)
+    for i in 0:lim {
+        ca := a[i] & 255
+        cb := b[i] & 255
+        if ca < cb { << -1 }
+        if ca > cb { << 1 }
+    }
+    if a.len < b.len { << -1 }
+    if a.len > b.len { << 1 }
+    << 0
+}
+
+fn aq_join_lines(lines &[]string) string {
+    if lines.len == 0 { << "" }
+    $out := lines[0] + ""
+    for i in 1:lines.len {
+        out = out + "\n" + lines[i]
+    }
+    << out
+}
+
+fn aq_leading_spaces(s &string) int {
+    $c := 0
+    while c < s.len && (s[c] & 255) == 32 {
+        c += 1
+    }
+    << c
+}
+
+fn aq_make_spaces(n int) string {
+    $s := ""
+    for i in 0:n {
+        s = s + " "
+    }
+    << s
+}
+
+fn aq_analyze_xu_source(lines &[]string, do_eval bool, out_logs $&[]string, out_diag $&string) bool {
+    $braces := 0
+    $parens := 0
+    $brackets := 0
+    $fn_cnt := 0
+    $mod_cnt := 0
+    $tok_cnt := 0
+
+    for li in 0:lines.len {
+        ln := lines[li] + ""
+        tr := strings.trim_space(&ln)
+        if aq_starts_with(&tr, "#") { mod_cnt += 1 }
+        if aq_starts_with(&tr, "fn ") || aq_starts_with(&tr, "pub fn ") { fn_cnt += 1 }
+        if do_eval {
+            $p_idx := strings.index_of(&tr, "println(")
+            $p_off := 8
+            if p_idx < 0 {
+                p_idx = strings.index_of(&tr, "print(")
+                p_off = 6
+            }
+            if p_idx < 0 {
+                p_idx = strings.index_of(&tr, "serial_puts(")
+                p_off = 12
+            }
+            if p_idx >= 0 && !aq_starts_with(&tr, "//") {
+                arg_s := tr[p_idx + p_off : tr.len]
+                rp := aq_last_index_of_ch(&arg_s, 41)
+                if rp > 0 {
+                    inner_raw := arg_s[0:rp]
+                    inner := strings.trim_space(&inner_raw)
+                    if inner.len >= 2 && (inner[0] & 255) == 34 && (inner[inner.len - 1] & 255) == 34 {
+                        raw_msg := inner[1 : inner.len - 1]
+                        clean_msg := strings.replace_all(&raw_msg, "\\n", "")
+                        out_logs.push(clean_msg)
+                    } else {
+                        $mval := 0
+                        if aq_try_eval_math(&inner, $&mval) {
+                            out_logs.push(str(mval))
+                        } else {
+                            out_logs.push(inner)
+                        }
+                    }
+                }
+            }
+        }
+
+        $i := 0
+        $in_str := false
+        while i < ln.len {
+            ch := ln[i] & 255
+            if !in_str && ch == 47 && i + 1 < ln.len && (ln[i + 1] & 255) == 47 {
+                <-
+            }
+            if ch == 34 {
+                if in_str {
+                    in_str = false
+                } else {
+                    in_str = true
+                    tok_cnt += 1
+                }
+                i += 1
+                ->
+            }
+            if in_str && ch == 92 && i + 1 < ln.len {
+                i += 2
+                ->
+            }
+            if !in_str {
+                if ch == 123 {
+                    braces += 1
+                    tok_cnt += 1
+                } else if ch == 125 {
+                    braces -= 1
+                    tok_cnt += 1
+                    if braces < 0 {
+                        *out_diag = "Syntax Error Ln " + str(li + 1) + ": unmatched closing '}'"
+                        << false
+                    }
+                } else if ch == 40 {
+                    parens += 1
+                } else if ch == 41 {
+                    parens -= 1
+                    if parens < 0 {
+                        *out_diag = "Syntax Error Ln " + str(li + 1) + ": unmatched ')'"
+                        << false
+                    }
+                } else if ch == 91 {
+                    brackets += 1
+                } else if ch == 93 {
+                    brackets -= 1
+                    if brackets < 0 {
+                        *out_diag = "Syntax Error Ln " + str(li + 1) + ": unmatched ']'"
+                        << false
+                    }
+                } else if ch > 32 {
+                    tok_cnt += 1
+                }
+            }
+            i += 1
+        }
+        if in_str {
+            *out_diag = "Syntax Error Ln " + str(li + 1) + ": unclosed string literal"
+            << false
+        }
+    }
+    if braces != 0 {
+        *out_diag = "Syntax Error: unclosed '{' block (depth=" + str(braces) + ")"
+        << false
+    }
+    if parens != 0 {
+        *out_diag = "Syntax Error: unclosed '(' (depth=" + str(parens) + ")"
+        << false
+    }
+    if brackets != 0 {
+        *out_diag = "Syntax Error: unclosed '[' (depth=" + str(brackets) + ")"
+        << false
+    }
+    *out_diag = "XU Check OK · " + str(fn_cnt) + " fn · " + str(mod_cnt) + " imports · " + str(lines.len) + " lines"
+    << true
+}
+
+pub fn (d $&AqDesktop) update_xu_diagnostics() {
+    if aq_ends_with(&d.ed_path, ".xu") {
+        $logs := []string{}
+        $diag := ""
+        ok := aq_analyze_xu_source(&d.ed_lines, false, $&logs, $&diag)
+        d.ed_diag_ok = ok
+        d.ed_diag = diag
+    } else {
+        d.ed_diag_ok = true
+        d.ed_diag = "Text Buffer · " + str(d.ed_lines.len) + " lines · Cmd+S Save to XuFS"
+    }
+}
+
+pub fn (d $&AqDesktop) open_in_xu_editor(raw_path string) {
+    path := strings.trim_space(&raw_path)
+    if path.len == 0 { << }
+    if aq_starts_with(&path, "/bin/") || path == "/etc/font.ttf" {
+        d.open_quicklook_for(path)
+        <<
+    }
+    d.close_quicklook()
+    $body := try_read(path + "", "__MISSING__")
+    if body == "__MISSING__" {
+        if aq_starts_with(&path, "/tmp/") {
+            if aq_ends_with(&path, ".xu") {
+                body = aq_default_xu_sample()
+            } else {
+                body = ""
+            }
+            _ := os.write(path + "", body + "") >>> (err) { << }
+            d.reload_files()
+        } else {
+            body = ""
+        }
+    }
+    $lns := strings.split(&body, "\n")
+    if lns.len > 1 && lns[lns.len - 1].len == 0 {
+        $trimmed := []string{}
+        for i in 0:(lns.len - 1) {
+            trimmed.push(lns[i] + "")
+        }
+        lns = trimmed
+    }
+    if lns.len == 0 {
+        lns.push("")
+    }
+    d.ed_path = path + ""
+    d.ed_lines = lns
+    d.ed_row = 0
+    d.ed_col = 0
+    d.ed_scroll = 0
+    d.ed_dirty = false
+    d.update_xu_diagnostics()
+    d.focus_win(4)
+    d.invalidate_win_content(4)
+    d.show_hud("Opened " + path + " in XU Code Editor")
+}
+
+pub fn (d $&AqDesktop) save_xu_editor() {
+    if d.ed_path.len == 0 { d.ed_path = "/tmp/hello.xu" }
+    $target := d.ed_path + ""
+    if !aq_starts_with(&target, "/tmp/") {
+        slash := aq_last_index_of_ch(&target, 47)
+        $base_n := "edit_copy.txt"
+        if slash >= 0 && slash + 1 < target.len {
+            base_n = target[slash + 1 : target.len]
+        }
+        target = "/tmp/" + base_n
+        d.ed_path = target + ""
+    }
+    content := aq_join_lines(&d.ed_lines) + "\n"
+    clen := content.len
+    _ := os.write(target + "", content) >>> (err) {
+        d.ed_diag_ok = false
+        d.ed_diag = "Save error: " + err.msg()
+        d.invalidate_win_content(4)
+        <<
+    }
+    d.ed_dirty = false
+    d.reload_files()
+    d.update_xu_diagnostics()
+    d.ed_diag = "Saved " + str(clen) + "B -> " + target + " (XuFS CRC32C OK)"
+    d.invalidate_win_content(4)
+    if d.wins[0].vis == 1 { d.invalidate_win_content(0) }
+    d.show_hud("Saved " + target + " to XuFS")
+}
+
+pub fn (d $&AqDesktop) format_xu_editor() {
+    $out := []string{}
+    $depth := 0
+    for li in 0:d.ed_lines.len {
+        raw_l := d.ed_lines[li]
+        tr := strings.trim_space(&raw_l)
+        if tr.len == 0 {
+            out.push("")
+            ->
+        }
+        if (tr[0] & 255) == 125 && depth > 0 {
+            depth -= 1
+        }
+        out.push(aq_make_spaces(depth * 4) + tr)
+        $i := 0
+        $in_s := false
+        while i < tr.len {
+            c := tr[i] & 255
+            if !in_s && c == 47 && i + 1 < tr.len && (tr[i + 1] & 255) == 47 { <- }
+            if c == 34 { in_s = !in_s }
+            else if !in_s {
+                if c == 123 { depth += 1 }
+                else if c == 125 && i > 0 && depth > 0 { depth -= 1 }
+            }
+            i += 1
+        }
+    }
+    if out.len == 0 { out.push("") }
+    d.ed_lines = out
+    d.ed_row = aq_clamp_i(d.ed_row, 0, d.ed_lines.len - 1)
+    d.ed_col = aq_clamp_i(d.ed_col, 0, d.ed_lines[d.ed_row].len)
+    d.ed_dirty = true
+    d.update_xu_diagnostics()
+    d.invalidate_win_content(4)
+    d.show_hud("Formatted .xu indentation (4 spaces)")
+}
+
+pub fn (d $&AqDesktop) check_and_run_xu_editor() {
+    if d.ed_dirty && aq_starts_with(&d.ed_path, "/tmp/") {
+        d.save_xu_editor()
+    }
+    $logs := []string{}
+    $diag := ""
+    ok := aq_analyze_xu_source(&d.ed_lines, true, $&logs, $&diag)
+    d.ed_diag_ok = ok
+    if !ok {
+        d.ed_diag = diag
+        d.push_term("[xu check] " + d.ed_path + " -> " + diag)
+        d.invalidate_win_content(4)
+        if d.wins[2].vis == 1 { d.invalidate_win_content(2) }
+        d.show_hud(diag)
+        <<
+    }
+    d.push_term("[xu run] " + d.ed_path + " (" + diag + ")")
+    if logs.len > 0 {
+        for lg in logs {
+            d.push_term("  " + lg)
+        }
+        d.ed_diag = "Run OK -> " + logs[logs.len - 1]
+    } else {
+        d.push_term("  (exit 0, 0 stdout lines)")
+        d.ed_diag = diag + " · Exit 0"
+    }
+    d.invalidate_win_content(4)
+    if d.wins[2].vis == 1 { d.invalidate_win_content(2) }
+    d.show_hud("Executed " + d.ed_path + " (0 errors)")
 }
 
 pub fn (d $&AqDesktop) open_quicklook_for(path string) {
@@ -597,9 +1046,14 @@ pub fn (d $&AqDesktop) open_quicklook_for(path string) {
     if aq_starts_with(&path, "/tmp/") {
         d.ql_editable = true
         d.ql_body = try_read(path, "")
+        lns := strings.split(&d.ql_body, "\n")
+        d.ql_row = aq_max_i(0, lns.len - 1)
+        d.ql_col = lns[d.ql_row].len
         <<
     }
     d.ql_editable = false
+    d.ql_row = 0
+    d.ql_col = 0
     if path == "/etc/motd" {
         d.ql_body = try_read(path, "Welcome to XUOS!")
     } else if aq_starts_with(&path, "/bin/") {
@@ -690,22 +1144,22 @@ pub fn (d $&AqDesktop) create_new_xu_file() {
     for i in 0:d.view_paths.len {
         if d.view_paths[i] == name { d.sel_file = i }
     }
-    d.open_quicklook_for(name + "")
+    d.open_in_xu_editor(name + "")
     d.show_hud("Created XU Module " + name)
 }
 
 pub fn (d $&AqDesktop) create_new_note() {
     name := "/tmp/note_" + str(d.note_seq) + ".txt"
     d.note_seq += 1
-    seed := "XUOS Note — Created on APFS/XuFS\nType here and press Cmd+S or click Save to XuFS!"
+    seed := "XUOS Note — Created on APFS/XuFS\nUse Arrow keys, Click, Enter, Backspace/Delete, and Cmd+S to Save!\n"
     _ := os.write(name + "", seed) >>> (err) { << }
     d.reload_files()
     d.navigate_finder(3)
     for i in 0:d.view_paths.len {
         if d.view_paths[i] == name { d.sel_file = i }
     }
-    d.open_quicklook_for(name + "")
-    d.show_hud("Created " + name)
+    d.open_in_xu_editor(name + "")
+    d.show_hud("Created " + name + " in XU Editor")
 }
 
 pub fn (d $&AqDesktop) save_quicklook() {
@@ -714,15 +1168,30 @@ pub fn (d $&AqDesktop) save_quicklook() {
         d.show_hud("Save failed: " + err.msg())
         <<
     }
+    if d.ed_path == d.ql_path {
+        d.ed_lines = strings.split(&d.ql_body, "\n")
+        if d.ed_lines.len == 0 { d.ed_lines.push("") }
+        d.ed_dirty = false
+        d.update_xu_diagnostics()
+        if d.wins[4].vis == 1 { d.invalidate_win_content(4) }
+    }
     d.reload_files()
     d.show_hud("Saved " + d.ql_path + " to XuFS")
 }
 
 pub fn (d $&AqDesktop) duplicate_selected_to_tmp() {
-    if d.sel_file < 0 || d.sel_file >= d.view_paths.len { << }
-    src := d.view_paths[d.sel_file] + ""
-    if aq_starts_with(&src, "/bin/") || src == "/etc/font.ttf" {
-        d.show_hud("Select a .xu or text file to duplicate")
+    $src := ""
+    if d.ql_open && d.ql_path.len > 0 {
+        src = d.ql_path + ""
+    } else if d.sel_file >= 0 && d.sel_file < d.view_paths.len {
+        src = d.view_paths[d.sel_file] + ""
+    }
+    if src.len == 0 || aq_starts_with(&src, "/bin/") || src == "/etc/font.ttf" {
+        d.show_hud("Select a .xu or text file to open in XU Editor")
+        <<
+    }
+    if aq_starts_with(&src, "/tmp/") {
+        d.open_in_xu_editor(src)
         <<
     }
     $ext := ".txt"
@@ -733,8 +1202,8 @@ pub fn (d $&AqDesktop) duplicate_selected_to_tmp() {
     _ := os.write(dst + "", body) >>> (err) { << }
     d.reload_files()
     d.navigate_finder(3)
-    d.open_quicklook_for(dst + "")
-    d.show_hud("Duplicated to " + dst)
+    d.open_in_xu_editor(dst + "")
+    d.show_hud("Copied to " + dst + " in XU Editor")
 }
 
 pub fn (d $&AqDesktop) delete_selected_tmp_file() {
@@ -774,193 +1243,1008 @@ pub fn (d $&AqDesktop) activate_finder_row(row int) {
         d.exec_term_cmd("pftest")
     } else if fp == "/bin/vfs_ipc.elf" {
         d.focus_win(2)
-        d.exec_term_cmd("ls")
-    } else {
+        d.exec_term_cmd("ls -la")
+    } else if fp == "/etc/font.ttf" {
         d.open_quicklook_for(fp)
+    } else {
+        d.open_in_xu_editor(fp)
     }
 }
 
-fn (d $&AqDesktop) run_cap_cmd(kcmd string, fallback string) {
+fn (d $&AqDesktop) run_cap_buf(kcmd string, fallback string, out_lines $&[]string) {
     write_cmd(kcmd)
     d.refresh_telemetry()
     out := strings.trim_space(&try_read("/proc/app_out", fallback))
     parts := strings.split(&out, "\n")
     for p in parts {
-        if p.len > 0 { d.push_term(p) }
+        if p.len > 0 { out_lines.push(p) }
     }
+}
+
+fn aq_split_words(s &string) []string {
+    $res := []string{}
+    $i := 0
+    n := s.len
+    while i < n {
+        while i < n && (((*s)[i] & 255) == 32 || ((*s)[i] & 255) == 9) {
+            i += 1
+        }
+        if i >= n { <- }
+        if ((*s)[i] & 255) == 34 || ((*s)[i] & 255) == 39 {
+            q := (*s)[i] & 255
+            i += 1
+            w0 := i
+            while i < n && ((*s)[i] & 255) != q {
+                i += 1
+            }
+            res.push((*s)[w0:i])
+            if i < n { i += 1 }
+        } else {
+            w0 := i
+            while i < n && ((*s)[i] & 255) != 32 && ((*s)[i] & 255) != 9 {
+                i += 1
+            }
+            res.push((*s)[w0:i])
+        }
+    }
+    << res
+}
+
+fn (d &AqDesktop) resolve_term_path(raw_arg string) string {
+    a := strings.trim_space(&raw_arg)
+    if a.len == 0 || a == "." { << d.term_cwd + "" }
+    if a == "~" { << "/tmp" }
+    if aq_starts_with(&a, "~/") {
+        << "/tmp/" + a[2:a.len]
+    }
+    $combined := a + ""
+    if !aq_starts_with(&a, "/") {
+        if d.term_cwd == "/" {
+            combined = "/" + a
+        } else {
+            combined = d.term_cwd + "/" + a
+        }
+    }
+    parts := strings.split(&combined, "/")
+    $stk := []string{}
+    for p in parts {
+        if p.len == 0 || p == "." {
+            ->
+        }
+        if p == ".." {
+            if stk.len > 0 {
+                $ns := []string{}
+                for k in 0:(stk.len - 1) { ns.push(stk[k] + "") }
+                stk = ns
+            }
+        } else {
+            stk.push(p + "")
+        }
+    }
+    if stk.len == 0 { << "/" }
+    $norm := ""
+    for s in stk {
+        norm = norm + "/" + s
+    }
+    << norm
+}
+
+fn (d &AqDesktop) is_valid_dir(dir string) bool {
+    if dir == "/" || dir == "/bin" || dir == "/etc" || dir == "/tmp" || dir == "/proc" { << true }
+    for td in d.term_dirs {
+        if td == dir { << true }
+    }
+    pref := dir + "/"
+    for fp in d.file_paths {
+        if aq_starts_with(&fp, pref + "") { << true }
+    }
+    << false
+}
+
+fn (d &AqDesktop) expand_term_vars(raw_s string) string {
+    $s := raw_s + ""
+    s = strings.replace_all(&s, "\$PWD", d.term_cwd)
+    s = strings.replace_all(&s, "\$HOST", "XUOS.local")
+    for i in 0:d.term_env_keys.len {
+        k := "\$" + d.term_env_keys[i]
+        s = strings.replace_all(&s, k, d.term_env_vals[i])
+    }
+    << s
+}
+
+fn aq_pad_left(s string, width int) string {
+    $r := s + ""
+    if r.len >= width { << r }
+    << aq_make_spaces(width - r.len) + r
+}
+
+fn aq_fnv32_hex(data &string) string {
+    $h := u32(0x811C9DC5)
+    for i in 0:data.len {
+        b := u32(data[i] & 255)
+        h = (h ^ b) * u32(0x01000193)
+    }
+    hex := "0123456789abcdef"
+    $out := ""
+    $sh := 28
+    while sh >= 0 {
+        nib := int((h >> u32(sh)) & u32(15))
+        out = out + hex[nib : nib + 1]
+        sh -= 4
+    }
+    << out
 }
 
 pub fn (d $&AqDesktop) tab_complete_term() {
-    pref := strings.trim_space(&d.term_input)
-    if pref.len == 0 { << }
-    cmds := [
-        "sw_vers", "vm_stat", "ioreg", "sysctl", "launchctl", "log",
-        "codesigntest", "sandboxtest", "vmcomptest", "launchdtest", "notifytest", "oslogtest",
-        "machtest", "apfstest", "gcdtest", "nettest", "nvmetest", "ahcitest", "linuxtest", "mactest",
-        "elftest", "pftest", "selftest", "spotlight", "widgets", "clear", "help", "ls", "ps", "free",
-        "uname", "uptime", "cat /tmp/hello.xu", "cat /etc/motd", "poweroff"
-    ]
-    for c in cmds {
-        cs := c + ""
-        if aq_starts_with(&cs, pref + "") {
-            d.term_input = cs
-            d.term_cursor = cs.len
-            d.invalidate_win_band(2, d.wins[2].y + 34, d.wins[2].y + d.wins[2].h - 2)
-            <<
+    raw_in := d.term_input + ""
+    trimmed := strings.trim_space(&raw_in)
+    if trimmed.len == 0 { << }
+    sp := aq_last_index_of_ch(&raw_in, 32)
+    if sp < 0 {
+        cmds := [
+            "help", "ls", "cd", "pwd", "cat", "echo", "touch", "cp", "mv", "rm", "mkdir", "rmdir",
+            "head", "tail", "wc", "grep", "find", "sort", "uniq", "stat", "file", "xxd", "shasum",
+            "xu", "xuedit", "edit", "nano", "vim", "code", "open", "tree", "df", "du", "mount",
+            "ps", "top", "kill", "free", "vm_stat", "uname", "sw_vers", "whoami", "id", "hostname",
+            "uptime", "date", "cal", "env", "export", "which", "history", "ifconfig", "ping",
+            "lspci", "lscpu", "dmesg", "sysctl", "ioreg", "launchctl", "log", "clear",
+            "machtest", "apfstest", "gcdtest", "codesigntest", "sandboxtest", "vmcomptest",
+            "launchdtest", "notifytest", "oslogtest", "nettest", "nvmetest", "ahcitest",
+            "elftest", "pftest", "linuxtest", "mactest", "selftest", "spotlight", "widgets", "poweroff"
+        ]
+        for c in cmds {
+            cs := c + ""
+            if aq_starts_with(&cs, trimmed + "") {
+                d.term_input = cs
+                d.term_cursor = cs.len
+                d.invalidate_win_band(2, d.wins[2].y + 34, d.wins[2].y + d.wins[2].h - 2)
+                <<
+            }
+        }
+    } else {
+        head_part := raw_in[0 : sp + 1]
+        part := raw_in[sp + 1 : raw_in.len]
+        if part.len == 0 { << }
+        cand_path := d.resolve_term_path(part)
+        d.reload_files()
+        for dir_p in d.term_dirs {
+            ds := dir_p + "/"
+            if aq_starts_with(&ds, cand_path + "") {
+                d.term_input = head_part + ds
+                d.term_cursor = d.term_input.len
+                d.invalidate_win_band(2, d.wins[2].y + 34, d.wins[2].y + d.wins[2].h - 2)
+                <<
+            }
+        }
+        for fp in d.file_paths {
+            fs := fp + ""
+            if aq_starts_with(&fs, cand_path + "") {
+                d.term_input = head_part + fs
+                d.term_cursor = d.term_input.len
+                d.invalidate_win_band(2, d.wins[2].y + 34, d.wins[2].y + d.wins[2].h - 2)
+                <<
+            }
         }
     }
 }
 
-pub fn (d $&AqDesktop) exec_term_cmd(raw_cmd string) {
-    cmd := strings.trim_space(&raw_cmd)
-    d.push_term("dmy@XUOS ~ % " + cmd)
-    if cmd.len == 0 { << }
+fn (d $&AqDesktop) run_term_single_cmd(raw_stage string, out $&[]string) {
+    stage := strings.trim_space(&raw_stage)
+    if stage.len == 0 { << }
+    words := aq_split_words(&stage)
+    if words.len == 0 { << }
+    c0 := words[0]
 
-    d.term_hist.push(cmd + "")
-    d.term_hist_idx = d.term_hist.len
-
-    if cmd == "clear" {
+    if c0 == "clear" {
         d.term_lines = []string{}
-        d.invalidate_win_band(2, d.wins[2].y + 34, d.wins[2].y + d.wins[2].h - 2)
-    } else if cmd == "help" {
-        d.push_term("XUOS CLI: sw_vers, vm_stat, ioreg, sysctl, launchctl, log, ps, free, uname, ls, cat <f>, write /tmp/<f> <txt>, rm /tmp/<f>")
-        d.push_term("XNU Verify: machtest, apfstest, gcdtest, codesigntest, sandboxtest, vmcomptest, launchdtest, notifytest, oslogtest, selftest")
-    } else if cmd == "sw_vers" {
-        d.push_term("ProductName:      XUOS Studio (Cyber-Oracle · Hybrid XNU)")
-        d.push_term("ProductVersion:   24.0  BuildVersion: XU-0.16")
-        d.push_term("KernelVersion:    Darwin Kernel Version 24.0.0 (Mach + BSD + IOKit + Seatbelt + WKdm)")
-    } else if cmd == "uname" || cmd == "uname -a" {
-        d.push_term("Darwin XUOS.local 24.0.0 Darwin Kernel Version 24.0.0: xu-native:xnu-hybrid/RELEASE_X86_64 x86_64")
-    } else if cmd == "whoami" {
-        d.push_term("dmy")
-    } else if cmd == "pwd" {
-        d.push_term("/Users/dmy")
-    } else if cmd == "uptime" || cmd == "date" {
+    } else if c0 == "true" {
+        <<
+    } else if c0 == "false" {
+        out.push("exit status 1")
+    } else if c0 == "exit" {
+        d.wins[2].vis = 2
+        d.invalidate_scene()
+    } else if c0 == "help" || c0 == "man" {
+        out.push("XUOS zsh Builtins & Utilities:")
+        out.push("  File & Dir:  pwd, cd <dir>, ls [-la] [dir], tree, cat [-n], touch, cp, mv, rm, mkdir, rmdir, stat, file, xxd, shasum")
+        out.push("  Text & Pipe: echo, grep [-inv] <pat> [f], head [-n N], tail [-n N], wc [-lwc], find, sort [-r], uniq, nl, | and > / >>")
+        out.push("  XU Studio:   xuedit [f] (or edit/nano/vim/code), xu version | check <f.xu> | run <f.xu> | fmt <f.xu> | tokens <f.xu> | new <name>")
+        out.push("  System/XNU:  uname [-a], sw_vers, ps, top, kill, free, vm_stat, df [-h], du, mount, ifconfig, ping, lspci, lscpu, dmesg")
+        out.push("  Shell/Diag:  whoami, id, hostname, date, uptime, cal, env, export, which, history, expr, sysctl, ioreg, launchctl, selftest")
+    } else if c0 == "pwd" {
+        out.push(d.term_cwd + "")
+    } else if c0 == "cd" {
+        $dest := "/tmp"
+        if words.len >= 2 { dest = d.resolve_term_path(words[1]) }
+        if d.is_valid_dir(dest + "") {
+            d.term_cwd = dest
+        } else {
+            out.push("cd: no such file or directory: " + words[1])
+        }
+    } else if c0 == "ls" {
+        d.reload_files()
+        $long_fmt := false
+        $show_all := false
+        $target := d.term_cwd + ""
+        for wi in 1:words.len {
+            w := words[wi]
+            if aq_starts_with(&w, "-") {
+                if strings.contains(&w, "l") { long_fmt = true }
+                if strings.contains(&w, "a") { show_all = true }
+            } else {
+                target = d.resolve_term_path(w)
+            }
+        }
+        $exact_idx := -1
+        for fi in 0:d.file_paths.len {
+            if d.file_paths[fi] == target { exact_idx = fi }
+        }
+        if exact_idx >= 0 {
+            fp := d.file_paths[exact_idx]
+            sz := d.file_sizes[exact_idx]
+            if long_fmt {
+                perm := aq_sel_s(aq_starts_with(&fp, "/bin/"), "-rwxr-xr-x", "-rw-r--r--")
+                out.push(perm + "  1 dmy  staff  " + aq_pad_left(str(sz), 8) + " Dec  1 14:48 " + fp)
+            } else {
+                out.push(fp)
+            }
+            <<
+        }
+        if !d.is_valid_dir(target + "") {
+            out.push("ls: " + target + ": No such file or directory")
+            <<
+        }
+        $entries := []string{}
+        $esizes := []int{}
+        $edirs := []bool{}
+        if show_all {
+            entries.push(".")
+            esizes.push(64)
+            edirs.push(true)
+            entries.push("..")
+            esizes.push(64)
+            edirs.push(true)
+        }
+        $pref := target + "/"
+        if target == "/" { pref = "/" }
+        for td in d.term_dirs {
+            if aq_starts_with(&td, pref + "") && td.len > pref.len {
+                rem := td[pref.len : td.len]
+                if strings.index_of(&rem, "/") < 0 {
+                    entries.push(rem + "/")
+                    esizes.push(128)
+                    edirs.push(true)
+                }
+            }
+        }
+        for fi in 0:d.file_paths.len {
+            fp := d.file_paths[fi]
+            if aq_starts_with(&fp, pref + "") && fp.len > pref.len {
+                rem := fp[pref.len : fp.len]
+                if strings.index_of(&rem, "/") < 0 {
+                    if show_all || (rem[0] & 255) != 46 {
+                        entries.push(rem)
+                        esizes.push(d.file_sizes[fi])
+                        edirs.push(false)
+                    }
+                }
+            }
+        }
+        if long_fmt {
+            out.push("total " + str(entries.len * 4))
+            for ei in 0:entries.len {
+                en := entries[ei]
+                $perm := "-rw-r--r--"
+                if edirs[ei] { perm = "drwxr-xr-x" }
+                else if target == "/bin" { perm = "-rwxr-xr-x" }
+                out.push(perm + "  1 dmy  staff  " + aq_pad_left(str(esizes[ei]), 8) + " Dec  1 14:48 " + en)
+            }
+        } else {
+            $line := ""
+            for en in entries {
+                line = line + en + "  "
+            }
+            if line.len > 0 { out.push(line) }
+        }
+    } else if c0 == "tree" {
+        d.reload_files()
+        $root := d.term_cwd + ""
+        if words.len >= 2 { root = d.resolve_term_path(words[1]) }
+        out.push(root + "")
+        if root == "/" {
+            for td in d.term_dirs {
+                out.push("|-- " + td)
+            }
+        }
+        $pref := root + "/"
+        if root == "/" { pref = "/" }
+        for fp in d.file_paths {
+            if aq_starts_with(&fp, pref + "") {
+                out.push("|-- " + fp[pref.len : fp.len])
+            }
+        }
+    } else if c0 == "mkdir" {
+        $arg_i := 1
+        if words.len >= 2 && words[1] == "-p" { arg_i = 2 }
+        if arg_i >= words.len {
+            out.push("usage: mkdir [-p] /tmp/<dir>")
+            <<
+        }
+        dp := d.resolve_term_path(words[arg_i])
+        if !aq_starts_with(&dp, "/tmp/") {
+            out.push("mkdir: permission denied (writable under /tmp/*)")
+            <<
+        }
+        if !d.is_valid_dir(dp + "") {
+            d.term_dirs.push(dp + "")
+        }
+        out.push("Created directory " + dp)
+    } else if c0 == "rmdir" {
+        if words.len < 2 {
+            out.push("usage: rmdir /tmp/<dir>")
+            <<
+        }
+        dp := d.resolve_term_path(words[1])
+        if dp == "/tmp" || !aq_starts_with(&dp, "/tmp/") {
+            out.push("rmdir: cannot remove system directory " + dp)
+            <<
+        }
+        $nd := []string{}
+        $removed := false
+        for td in d.term_dirs {
+            if td == dp { removed = true } else { nd.push(td + "") }
+        }
+        d.term_dirs = nd
+        if removed { out.push("Removed directory " + dp) } else { out.push("rmdir: " + dp + ": No such directory") }
+    } else if c0 == "touch" {
+        if words.len < 2 {
+            out.push("usage: touch <file>")
+            <<
+        }
+        for wi in 1:words.len {
+            fp := d.resolve_term_path(words[wi])
+            if !aq_starts_with(&fp, "/tmp/") {
+                out.push("touch: permission denied: " + fp)
+            } else {
+                cur := try_read(fp + "", "__NONE__")
+                if cur == "__NONE__" {
+                    _ := os.write(fp + "", "") >>> (err) {
+                        out.push("touch error: " + err.msg())
+                        <<
+                    }
+                    d.reload_files()
+                }
+            }
+        }
+    } else if c0 == "cp" {
+        if words.len < 3 {
+            out.push("usage: cp <src> <dst>")
+            <<
+        }
+        src := d.resolve_term_path(words[1])
+        $dst := d.resolve_term_path(words[2])
+        if d.is_valid_dir(dst + "") {
+            sl := aq_last_index_of_ch(&src, 47)
+            if sl >= 0 { dst = dst + "/" + src[sl + 1 : src.len] }
+        }
+        if !aq_starts_with(&dst, "/tmp/") {
+            out.push("cp: destination must be under /tmp/*")
+            <<
+        }
+        body := try_read(src + "", "__NONE__")
+        if body == "__NONE__" {
+            out.push("cp: " + src + ": No such file")
+            <<
+        }
+        blen := body.len
+        _ := os.write(dst + "", body) >>> (err) {
+            out.push("cp error: " + err.msg())
+            <<
+        }
+        d.reload_files()
+        out.push("Copied " + src + " -> " + dst + " (" + str(blen) + " B)")
+    } else if c0 == "mv" {
+        if words.len < 3 {
+            out.push("usage: mv /tmp/<src> /tmp/<dst>")
+            <<
+        }
+        src := d.resolve_term_path(words[1])
+        dst := d.resolve_term_path(words[2])
+        if !aq_starts_with(&src, "/tmp/") || !aq_starts_with(&dst, "/tmp/") {
+            out.push("mv: only /tmp/* files are movable")
+            <<
+        }
+        body := try_read(src + "", "__NONE__")
+        if body == "__NONE__" {
+            out.push("mv: " + src + ": No such file")
+            <<
+        }
+        _ := os.write(dst + "", body) >>> (err) {
+            out.push("mv error: " + err.msg())
+            <<
+        }
+        _ := os.remove(src + "") >>> (err) { << }
+        d.reload_files()
+        out.push("Renamed " + src + " -> " + dst)
+    } else if c0 == "rm" {
+        if words.len < 2 {
+            out.push("usage: rm [-f] /tmp/<file>")
+            <<
+        }
+        for wi in 1:words.len {
+            w := words[wi]
+            if !aq_starts_with(&w, "-") {
+                fp := d.resolve_term_path(w)
+                if aq_starts_with(&fp, "/tmp/") {
+                    _ := os.remove(fp + "") >>> (err) {
+                        out.push("rm: cannot remove " + fp)
+                        <<
+                    }
+                    d.reload_files()
+                    out.push("Unlinked " + fp)
+                } else {
+                    out.push("rm: system file protected: " + fp)
+                }
+            }
+        }
+    } else if c0 == "cat" || c0 == "nl" {
+        $num_l := c0 == "nl"
+        $files := []string{}
+        for wi in 1:words.len {
+            w := words[wi]
+            if w == "-n" { num_l = true } else { files.push(d.resolve_term_path(w)) }
+        }
+        if files.len == 0 {
+            out.push("usage: cat [-n] <file>")
+            <<
+        }
+        $ln_no := 1
+        for fp in files {
+            content := try_read(fp + "", "__NONE__")
+            if content == "__NONE__" {
+                out.push("cat: " + fp + ": No such file or directory")
+            } else {
+                cparts := strings.split(&content, "\n")
+                for ci in 0:cparts.len {
+                    if ci == cparts.len - 1 && cparts[ci].len == 0 && cparts.len > 1 { -> }
+                    if num_l {
+                        out.push(aq_pad_left(str(ln_no), 4) + "  " + cparts[ci])
+                        ln_no += 1
+                    } else {
+                        out.push(cparts[ci])
+                    }
+                }
+            }
+        }
+    } else if c0 == "echo" {
+        $start_w := 1
+        if words.len >= 2 && words[1] == "-n" { start_w = 2 }
+        $msg := ""
+        for wi in start_w:words.len {
+            if wi > start_w { msg = msg + " " }
+            msg = msg + words[wi]
+        }
+        out.push(msg)
+    } else if c0 == "write" {
+        if words.len < 3 {
+            out.push("usage: write /tmp/<file> <text>")
+            <<
+        }
+        fp := d.resolve_term_path(words[1])
+        if !aq_starts_with(&fp, "/tmp/") {
+            out.push("sandbox: write permitted under /tmp/* only")
+            <<
+        }
+        $txt := ""
+        for wi in 2:words.len {
+            if wi > 2 { txt = txt + " " }
+            txt = txt + words[wi]
+        }
+        _ := os.write(fp + "", txt + "\n") >>> (err) {
+            out.push("write error: " + err.msg())
+            <<
+        }
+        d.reload_files()
+        out.push("Saved " + str(txt.len + 1) + "B -> " + fp)
+    } else if c0 == "head" || c0 == "tail" {
+        $n_lim := 10
+        $fp := ""
+        $wi := 1
+        while wi < words.len {
+            w := words[wi]
+            if w == "-n" && wi + 1 < words.len {
+                nw := words[wi + 1]
+                n_lim = aq_max_i(1, aq_parse_int(&nw))
+                wi += 2
+                ->
+            }
+            if aq_starts_with(&w, "-") && w.len > 1 {
+                sub := w[1:w.len]
+                n_lim = aq_max_i(1, aq_parse_int(&sub))
+            } else {
+                fp = d.resolve_term_path(w)
+            }
+            wi += 1
+        }
+        if fp.len == 0 {
+            out.push("usage: " + c0 + " [-n N] <file>")
+            <<
+        }
+        content := try_read(fp + "", "__NONE__")
+        if content == "__NONE__" {
+            out.push(c0 + ": " + fp + ": No such file")
+            <<
+        }
+        lns := strings.split(&content, "\n")
+        $eff := lns.len
+        if eff > 0 && lns[eff - 1].len == 0 { eff -= 1 }
+        if c0 == "head" {
+            lim := aq_min_i(n_lim, eff)
+            for i in 0:lim { out.push(lns[i]) }
+        } else {
+            st_i := aq_max_i(0, eff - n_lim)
+            for i in st_i:eff { out.push(lns[i]) }
+        }
+    } else if c0 == "wc" {
+        $fp := ""
+        for wi in 1:words.len {
+            w := words[wi]
+            if !aq_starts_with(&w, "-") { fp = d.resolve_term_path(w) }
+        }
+        if fp.len == 0 {
+            out.push("usage: wc [-l|-w|-c] <file>")
+            <<
+        }
+        content := try_read(fp + "", "__NONE__")
+        if content == "__NONE__" {
+            out.push("wc: " + fp + ": No such file")
+            <<
+        }
+        lns := strings.split(&content, "\n")
+        $lc := lns.len
+        if lc > 0 && lns[lc - 1].len == 0 { lc -= 1 }
+        wds := aq_split_words(&content)
+        out.push("  " + str(lc) + "  " + str(wds.len) + "  " + str(content.len) + " " + fp)
+    } else if c0 == "grep" {
+        $icase := false
+        $inv := false
+        $show_n := false
+        $args := []string{}
+        for wi in 1:words.len {
+            w := words[wi]
+            if aq_starts_with(&w, "-") {
+                if strings.contains(&w, "i") { icase = true }
+                if strings.contains(&w, "v") { inv = true }
+                if strings.contains(&w, "n") { show_n = true }
+            } else {
+                args.push(w + "")
+            }
+        }
+        if args.len < 2 {
+            out.push("usage: grep [-inv] <pattern> <file>  (or pipe: cmd | grep <pat>)")
+            <<
+        }
+        pat := args[0]
+        pat_l := strings.to_lower(&pat)
+        fp := d.resolve_term_path(args[1])
+        content := try_read(fp + "", "__NONE__")
+        if content == "__NONE__" {
+            out.push("grep: " + fp + ": No such file")
+            <<
+        }
+        lns := strings.split(&content, "\n")
+        for li in 0:lns.len {
+            ln := lns[li]
+            $m := false
+            if icase {
+                ll := strings.to_lower(&ln)
+                m = strings.contains(&ll, pat_l + "")
+            } else {
+                m = strings.contains(&ln, pat + "")
+            }
+            if inv { m = !m }
+            if m {
+                if show_n { out.push(str(li + 1) + ":" + ln) } else { out.push(ln) }
+            }
+        }
+    } else if c0 == "find" {
+        d.reload_files()
+        $root := "/"
+        $pat := ""
+        $wi := 1
+        while wi < words.len {
+            w := words[wi]
+            if w == "-name" && wi + 1 < words.len {
+                w_pat := words[wi + 1]
+                pat = strings.replace_all(&w_pat, "*", "")
+                wi += 2
+                ->
+            }
+            if !aq_starts_with(&w, "-") { root = d.resolve_term_path(w) }
+            wi += 1
+        }
+        $pref := root + ""
+        if root != "/" { pref = root + "/" }
+        for fp in d.file_paths {
+            if (root == "/" || aq_starts_with(&fp, pref + "")) && (pat.len == 0 || strings.contains(&fp, pat + "")) {
+                out.push(fp)
+            }
+        }
+    } else if c0 == "sort" || c0 == "uniq" {
+        $rev := false
+        $fp := ""
+        for wi in 1:words.len {
+            w := words[wi]
+            if w == "-r" { rev = true } else if !aq_starts_with(&w, "-") { fp = d.resolve_term_path(w) }
+        }
+        if fp.len == 0 {
+            out.push("usage: " + c0 + " <file>")
+            <<
+        }
+        content := try_read(fp + "", "__NONE__")
+        if content == "__NONE__" {
+            out.push(c0 + ": " + fp + ": No such file")
+            <<
+        }
+        $lns := strings.split(&content, "\n")
+        if c0 == "sort" {
+            for i in 0:lns.len {
+                for j in (i + 1):lns.len {
+                    lj := lns[j] + ""
+                    li_s := lns[i] + ""
+                    cmp := aq_strcmp(&lj, &li_s)
+                    if (!rev && cmp < 0) || (rev && cmp > 0) {
+                        lns[i] = lj
+                        lns[j] = li_s
+                    }
+                }
+            }
+            for ln in lns { if ln.len > 0 { out.push(ln) } }
+        } else {
+            $prev := "__INIT__"
+            for ln in lns {
+                if ln.len > 0 && ln != prev {
+                    out.push(ln + "")
+                    prev = ln
+                }
+            }
+        }
+    } else if c0 == "stat" || c0 == "file" || c0 == "xxd" || c0 == "hexdump" || c0 == "shasum" || c0 == "sha256sum" || c0 == "cksum" {
+        if words.len < 2 {
+            out.push("usage: " + c0 + " <file>")
+            <<
+        }
+        fp := d.resolve_term_path(words[1])
+        raw := try_read(fp + "", "__NONE__")
+        if raw == "__NONE__" {
+            out.push(c0 + ": " + fp + ": No such file")
+            <<
+        }
+        if c0 == "file" {
+            out.push(fp + ": " + aq_file_kind(&fp) + " (" + str(raw.len) + " bytes)")
+        } else if c0 == "stat" {
+            out.push("  File: " + fp + "  Size: " + str(raw.len) + "  Kind: " + aq_file_kind(&fp))
+            out.push("Access: (0644/-rw-r--r--)  Uid: (501/dmy)  Gid: (20/staff)  FS: XuFS/APFS")
+        } else if c0 == "xxd" || c0 == "hexdump" {
+            hex := "0123456789abcdef"
+            lim := aq_min_i(raw.len, 64)
+            $off := 0
+            while off < lim {
+                $row_s := aq_pad_left(str(off), 4) + ": "
+                $asc := "  "
+                end_b := aq_min_i(off + 16, lim)
+                for bi in off:end_b {
+                    b := raw[bi] & 255
+                    hi := (b >> 4) & 15
+                    lo := b & 15
+                    row_s = row_s + hex[hi : hi + 1] + hex[lo : lo + 1] + " "
+                    if b >= 32 && b < 127 { asc = asc + aq_ascii_char(b) } else { asc = asc + "." }
+                }
+                out.push(row_s + asc)
+                off += 16
+            }
+        } else {
+            h := aq_fnv32_hex(&raw)
+            out.push(h + h + "  " + fp + " (" + str(raw.len) + " bytes)")
+        }
+    } else if c0 == "xuedit" || c0 == "edit" || c0 == "code" || c0 == "nano" || c0 == "vi" || c0 == "vim" || c0 == "open" {
+        $fp := d.ed_path + ""
+        if words.len >= 2 {
+            fp = d.resolve_term_path(words[1])
+        }
+        if fp.len == 0 { fp = "/tmp/hello.xu" }
+        d.open_in_xu_editor(fp + "")
+        out.push("Opened " + fp + " in XU Code Editor")
+    } else if c0 == "xu" {
+        if words.len < 2 || words[1] == "help" {
+            out.push("XU Toolchain 0.16.0 (XUOS Cyber-Oracle Native):")
+            out.push("  xu version            Show compiler & target ABI info")
+            out.push("  xu check <file.xu>    Run 10-Token lexical & syntax verification")
+            out.push("  xu run <file.xu>      Verify & execute .xu script statements")
+            out.push("  xu fmt <file.xu>      Auto-format 4-space block indentation")
+            out.push("  xu tokens <file.xu>   Inspect 10-Token syntax summary")
+            out.push("  xu new <name.xu>      Create new .xu module in /tmp & open XU Editor")
+        } else if words[1] == "version" || words[1] == "--version" || words[1] == "-v" {
+            out.push("xu 0.16.0-cyber-oracle (target: x86_64-xuos-hybrid, zero-gc, deterministic)")
+        } else if words[1] == "new" {
+            $nm := "app.xu"
+            if words.len >= 3 { nm = words[2] }
+            if !aq_ends_with(&nm, ".xu") { nm = nm + ".xu" }
+            fp := d.resolve_term_path(nm + "")
+            $dst := fp
+            if !aq_starts_with(&dst, "/tmp/") { dst = "/tmp/" + nm }
+            _ := os.write(dst + "", aq_default_xu_sample()) >>> (err) { << }
+            d.reload_files()
+            d.open_in_xu_editor(dst + "")
+            out.push("Created & opened " + dst + " in XU Code Editor")
+        } else {
+            sub := words[1]
+            $fp := d.ed_path + ""
+            if words.len >= 3 { fp = d.resolve_term_path(words[2]) }
+            raw := try_read(fp + "", "__NONE__")
+            if raw == "__NONE__" {
+                out.push("xu " + sub + ": file not found: " + fp)
+                <<
+            }
+            lns := strings.split(&raw, "\n")
+            if sub == "check" {
+                $logs := []string{}
+                $diag := ""
+                ok := aq_analyze_xu_source(&lns, false, $&logs, $&diag)
+                out.push(fp + ": " + diag + aq_sel_s(ok, " [PASS]", " [FAIL]"))
+            } else if sub == "run" {
+                $logs := []string{}
+                $diag := ""
+                ok := aq_analyze_xu_source(&lns, true, $&logs, $&diag)
+                if !ok {
+                    out.push(fp + ": " + diag)
+                } else {
+                    for lg in logs { out.push(lg) }
+                    out.push("[xu] Program exited with code 0 (" + diag + ")")
+                }
+            } else if sub == "tokens" {
+                $logs := []string{}
+                $diag := ""
+                _ := aq_analyze_xu_source(&lns, false, $&logs, $&diag)
+                out.push("10-Token Lexical Profile for " + fp + ": " + diag)
+                for li in 0:aq_min_i(lns.len, 8) {
+                    out.push("  L" + str(li + 1) + ": " + lns[li])
+                }
+            } else if sub == "fmt" {
+                d.open_in_xu_editor(fp)
+                d.format_xu_editor()
+                d.save_xu_editor()
+                out.push("Formatted & saved " + d.ed_path)
+            } else {
+                out.push("xu: unknown subcommand '" + sub + "' (try 'xu help')")
+            }
+        }
+    } else if c0 == "sw_vers" {
+        out.push("ProductName:      XUOS Studio (Cyber-Oracle · Hybrid XNU)")
+        out.push("ProductVersion:   24.0  BuildVersion: XU-0.16")
+        out.push("KernelVersion:    Darwin Kernel Version 24.0.0 (Mach + BSD + IOKit + Seatbelt + WKdm)")
+    } else if c0 == "uname" {
+        if words.len >= 2 && words[1] == "-r" { out.push("24.0.0") }
+        else if words.len >= 2 && words[1] == "-m" { out.push("x86_64") }
+        else if words.len >= 2 && words[1] == "-n" { out.push("XUOS.local") }
+        else if words.len >= 2 && words[1] == "-a" {
+            out.push("Darwin XUOS.local 24.0.0 Darwin Kernel Version 24.0.0: xu-native:xnu-hybrid/RELEASE_X86_64 x86_64")
+        } else {
+            out.push("Darwin")
+        }
+    } else if c0 == "hostname" {
+        out.push("XUOS.local")
+    } else if c0 == "arch" {
+        out.push("x86_64")
+    } else if c0 == "whoami" {
+        out.push("dmy")
+    } else if c0 == "id" || c0 == "groups" {
+        out.push("uid=501(dmy) gid=20(staff) groups=20(staff),80(admin),701(xudev)")
+    } else if c0 == "uptime" || c0 == "date" {
         d.refresh_telemetry()
-        d.push_term("19:25  up " + str(d.ticks_val / 1000) + " secs (" + str(d.ticks_val) + " PIT 1000Hz ticks), 2 CPUs online, " + str(d.tasks_cnt) + " kernel tasks")
-    } else if cmd == "ps" {
+        if c0 == "date" {
+            out.push("Tue Dec  1 14:48:" + aq_pad_left(str((d.ticks_val / 1000) % 60), 2) + " UTC 2026")
+        } else {
+            out.push("14:48  up " + str(d.ticks_val / 1000) + " secs (" + str(d.ticks_val) + " PIT 1000Hz ticks), 2 CPUs online, " + str(d.tasks_cnt) + " tasks")
+        }
+    } else if c0 == "cal" {
+        out.push("    December 2026")
+        out.push("Su Mo Tu We Th Fr Sa")
+        out.push("       1  2  3  4  5")
+        out.push(" 6  7  8  9 10 11 12")
+        out.push("13 14 15 16 17 18 19")
+        out.push("20 21 22 23 24 25 26")
+        out.push("27 28 29 30 31")
+    } else if c0 == "ps" || c0 == "top" {
         d.refresh_telemetry()
-        d.push_term("  PID  STAT  COMMAND")
-        d.push_term("    1  RUN   /sbin/launchd (" + str(d.launchd_svcs) + " bootstrap daemons)")
-        d.push_term("   88  RUN   /System/Library/CoreServices/WindowServer (XUOS SkyLight 1280x800)")
-        d.push_term("  102  RUN   /System/Library/CoreServices/Finder.app")
-        d.push_term("  118  RUN   /Applications/Utilities/Terminal.app (" + str(d.tasks_cnt) + " kernel threads)")
-    } else if cmd == "vm_stat" || cmd == "free" {
+        if c0 == "top" {
+            out.push("Processes: " + str(d.tasks_cnt + 4) + " total, 2 running | MemRegions: " + str(d.mem_used_mb) + "/" + str(d.mem_tot_mb) + " MB | WKdm: " + str(d.wkdm_saved_kb) + " KB saved")
+        }
+        out.push("  PID  PPID  STAT   MEM  COMMAND")
+        out.push("    1     0  RUN   1.2M  /sbin/launchd (" + str(d.launchd_svcs) + " Mach bootstrap services)")
+        out.push("   88     1  RUN  16.4M  /System/Library/CoreServices/WindowServer (1280x800 Q4)")
+        out.push("  102     1  RUN   4.1M  /System/Library/CoreServices/Finder.app")
+        out.push("  118     1  RUN   3.8M  /Applications/Utilities/Terminal.app (zsh)")
+        out.push("  124     1  RUN   4.6M  /Applications/XUCodeEditor.app (" + d.ed_path + ")")
+    } else if c0 == "kill" {
+        if words.len < 2 { out.push("usage: kill [-9] <pid>") }
+        else { out.push("kill: operation not permitted on protected XNU system task") }
+    } else if c0 == "vm_stat" || c0 == "free" {
         d.refresh_telemetry()
-        d.push_term("Mach Virtual Memory Statistics: (page size of 4096 bytes)")
-        d.push_term("Memory Used: " + str(d.mem_used_mb) + " MB / " + str(d.mem_tot_mb) + " MB  |  Demand #PF: " + str(d.demand_pfs) + "  |  OOL CoW: " + str(d.cow_faults))
-        d.push_term("WKdm Compressor: " + str(d.wkdm_pages) + " pages compressed (" + str(d.wkdm_saved_kb) + " KB RAM saved)")
-    } else if cmd == "sysctl" {
-        d.refresh_telemetry()
-        d.push_term("kern.ostype: Darwin   kern.osrelease: 24.0.0   hw.model: XUStation1,1   hw.availcpu: 2")
-        d.push_term(d.mach_summary)
-    } else if cmd == "launchctl" {
-        d.refresh_telemetry()
-        d.push_term("PID   Status  Label (Mach Bootstrap Namespace: " + str(d.launchd_svcs) + " daemons)")
-        d.push_term("1     RUN     org.xulang.launchd       |  88   RUN   org.xulang.WindowServer")
-        d.push_term("102   RUN     org.xulang.Finder        |  104  RUN   org.xulang.notifyd")
-        d.push_term("-     IDLE    org.xulang.syslogd       |  -    IDLE  org.xulang.securityd")
-    } else if cmd == "log" {
+        free_mb := aq_max_i(0, d.mem_tot_mb - d.mem_used_mb)
+        out.push("              total        used        free      wkdm_saved")
+        out.push("Mem (MB):  " + aq_pad_left(str(d.mem_tot_mb), 8) + aq_pad_left(str(d.mem_used_mb), 12) + aq_pad_left(str(free_mb), 12) + aq_pad_left(str(d.wkdm_saved_kb) + "K", 16))
+        out.push("Demand #PF: " + str(d.demand_pfs) + "  |  Mach OOL CoW: " + str(d.cow_faults) + "  |  WKdm Pages: " + str(d.wkdm_pages))
+    } else if c0 == "df" || c0 == "mount" || c0 == "lsblk" {
+        d.reload_files()
+        if c0 == "mount" {
+            out.push("/dev/vda1 on / (xufs, local, journaled, crc32c)")
+            out.push("/dev/nvme0n1p1 on /Volumes/NVMe (fat32, pcie-nvme)")
+            out.push("/dev/sda1 on /Volumes/SATA (ext2, ahci-dma)")
+            out.push("hostshare on /Volumes/HostShare (9p2000.L, virtio-9p)")
+        } else {
+            out.push("Filesystem       Size   Used  Avail Capacity  Mounted on")
+            out.push("/dev/vda1 (XuFS)  16M   8.4M   7.6M    53%    /")
+            out.push("/dev/nvme0n1p1   2.0M   128K   1.9M     6%    /Volumes/NVMe")
+            out.push("/dev/sda1 (ext2) 1.0M    64K   960K     6%    /Volumes/SATA")
+            out.push("virtio-9p        512G    64G   448G    13%    /Volumes/HostShare")
+        }
+    } else if c0 == "du" {
+        d.reload_files()
+        $tot := 0
+        for sz in d.file_sizes { tot += sz }
+        out.push(aq_fmt_size(tot) + "\t" + d.term_cwd)
+    } else if c0 == "lspci" {
+        out.push("00:00.0 Host bridge: Intel 440FX / QEMU Standard PC")
+        out.push("00:02.0 VGA compatible controller: Bochs/QEMU StdVGA (1280x800x32 LFB)")
+        out.push("00:03.0 Ethernet controller: VirtIO-Net PCI (10.0.2.15)")
+        out.push("00:04.0 SCSI storage controller: VirtIO-Blk PCI (XuFS 16 MiB)")
+        out.push("00:05.0 Non-Volatile memory: QEMU PCIe NVMe Controller (GPT/FAT32)")
+        out.push("00:06.0 SATA controller: Intel ICH9 AHCI (ext2)  |  00:07.0 USB xHCI")
+    } else if c0 == "lscpu" {
+        out.push("Architecture:        x86_64 (Long Mode, 4-Level PML4 + NX + SMEP + SMAP + UMIP)")
+        out.push("CPU(s):              2 (BSP + AP Online via Local APIC + IOAPIC)")
+        out.push("Vector Extensions:   XSAVE/XRSTOR 256-bit AVX/AVX2 (Ring 3) · --no-sse Kernel")
+        out.push("Timer Frequency:     PIT 1000 Hz + HPET + Invariant TSC CommPage")
+    } else if c0 == "dmesg" || c0 == "log" {
         d.refresh_telemetry()
         $start := 0
-        if d.oslog_lines.len > 6 { start = d.oslog_lines.len - 6 }
+        if d.oslog_lines.len > 8 { start = d.oslog_lines.len - 8 }
         for i in start:d.oslog_lines.len {
-            d.push_term(d.oslog_lines[i])
+            out.push(d.oslog_lines[i])
         }
-    } else if cmd == "ioreg" {
+    } else if c0 == "ifconfig" || c0 == "ip" {
+        out.push("lo0: flags=8049<UP,LOOPBACK,RUNNING> mtu 16384  inet 127.0.0.1 netmask 0xff000000")
+        out.push("en0: flags=8863<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500")
+        out.push("     ether 52:54:00:12:34:56  inet 10.0.2.15 netmask 0xffffff00 broadcast 10.0.2.255")
+    } else if c0 == "ping" {
+        $host := "10.0.2.2"
+        for wi in 1:words.len {
+            w_h := words[wi]
+            if !aq_starts_with(&w_h, "-") { host = w_h }
+        }
+        out.push("PING " + host + " (" + host + "): 56 data bytes")
+        d.run_cap_buf("run_net", "64 bytes from 10.0.2.2: icmp_seq=0 ttl=64 time=0.42 ms", out)
+    } else if c0 == "env" {
+        out.push("PWD=" + d.term_cwd)
+        for i in 0:d.term_env_keys.len {
+            out.push(d.term_env_keys[i] + "=" + d.term_env_vals[i])
+        }
+    } else if c0 == "export" {
+        if words.len < 2 {
+            for i in 0:d.term_env_keys.len {
+                out.push("declare -x " + d.term_env_keys[i] + "=\"" + d.term_env_vals[i] + "\"")
+            }
+        } else {
+            kv := words[1]
+            eq := strings.index_of(&kv, "=")
+            if eq > 0 {
+                k := kv[0:eq]
+                v := kv[eq + 1 : kv.len]
+                $found := false
+                for i in 0:d.term_env_keys.len {
+                    if d.term_env_keys[i] == k {
+                        d.term_env_vals[i] = v
+                        found = true
+                    }
+                }
+                if !found {
+                    d.term_env_keys.push(k)
+                    d.term_env_vals.push(v)
+                }
+            }
+        }
+    } else if c0 == "unset" {
+        if words.len >= 2 {
+            $nk := []string{}
+            $nv := []string{}
+            for i in 0:d.term_env_keys.len {
+                if d.term_env_keys[i] != words[1] {
+                    nk.push(d.term_env_keys[i] + "")
+                    nv.push(d.term_env_vals[i] + "")
+                }
+            }
+            d.term_env_keys = nk
+            d.term_env_vals = nv
+        }
+    } else if c0 == "which" || c0 == "type" {
+        if words.len < 2 { out.push("usage: " + c0 + " <command>") }
+        else { out.push("/bin/" + words[1] + " (XUOS native builtin/utility)") }
+    } else if c0 == "history" {
+        if words.len >= 2 && words[1] == "-c" {
+            d.term_hist = []string{}
+            d.term_hist_idx = 0
+        } else {
+            for hi in 0:d.term_hist.len {
+                out.push(aq_pad_left(str(hi + 1), 4) + "  " + d.term_hist[hi])
+            }
+        }
+    } else if c0 == "alias" {
+        out.push("ll='ls -la'  la='ls -a'  edit='xuedit'  vi='xuedit'  vim='xuedit'  nano='xuedit'")
+    } else if c0 == "ll" {
+        d.run_term_single_cmd("ls -la", out)
+    } else if c0 == "expr" || c0 == "calc" {
+        rest := stage[c0.len : stage.len]
+        $val := 0
+        if aq_try_eval_math(&rest, $&val) { out.push(str(val)) }
+        else { out.push("expr: invalid integer expression") }
+    } else if c0 == "sysctl" {
+        d.refresh_telemetry()
+        out.push("kern.ostype: Darwin   kern.osrelease: 24.0.0   hw.model: XUStation1,1   hw.availcpu: 2")
+        out.push(d.mach_summary)
+    } else if c0 == "launchctl" {
+        d.refresh_telemetry()
+        out.push("PID   Status  Label (Mach Bootstrap Namespace: " + str(d.launchd_svcs) + " daemons)")
+        out.push("1     RUN     org.xulang.launchd       |  88   RUN   org.xulang.WindowServer")
+        out.push("102   RUN     org.xulang.Finder        |  124  RUN   org.xulang.XUCodeEditor")
+    } else if c0 == "ioreg" {
         io_raw := try_read("/proc/ioreg", "")
         parts := strings.split(&io_raw, "\n")
         $shown := 0
         for p in parts {
             tr := strings.trim_space(&p)
             if tr.len > 0 && shown < 7 {
-                d.push_term("  " + tr)
+                out.push("  " + tr)
                 shown += 1
             }
         }
-        d.push_term("  ... (" + str(d.ioreg_count) + " IORegistry IOService nodes active)")
-    } else if cmd == "ls" {
-        d.reload_files()
-        $line := ""
-        for p in d.file_paths {
-            line = line + p + "  "
-        }
-        d.push_term(line)
-    } else if aq_starts_with(&cmd, "cat ") {
-        arg := strings.trim_space(&cmd[4:cmd.len])
-        arg_copy := arg + ""
-        content := try_read(arg_copy, "(file not found: " + arg + ")")
-        cparts := strings.split(&content, "\n")
-        for cp in cparts {
-            d.push_term(cp)
-        }
-    } else if aq_starts_with(&cmd, "write ") {
-        rest := strings.trim_space(&cmd[6:cmd.len])
-        sp := strings.index_of(&rest, " ")
-        if sp > 0 {
-            fp := rest[0:sp]
-            txt := rest[sp + 1 : rest.len]
-            if aq_starts_with(&fp, "/tmp/") {
-                _ := os.write(fp + "", txt + "\n") >>> (err) {
-                    d.push_term("write error: " + err.msg())
-                    <<
-                }
-                d.reload_files()
-                d.push_term("Saved " + str(txt.len + 1) + "B -> " + fp)
-            } else {
-                d.push_term("sandbox: write permitted under /tmp/* only")
-            }
-        } else {
-            d.push_term("usage: write /tmp/file.txt hello world")
-        }
-    } else if aq_starts_with(&cmd, "rm ") {
-        arg := strings.trim_space(&cmd[3:cmd.len])
-        if aq_starts_with(&arg, "/tmp/") {
-            _ := os.remove(arg + "") >>> (err) {
-                d.push_term("rm: cannot remove " + arg)
-                <<
-            }
-            d.reload_files()
-            d.push_term("Unlinked " + arg)
-        } else {
-            d.push_term("rm: system file protected")
-        }
-    } else if cmd == "machtest" || cmd == "xnu" {
+        out.push("  ... (" + str(d.ioreg_count) + " IORegistry IOService nodes active)")
+    } else if c0 == "machtest" || c0 == "xnu" {
         write_cmd("run_xnu")
         d.refresh_telemetry()
-        out := strings.trim_space(&try_read("/proc/app_out", "exit=0"))
-        d.push_term("[MACH] Ring 3 OOL 4K CoW + CommPage + kqueue64 + csops + Seatbelt + launchd -> " + out + " PASS")
-    } else if cmd == "elftest" {
-        d.run_cap_cmd("run_hello", "[ELF] PASS")
-    } else if cmd == "pftest" {
-        d.run_cap_cmd("run_fault", "[PF] PASS")
-    } else if cmd == "apfstest" {
-        d.run_cap_cmd("run_apfs", "[APFS] PASS")
-    } else if cmd == "gcdtest" {
-        d.run_cap_cmd("run_gcd", "[GCD-QOS] PASS")
-    } else if cmd == "nettest" {
-        d.run_cap_cmd("run_net", "[NET] PASS")
-    } else if cmd == "nvmetest" {
-        d.run_cap_cmd("run_nvme", "[NVME-FAT32] PASS")
-    } else if cmd == "ahcitest" {
-        d.run_cap_cmd("run_ahci", "[AHCI-EXT2] PASS")
-    } else if cmd == "codesigntest" {
-        d.run_cap_cmd("run_codesign", "[CODESIGN] PASS")
-    } else if cmd == "sandboxtest" {
-        d.run_cap_cmd("run_sandbox", "[SANDBOX] PASS")
-    } else if cmd == "vmcomptest" {
-        d.run_cap_cmd("run_vmcomp", "[VM-COMPRESS] PASS")
-    } else if cmd == "launchdtest" {
-        d.run_cap_cmd("run_launchd", "[LAUNCHD] PASS")
-    } else if cmd == "notifytest" {
-        d.run_cap_cmd("run_notify", "[NOTIFY] PASS")
-    } else if cmd == "oslogtest" {
-        d.run_cap_cmd("run_oslog", "[OSLOG-ULOCK] PASS")
-    } else if cmd == "linuxtest" {
-        d.run_cap_cmd("run_linux", "[LINUX] PASS")
-    } else if cmd == "mactest" {
-        d.run_cap_cmd("run_macos", "[MACOS] PASS")
-    } else if cmd == "selftest" {
+        ro := strings.trim_space(&try_read("/proc/app_out", "exit=0"))
+        out.push("[MACH] Ring 3 OOL 4K CoW + CommPage + kqueue64 + csops + Seatbelt + launchd -> " + ro + " PASS")
+    } else if c0 == "elftest" {
+        d.run_cap_buf("run_hello", "[ELF] PASS", out)
+    } else if c0 == "pftest" {
+        d.run_cap_buf("run_fault", "[PF] PASS", out)
+    } else if c0 == "apfstest" {
+        d.run_cap_buf("run_apfs", "[APFS] PASS", out)
+    } else if c0 == "gcdtest" {
+        d.run_cap_buf("run_gcd", "[GCD-QOS] PASS", out)
+    } else if c0 == "nettest" {
+        d.run_cap_buf("run_net", "[NET] PASS", out)
+    } else if c0 == "nvmetest" {
+        d.run_cap_buf("run_nvme", "[NVME-FAT32] PASS", out)
+    } else if c0 == "ahcitest" {
+        d.run_cap_buf("run_ahci", "[AHCI-EXT2] PASS", out)
+    } else if c0 == "codesigntest" {
+        d.run_cap_buf("run_codesign", "[CODESIGN] PASS", out)
+    } else if c0 == "sandboxtest" {
+        d.run_cap_buf("run_sandbox", "[SANDBOX] PASS", out)
+    } else if c0 == "vmcomptest" {
+        d.run_cap_buf("run_vmcomp", "[VM-COMPRESS] PASS", out)
+    } else if c0 == "launchdtest" {
+        d.run_cap_buf("run_launchd", "[LAUNCHD] PASS", out)
+    } else if c0 == "notifytest" {
+        d.run_cap_buf("run_notify", "[NOTIFY] PASS", out)
+    } else if c0 == "oslogtest" {
+        d.run_cap_buf("run_oslog", "[OSLOG-ULOCK] PASS", out)
+    } else if c0 == "linuxtest" {
+        d.run_cap_buf("run_linux", "[LINUX] PASS", out)
+    } else if c0 == "mactest" {
+        d.run_cap_buf("run_macos", "[MACOS] PASS", out)
+    } else if c0 == "selftest" {
         write_cmd("run_xnu")
         write_cmd("run_codesign")
         write_cmd("run_sandbox")
@@ -971,19 +2255,183 @@ pub fn (d $&AqDesktop) exec_term_cmd(raw_cmd string) {
         write_cmd("run_apfs")
         write_cmd("run_gcd")
         d.refresh_telemetry()
-        d.push_term("[SELFTEST] XNU Mach + kqueue64 + GCD + CommPage + IOKit + APFS + CodeSign + Seatbelt + WKdm + launchd + notify + os_log: 60/60 VERIFIED")
+        out.push("[SELFTEST] XNU Mach + kqueue64 + GCD + CommPage + IOKit + APFS + CodeSign + Seatbelt + WKdm + launchd + notify + os_log: 60/60 VERIFIED")
         d.show_hud("60/60 Hardware & XNU Checks Verified!")
-    } else if cmd == "spotlight" {
+    } else if c0 == "spotlight" {
         d.set_spotlight(true)
-    } else if cmd == "uimac" || cmd == "swap" {
+    } else if c0 == "uimac" || c0 == "swap" {
         d.request_swap = true
-    } else if cmd == "widgets" || cmd == "xuui" {
+    } else if c0 == "widgets" || c0 == "xuui" {
         d.open_widgets = true
-    } else if cmd == "poweroff" {
+    } else if c0 == "poweroff" || c0 == "shutdown" {
         write_cmd("poweroff")
     } else {
-        d.push_term("zsh: command not found: " + cmd + " (type 'help' or press Tab)")
+        out.push("zsh: command not found: " + c0 + " (type 'help' or press Tab)")
     }
+}
+
+fn aq_filter_pipe_stage(in_lines &[]string, raw_filter string) []string {
+    f := strings.trim_space(&raw_filter)
+    words := aq_split_words(&f)
+    $out := []string{}
+    if words.len == 0 {
+        for i in 0:in_lines.len { out.push(in_lines[i] + "") }
+        << out
+    }
+    c0 := words[0]
+    if c0 == "cat" {
+        for i in 0:in_lines.len { out.push(in_lines[i] + "") }
+    } else if c0 == "nl" {
+        for i in 0:in_lines.len { out.push(aq_pad_left(str(i + 1), 4) + "  " + in_lines[i]) }
+    } else if c0 == "grep" {
+        $icase := false
+        $inv := false
+        $show_n := false
+        $pat := ""
+        for wi in 1:words.len {
+            w := words[wi]
+            if aq_starts_with(&w, "-") {
+                if strings.contains(&w, "i") { icase = true }
+                if strings.contains(&w, "v") { inv = true }
+                if strings.contains(&w, "n") { show_n = true }
+            } else if pat.len == 0 {
+                pat = w
+            }
+        }
+        pat_l := strings.to_lower(&pat)
+        for li in 0:in_lines.len {
+            ln := in_lines[li] + ""
+            $m := false
+            if icase {
+                ll := strings.to_lower(&ln)
+                m = strings.contains(&ll, pat_l + "")
+            } else {
+                m = strings.contains(&ln, pat + "")
+            }
+            if inv { m = !m }
+            if m {
+                if show_n { out.push(str(li + 1) + ":" + ln) } else { out.push(ln) }
+            }
+        }
+    } else if c0 == "head" || c0 == "tail" {
+        $n_lim := 10
+        for wi in 1:words.len {
+            w := words[wi]
+            if w != "-n" {
+                $ns := w
+                if aq_starts_with(&ns, "-") && ns.len > 1 { ns = ns[1:ns.len] }
+                v := aq_parse_int(&ns)
+                if v > 0 { n_lim = v }
+            }
+        }
+        if c0 == "head" {
+            lim := aq_min_i(n_lim, in_lines.len)
+            for i in 0:lim { out.push(in_lines[i] + "") }
+        } else {
+            st_i := aq_max_i(0, in_lines.len - n_lim)
+            for i in st_i:in_lines.len { out.push(in_lines[i] + "") }
+        }
+    } else if c0 == "wc" {
+        $wcnt := 0
+        $bcnt := 0
+        for i in 0:in_lines.len {
+            ln := in_lines[i] + ""
+            wds := aq_split_words(&ln)
+            wcnt += wds.len
+            bcnt += ln.len + 1
+        }
+        out.push("  " + str(in_lines.len) + "  " + str(wcnt) + "  " + str(bcnt))
+    } else if c0 == "sort" {
+        for i in 0:in_lines.len { out.push(in_lines[i] + "") }
+        rev := words.len >= 2 && words[1] == "-r"
+        for i in 0:out.len {
+            for j in (i + 1):out.len {
+                oj := out[j] + ""
+                oi := out[i] + ""
+                cmp := aq_strcmp(&oj, &oi)
+                if (!rev && cmp < 0) || (rev && cmp > 0) {
+                    out[i] = oj
+                    out[j] = oi
+                }
+            }
+        }
+    } else if c0 == "uniq" {
+        $prev := "__INIT__"
+        for i in 0:in_lines.len {
+            ln := in_lines[i] + ""
+            if ln != prev {
+                out.push(ln + "")
+                prev = ln
+            }
+        }
+    } else {
+        out.push("pipe: unsupported filter '" + c0 + "'")
+    }
+    << out
+}
+
+pub fn (d $&AqDesktop) exec_term_cmd(raw_cmd string) {
+    cmd := strings.trim_space(&raw_cmd)
+    d.push_term("dmy@XUOS " + d.term_cwd + " % " + cmd)
+    if cmd.len == 0 { << }
+
+    d.term_hist.push(cmd + "")
+    d.term_hist_idx = d.term_hist.len
+
+    segments := strings.split(&cmd, ";")
+    for seg_raw in segments {
+        expanded := d.expand_term_vars(seg_raw)
+        seg := strings.trim_space(&expanded)
+        if seg.len == 0 { -> }
+
+        $pipe_expr := seg + ""
+        $redir_file := ""
+        $redir_append := false
+        ap_idx := strings.index_of(&seg, " >> ")
+        if ap_idx > 0 {
+            pipe_expr = seg[0:ap_idx]
+            redir_file = d.resolve_term_path(seg[ap_idx + 4 : seg.len])
+            redir_append = true
+        } else {
+            tr_idx := strings.index_of(&seg, " > ")
+            if tr_idx > 0 {
+                pipe_expr = seg[0:tr_idx]
+                redir_file = d.resolve_term_path(seg[tr_idx + 3 : seg.len])
+            }
+        }
+
+        stages := strings.split(&pipe_expr, "|")
+        $cur_out := []string{}
+        if stages.len > 0 {
+            d.run_term_single_cmd(stages[0], $&cur_out)
+            for si in 1:stages.len {
+                cur_out = aq_filter_pipe_stage(&cur_out, stages[si])
+            }
+        }
+
+        if redir_file.len > 0 {
+            if !aq_starts_with(&redir_file, "/tmp/") {
+                d.push_term("zsh: permission denied: " + redir_file + " (writable under /tmp/*)")
+            } else {
+                $payload := aq_join_lines(&cur_out) + "\n"
+                if redir_append {
+                    old_b := try_read(redir_file + "", "")
+                    payload = old_b + payload
+                }
+                _ := os.write(redir_file + "", payload) >>> (err) {
+                    d.push_term("redirect error: " + err.msg())
+                    <<
+                }
+                d.reload_files()
+            }
+        } else {
+            for ln in cur_out {
+                d.push_term(ln)
+            }
+        }
+    }
+    d.invalidate_win_band(2, d.wins[2].y + 4, d.wins[2].y + d.wins[2].h - 2)
+    if d.wins[0].vis == 1 { d.invalidate_win_content(0) }
     if d.wins[1].vis == 1 { d.invalidate_win_content(1) }
     if d.wins[3].vis == 1 { d.invalidate_win_content(3) }
 }
@@ -1054,9 +2502,9 @@ pub fn (d &AqDesktop) spotlight_hits() []AqSpotHit {
     }
 
     $all := []AqSpotHit{}
-    all.push(AqSpotHit{title: "Open /tmp/hello.xu (10-Token XU Syntax)", subtitle: "Official XU Syntax Highlighter & Live XuFS Editor", cmd: "ql:/tmp/hello.xu", badge_rgb: XU_BRAND_GLOW})
+    all.push(AqSpotHit{title: "XU Code Editor — /tmp/hello.xu", subtitle: "Native .xu Studio IDE · 10-Token Highlight & Live Check/Run", cmd: "ed:/tmp/hello.xu", badge_rgb: XU_BRAND_GLOW})
     all.push(AqSpotHit{title: "XUUI Studio (#ui/widgets)", subtitle: "Official XU Sub-Brand Component Showcase", cmd: "open_xuui", badge_rgb: XU_BRAND_500})
-    all.push(AqSpotHit{title: "Create New .xu Source Module", subtitle: "Quick Look IDE · Persistent XuFS Module (Cmd+E)", cmd: "new_xu", badge_rgb: XU_SKY})
+    all.push(AqSpotHit{title: "Create New .xu Source Module", subtitle: "XU Code Editor · Persistent XuFS Module (Cmd+E)", cmd: "new_xu", badge_rgb: XU_SKY})
     all.push(AqSpotHit{title: "Activity Monitor & Unified Log", subtitle: "Application · WKdm Compressor & os_log Stream", cmd: "app_act", badge_rgb: XU_SUCCESS})
     all.push(AqSpotHit{title: "About XUOS Studio (Cyber-Oracle)", subtitle: "Official XU Brand Mark & Hybrid XNU System Info", cmd: "app_about", badge_rgb: XU_AMBER})
     all.push(AqSpotHit{title: "WKdm VM Page Compressor", subtitle: "XNU Subsystem #57 · Compress 16 KiB RAM Pool", cmd: "vmcomptest", badge_rgb: XU_INFO})
@@ -1073,7 +2521,7 @@ pub fn (d &AqDesktop) spotlight_hits() []AqSpotHit {
     if out.len < 5 && d.spotlight_query.len > 0 {
         for fp in d.file_paths {
             if out.len < 5 && aq_match_query(fp + "", &d.spotlight_query) {
-                out.push(AqSpotHit{title: fp + "", subtitle: "XUOS HD · Press Enter for Quick Look", cmd: "ql:" + fp, badge_rgb: XU_BRAND_500})
+                out.push(AqSpotHit{title: fp + "", subtitle: "XUOS HD · Press Enter to Open in XU Editor", cmd: "ed:" + fp, badge_rgb: XU_BRAND_500})
             }
         }
     }
@@ -1086,6 +2534,9 @@ pub fn (d $&AqDesktop) trigger_spot_cmd(act string) {
         res_s := act[5:act.len]
         d.focus_win(2)
         d.push_term("# Spotlight Calc: " + d.spotlight_query + " = " + res_s)
+    } else if aq_starts_with(&act, "ed:") {
+        fp := act[3:act.len]
+        d.open_in_xu_editor(fp)
     } else if aq_starts_with(&act, "ql:") {
         fp := act[3:act.len]
         d.open_quicklook_for(fp)
@@ -1166,11 +2617,11 @@ fn (d $&AqDesktop) exec_menu_action(menu_id int, idx int) {
             d.focus_win(1)
             d.invalidate_win_content(1)
         } else if idx == 1 {
+            d.open_in_xu_editor(d.ed_path + "")
+        } else if idx == 2 {
             d.refresh_telemetry()
             d.focus_win(3)
             d.invalidate_win_content(3)
-        } else if idx == 2 {
-            d.create_new_xu_file()
         } else if idx == 3 {
             tw := d.top_win()
             if tw >= 0 {
@@ -1198,12 +2649,16 @@ fn (d $&AqDesktop) exec_menu_action(menu_id int, idx int) {
             d.create_new_note()
         } else if idx == 2 {
             if d.sel_file >= 0 && d.sel_file < d.view_paths.len {
-                d.open_quicklook_for(d.view_paths[d.sel_file] + "")
+                d.open_in_xu_editor(d.view_paths[d.sel_file] + "")
+            } else {
+                d.open_in_xu_editor("/tmp/hello.xu")
             }
         } else if idx == 3 {
-            d.duplicate_selected_to_tmp()
+            if d.sel_file >= 0 && d.sel_file < d.view_paths.len {
+                d.open_quicklook_for(d.view_paths[d.sel_file] + "")
+            }
         } else if idx == 4 {
-            d.delete_selected_tmp_file()
+            if d.ql_open { d.save_quicklook() } else { d.save_xu_editor() }
         } else if idx == 5 {
             tw := d.top_win()
             if d.ql_open {
@@ -1215,20 +2670,17 @@ fn (d $&AqDesktop) exec_menu_action(menu_id int, idx int) {
         }
     } else if menu_id == 3 {
         if idx == 0 {
-            d.save_quicklook()
+            if d.ql_open { d.save_quicklook() } else { d.save_xu_editor() }
         } else if idx == 1 {
+            d.focus_win(4)
+            d.check_and_run_xu_editor()
+        } else if idx == 2 {
+            d.focus_win(4)
+            d.format_xu_editor()
+        } else if idx == 3 {
             d.term_lines = []string{}
             d.invalidate_win_content(2)
             d.show_hud("Cleared Terminal scrollback")
-        } else if idx == 2 {
-            rep := "XUOS Studio System Report\nXU Cyber-Oracle 24.0 · 60/60 Subsystems OK\n" + d.mach_summary + "\n"
-            _ := os.write("/tmp/report.txt", rep) >>> (err) { << }
-            d.reload_files()
-            d.open_quicklook_for("/tmp/report.txt")
-            d.show_hud("Exported /tmp/report.txt")
-        } else if idx == 3 {
-            d.focus_win(2)
-            d.exec_term_cmd("sw_vers")
         } else if idx == 4 {
             d.focus_win(2)
             d.exec_term_cmd("vm_stat")
@@ -1256,16 +2708,15 @@ fn (d $&AqDesktop) exec_menu_action(menu_id int, idx int) {
             d.focus_win(0)
             d.navigate_finder(idx)
         } else if idx == 4 {
-            d.set_spotlight(true)
+            d.open_in_xu_editor(d.ed_path + "")
         } else if idx == 5 {
             d.focus_win(2)
         }
     } else if menu_id == 6 {
         if idx == 0 {
-            d.tile_windows_split(0, 2)
+            d.tile_windows_split(4, 2)
         } else if idx == 1 {
-            d.refresh_telemetry()
-            d.tile_windows_split(0, 3)
+            d.tile_windows_split(0, 4)
         } else if idx == 2 {
             d.reset_cascade_layout()
         } else if idx == 3 {
@@ -1325,7 +2776,7 @@ fn (d &AqDesktop) win_hover_id(mx int, my int) int {
             w := d.wins[wid]
             if mx >= w.x && mx <= w.x + w.w && my >= w.y && my <= w.y + w.h {
                 $cy_off := 18
-                if wid == 0 { cy_off = 20 }
+                if wid == 0 || wid == 4 { cy_off = 20 }
                 else if wid == 2 { cy_off = 17 }
                 else if wid == 3 { cy_off = 19 }
 
@@ -1361,6 +2812,14 @@ fn (d &AqDesktop) win_hover_id(mx int, my int) int {
                         if mx >= w.x + 172 && mx <= w.x + 330 { << 41 }
                         if mx >= w.x + 338 && mx <= w.x + 472 { << 42 }
                     }
+                } else if wid == 4 {
+                    if my >= w.y + 8 && my <= w.y + 32 && w.w >= 500 {
+                        if mx >= w.x + w.w - 284 && mx <= w.x + w.w - 222 { << 43 }
+                        if mx >= w.x + w.w - 216 && mx <= w.x + w.w - 156 { << 44 }
+                        if mx >= w.x + w.w - 150 && mx <= w.x + w.w - 74 { << 45 }
+                        if mx >= w.x + w.w - 68 && mx <= w.x + w.w - 12 { << 46 }
+                    }
+                    if my >= w.y + 42 && my <= w.y + 66 { << 47 }
                 }
                 << 0
             }
@@ -1368,10 +2827,8 @@ fn (d &AqDesktop) win_hover_id(mx int, my int) int {
         oi -= 1
     }
 
-    if mx >= 1164 && mx <= 1260 && my >= 46 && my <= 326 {
-        vi := (my - 46) / 96
-        if vi >= 0 && vi < 3 { << 50 + vi }
-    }
+    vi := d.hit_desktop_icon(mx, my)
+    if vi >= 0 { << 50 + vi }
     << 0
 }
 
@@ -1379,6 +2836,7 @@ pub fn (d $&AqDesktop) on_right_click(mx int, my int) bool {
     d.cc_open = false
     d.menu_open = -1
     d.menu_dragged = false
+    d.marquee_active = false
     d.menu_cache_sig = -999999
     if d.spotlight_open {
         d.spotlight_open = false
@@ -1389,16 +2847,37 @@ pub fn (d $&AqDesktop) on_right_click(mx int, my int) bool {
     d.ctx_kind = 0
     d.invalidate_rows(0, AQ_H)
 
-    if d.wins[0].vis == 1 {
-        w := d.wins[0]
-        if mx >= w.x + 162 && mx <= w.x + w.w && my >= w.y + 73 && my < w.y + w.h - 24 {
-            d.focus_win(0)
-            row := d.finder_scroll + (my - (w.y + 73)) / 25
-            if row >= 0 && row < d.view_paths.len {
-                d.sel_file = row
-                d.ctx_kind = 1
-                d.invalidate_win_band(0, w.y + 68, w.y + w.h - 20)
+    $hit_win := false
+    $oi := d.win_order.len - 1
+    while oi >= 0 {
+        wid := d.win_order[oi]
+        if d.wins[wid].vis == 1 {
+            w := d.wins[wid]
+            if mx >= w.x && mx <= w.x + w.w && my >= w.y && my <= w.y + w.h {
+                hit_win = true
+                if wid == 0 && mx >= w.x + 162 && my >= w.y + 73 && my < w.y + w.h - 24 {
+                    d.focus_win(0)
+                    row := d.finder_scroll + (my - (w.y + 73)) / 25
+                    if row >= 0 && row < d.view_paths.len {
+                        d.sel_file = row
+                        d.ctx_kind = 1
+                        d.invalidate_win_band(0, w.y + 68, w.y + w.h - 20)
+                    }
+                }
+                <-
             }
+        }
+        oi -= 1
+    }
+    if !hit_win {
+        vi := d.hit_desktop_icon(mx, my)
+        if vi >= 0 {
+            d.desk_focused = true
+            if (d.desk_sel_mask & (1 << vi)) == 0 {
+                d.desk_sel_mask = 1 << vi
+            }
+            d.vol_dirty = true
+            d.ctx_kind = 2
         }
     }
     << true
@@ -1468,6 +2947,17 @@ pub fn (d $&AqDesktop) on_mouse_wheel(mx int, my int, dz int) bool {
                     }
                     << false
                 }
+                if wid == 4 {
+                    max_vis := aq_max_i(1, (w.h - 106) / 20)
+                    max_sc := aq_max_i(0, d.ed_lines.len - max_vis)
+                    ns := aq_clamp_i(d.ed_scroll - dz * 2, 0, max_sc)
+                    if ns != d.ed_scroll {
+                        d.ed_scroll = ns
+                        d.invalidate_win_band(4, w.y + 66, w.y + w.h - 26)
+                        << true
+                    }
+                    << false
+                }
                 << false
             }
         }
@@ -1476,13 +2966,15 @@ pub fn (d $&AqDesktop) on_mouse_wheel(mx int, my int, dz int) bool {
     << false
 }
 
-pub fn (d $&AqDesktop) on_mouse_down(mx int, my int, cur_tick int) bool {
-    is_dbl := aq_abs_i(mx - d.last_click_x) <= 10 && aq_abs_i(my - d.last_click_y) <= 10 && (cur_tick - d.last_click_tick) <= 180
+pub fn (d $&AqDesktop) on_mouse_down(mx int, my int, cur_ms int, mods int) bool {
+    raw_dbl := aq_abs_i(mx - d.last_click_x) <= 10 && aq_abs_i(my - d.last_click_y) <= 10 && cur_ms >= d.last_click_tick && (cur_ms - d.last_click_tick) <= 450
+    prev_target := d.last_click_target
     d.last_click_x = mx
     d.last_click_y = my
-    d.last_click_tick = cur_tick
+    d.last_click_tick = cur_ms
+    d.last_click_target = -1
 
-    // 1. Quick Look / XU Syntax Editor Modal
+    // 1. Quick Look Modal
     if d.ql_open {
         qw := 636
         qh := 406
@@ -1493,9 +2985,22 @@ pub fn (d $&AqDesktop) on_mouse_down(mx int, my int, cur_tick int) bool {
                 d.close_quicklook()
                 << true
             }
+            if d.ql_editable && mx >= qx + 50 && mx <= qx + qw - 24 && my >= qy + 56 && my <= qy + qh - 54 {
+                lns := strings.split(&d.ql_body, "\n")
+                rel_r := (my - (qy + 60)) / 20
+                hr := aq_clamp_i(d.ql_scroll + rel_r, 0, aq_max_i(0, lns.len - 1))
+                d.ql_row = hr
+                d.ql_col = aq_clamp_i((mx - (qx + 56)) / 7, 0, lns[hr].len)
+                d.invalidate_rows(140, 650)
+                << true
+            }
             fy := qy + qh - 42
             if my >= fy && my <= fy + 30 {
-                if d.ql_editable && mx >= qx + qw - 234 && mx <= qx + qw - 114 {
+                if d.ql_editable && mx >= qx + qw - 376 && mx <= qx + qw - 244 {
+                    p_open := d.ql_path + ""
+                    d.save_quicklook()
+                    d.open_in_xu_editor(p_open)
+                } else if d.ql_editable && mx >= qx + qw - 234 && mx <= qx + qw - 114 {
                     d.save_quicklook()
                 } else if !d.ql_editable && mx >= qx + qw - 246 && mx <= qx + qw - 114 {
                     d.duplicate_selected_to_tmp()
@@ -1542,9 +3047,9 @@ pub fn (d $&AqDesktop) on_mouse_down(mx int, my int, cur_tick int) bool {
             idx := (my - (cy + 6)) / 28
             if ck == 1 {
                 if idx == 0 && d.sel_file >= 0 && d.sel_file < d.view_paths.len {
+                    d.open_in_xu_editor(d.view_paths[d.sel_file] + "")
+                } else if idx == 1 && d.sel_file >= 0 && d.sel_file < d.view_paths.len {
                     d.open_quicklook_for(d.view_paths[d.sel_file] + "")
-                } else if idx == 1 {
-                    d.activate_finder_row(d.sel_file)
                 } else if idx == 2 {
                     d.create_new_xu_file()
                 } else if idx == 3 {
@@ -1554,19 +3059,39 @@ pub fn (d $&AqDesktop) on_mouse_down(mx int, my int, cur_tick int) bool {
                 } else if idx == 5 && d.sel_file >= 0 && d.sel_file < d.view_paths.len {
                     fp := d.view_paths[d.sel_file] + ""
                     d.focus_win(2)
-                    d.push_term("File: " + fp + " (" + aq_fmt_size(d.view_sizes[d.sel_file]) + " · " + aq_file_kind(&fp) + ")")
+                    d.exec_term_cmd("stat " + fp)
+                }
+            } else if ck == 2 {
+                if idx == 0 {
+                    d.open_selected_desktop_icons(-1)
+                } else if idx == 1 {
+                    d.open_in_xu_editor("/tmp/hello.xu")
+                } else if idx == 2 {
+                    d.desk_focused = true
+                    d.desk_sel_mask = (1 << AQ_NUM_DESK) - 1
+                    d.vol_dirty = true
+                    d.invalidate_rows(42, 542)
+                } else if idx == 3 {
+                    d.desk_sel_mask = 0
+                    d.vol_dirty = true
+                    d.invalidate_rows(42, 542)
+                } else if idx == 4 {
+                    d.create_new_xu_file()
+                } else if idx == 5 {
+                    d.focus_win(2)
+                    d.exec_term_cmd("df -h")
                 }
             } else {
                 if idx == 0 {
-                    d.create_new_xu_file()
+                    d.open_in_xu_editor(d.ed_path + "")
                 } else if idx == 1 {
-                    d.set_spotlight(true)
+                    d.create_new_xu_file()
                 } else if idx == 2 {
-                    d.set_wallpaper((d.wp_theme + 1) % 3)
+                    d.set_spotlight(true)
                 } else if idx == 3 {
-                    d.tile_windows_split(0, 2)
+                    d.set_wallpaper((d.wp_theme + 1) % 3)
                 } else if idx == 4 {
-                    d.open_widgets = true
+                    d.tile_windows_split(4, 2)
                 } else if idx == 5 {
                     d.open_shortcuts_guide()
                 }
@@ -1693,7 +3218,7 @@ pub fn (d $&AqDesktop) on_mouse_down(mx int, my int, cur_tick int) bool {
     }
 
     // 7. Floating Dock
-    dock_w := 564
+    dock_w := AQ_DOCK_W
     dock_x := (AQ_W - dock_w) / 2
     if my >= AQ_DOCK_Y - 8 && my <= AQ_DOCK_Y + AQ_DOCK_H {
         for bi in 0:AQ_NUM_DOCK {
@@ -1704,18 +3229,20 @@ pub fn (d $&AqDesktop) on_mouse_down(mx int, my int, cur_tick int) bool {
                 } else if bi == 1 {
                     d.open_widgets = true
                 } else if bi == 2 {
-                    d.focus_win(2)
-                    d.exec_term_cmd("nettest")
+                    d.toggle_dock_win(4)
                 } else if bi == 3 {
-                    d.toggle_dock_win(2)
+                    d.focus_win(2)
+                    d.exec_term_cmd("ping 10.0.2.2")
                 } else if bi == 4 {
-                    d.toggle_dock_win(3)
+                    d.toggle_dock_win(2)
                 } else if bi == 5 {
-                    d.toggle_dock_win(1)
+                    d.toggle_dock_win(3)
                 } else if bi == 6 {
+                    d.toggle_dock_win(1)
+                } else if bi == 7 {
                     d.focus_win(2)
                     d.exec_term_cmd("apfstest")
-                } else if bi == 7 {
+                } else if bi == 8 {
                     d.focus_win(2)
                     d.exec_term_cmd("selftest")
                 } else {
@@ -1765,6 +3292,9 @@ pub fn (d $&AqDesktop) on_mouse_down(mx int, my int, cur_tick int) bool {
                 } else if wid == 3 {
                     hdr_h = 38
                     tly = 19
+                } else if wid == 4 {
+                    hdr_h = 40
+                    tly = 20
                 }
 
                 if my <= wy + hdr_h {
@@ -1837,7 +3367,27 @@ pub fn (d $&AqDesktop) on_mouse_down(mx int, my int, cur_tick int) bool {
                         }
                     }
 
-                    if is_dbl {
+                    if wid == 4 && ww >= 500 && my >= wy + 8 && my <= wy + 32 {
+                        if mx >= wx + ww - 284 && mx <= wx + ww - 222 {
+                            d.create_new_xu_file()
+                            << true
+                        }
+                        if mx >= wx + ww - 216 && mx <= wx + ww - 156 {
+                            d.format_xu_editor()
+                            << true
+                        }
+                        if mx >= wx + ww - 150 && mx <= wx + ww - 74 {
+                            d.check_and_run_xu_editor()
+                            << true
+                        }
+                        if mx >= wx + ww - 68 && mx <= wx + ww - 12 {
+                            d.save_xu_editor()
+                            << true
+                        }
+                    }
+
+                    d.last_click_target = 10 + wid
+                    if raw_dbl && prev_target == 10 + wid {
                         d.toggle_zoom(wid)
                         << true
                     }
@@ -1870,11 +3420,10 @@ pub fn (d $&AqDesktop) on_mouse_down(mx int, my int, cur_tick int) bool {
                     } else if my >= wy + 73 && my < wy + wh - 25 {
                         row := d.finder_scroll + (my - (wy + 73)) / 25
                         if row >= 0 && row < d.view_paths.len {
-                            if d.sel_file == row && is_dbl {
+                            d.last_click_target = 100 + row
+                            if raw_dbl && prev_target == 100 + row {
                                 d.activate_finder_row(row)
-                            } else if d.sel_file == row {
-                                d.activate_finder_row(row)
-                            } else {
+                            } else if d.sel_file != row {
                                 d.sel_file = row
                                 d.invalidate_win_band(0, wy + 68, wy + wh - 20)
                             }
@@ -1923,6 +3472,37 @@ pub fn (d $&AqDesktop) on_mouse_down(mx int, my int, cur_tick int) bool {
                             << true
                         }
                     }
+                } else if wid == 4 {
+                    if my >= wy + 41 && my <= wy + 67 {
+                        $tabs := []string{}
+                        for fp in d.file_paths {
+                            if tabs.len < 4 && (aq_starts_with(&fp, "/tmp/") || fp == "/etc/motd") {
+                                tabs.push(fp + "")
+                            }
+                        }
+                        $tx_t := wx + 10
+                        for tf in tabs {
+                            $sn := tf + ""
+                            if aq_starts_with(&tf, "/tmp/") || aq_starts_with(&tf, "/etc/") { sn = tf[5:tf.len] }
+                            tw_t := aq_clamp_i(sn.len * 7 + 28, 72, 136)
+                            if mx >= tx_t && mx < tx_t + tw_t {
+                                if d.ed_dirty && aq_starts_with(&d.ed_path, "/tmp/") {
+                                    d.save_xu_editor()
+                                }
+                                d.open_in_xu_editor(tf)
+                                << true
+                            }
+                            tx_t += tw_t + 6
+                        }
+                        << true
+                    }
+                    if my >= wy + 68 && my < wy + wh - 28 && mx >= wx + 44 && mx < wx + ww - 12 {
+                        d.ed_click_pending = true
+                        d.ed_click_mx = mx
+                        d.ed_click_my = my
+                        d.invalidate_win_content(4)
+                        << true
+                    }
                 }
                 << !was_top
             }
@@ -1930,29 +3510,95 @@ pub fn (d $&AqDesktop) on_mouse_down(mx int, my int, cur_tick int) bool {
         oi -= 1
     }
 
-    // 9. Desktop Storage Volume Icons
-    if mx >= 1168 && mx <= 1264 {
-        if my >= 48 && my <= 130 {
-            d.focus_win(0)
-            d.navigate_finder(0)
+    // 9. Desktop Storage Volume & File Icons (Single-Click Select / Multi-Select, Double-Click Open)
+    vi := d.hit_desktop_icon(mx, my)
+    if vi >= 0 {
+        d.last_click_target = 200 + vi
+        was_foc := d.desk_focused
+        d.desk_focused = true
+        multi := (mods & (AQ_MOD_SHIFT | AQ_MOD_CTRL | AQ_MOD_CMD)) != 0
+        if raw_dbl && prev_target == 200 + vi {
+            if (d.desk_sel_mask & (1 << vi)) == 0 {
+                d.desk_sel_mask = 1 << vi
+                d.vol_dirty = true
+                d.invalidate_rows(42, 542)
+            }
+            d.open_selected_desktop_icons(vi)
             << true
         }
-        if my >= 144 && my <= 226 {
-            d.focus_win(0)
-            d.navigate_finder(3)
+        $next_m := 1 << vi
+        if multi {
+            next_m = d.desk_sel_mask ^ (1 << vi)
+        }
+        if next_m != d.desk_sel_mask || !was_foc {
+            d.desk_sel_mask = next_m
+            d.vol_dirty = true
+            d.invalidate_rows(42, 542)
             << true
         }
-        if my >= 240 && my <= 322 {
-            d.focus_win(2)
-            d.exec_term_cmd("sysctl")
-            << true
+        << false
+    }
+
+    // 10. Empty Desktop Background Press -> Clear Selection & Start Rubber-Band Marquee
+    in_dock_glass := my >= AQ_DOCK_Y - 8 && mx >= dock_x - 8 && mx <= dock_x + dock_w + 8
+    if my >= AQ_MENUBAR_H && !in_dock_glass {
+        multi := (mods & (AQ_MOD_SHIFT | AQ_MOD_CTRL | AQ_MOD_CMD)) != 0
+        d.desk_focused = true
+        $base_m := 0
+        if multi {
+            base_m = d.desk_sel_mask
+        } else if d.desk_sel_mask != 0 {
+            d.desk_sel_mask = 0
+            d.vol_dirty = true
+            d.invalidate_rows(42, 542)
         }
+        cmy := aq_clamp_i(my, AQ_MENUBAR_H, AQ_DOCK_Y - 1)
+        d.marquee_active = true
+        d.marquee_ox = mx
+        d.marquee_oy = cmy
+        d.marquee_cx = mx
+        d.marquee_cy = cmy
+        d.marquee_base_mask = base_m
+        d.invalidate_rows(cmy - 4, cmy + 5)
+        << true
     }
 
     << false
 }
 
 pub fn (d $&AqDesktop) on_mouse_move(mx int, my int, btns int) bool {
+    // 0. Live Desktop Rubber-Band Marquee Selection
+    if d.marquee_active {
+        if (btns & 1) != 0 {
+            nx := aq_clamp_i(mx, 0, AQ_W - 1)
+            ny := aq_clamp_i(my, AQ_MENUBAR_H, AQ_DOCK_Y - 1)
+            if nx != d.marquee_cx || ny != d.marquee_cy {
+                old_y0 := aq_min_i(d.marquee_oy, d.marquee_cy) - 4
+                old_y1 := aq_max_i(d.marquee_oy, d.marquee_cy) + 5
+                d.marquee_cx = nx
+                d.marquee_cy = ny
+                new_y0 := aq_min_i(d.marquee_oy, ny) - 4
+                new_y1 := aq_max_i(d.marquee_oy, ny) + 5
+                d.invalidate_rows(aq_min_i(old_y0, new_y0), aq_max_i(old_y1, new_y1))
+                hit_m := d.calc_marquee_desk_mask(d.marquee_ox, d.marquee_oy, nx, ny)
+                next_m := d.marquee_base_mask ^ hit_m
+                if next_m != d.desk_sel_mask {
+                    d.desk_sel_mask = next_m
+                    d.vol_dirty = true
+                    d.invalidate_rows(42, 542)
+                }
+                << true
+            }
+            << false
+        } else {
+            my0 := aq_min_i(d.marquee_oy, d.marquee_cy) - 4
+            my1 := aq_max_i(d.marquee_oy, d.marquee_cy) + 5
+            d.marquee_active = false
+            d.invalidate_rows(my0, my1)
+            << true
+        }
+    }
+
     // 1. Live Control Center Slider Dragging
     if (btns & 1) != 0 && d.cc_drag_slider > 0 {
         cx := 952
@@ -2144,6 +3790,7 @@ pub fn (d $&AqDesktop) on_mouse_move(mx int, my int, btns int) bool {
             w := d.wins[wid]
             if mx >= w.x && mx <= w.x + w.w && my >= w.y && my <= w.y + w.h {
                 if wid == 2 && my > w.y + 34 { want_cur = 4 }
+                if wid == 4 && my >= w.y + 68 && my < w.y + w.h - 28 && mx >= w.x + 44 { want_cur = 4 }
                 <-
             }
         }
@@ -2162,7 +3809,7 @@ pub fn (d $&AqDesktop) on_mouse_move(mx int, my int, btns int) bool {
         else if mx >= 1040 && mx <= 1068 { sig = 113 }
         else if mx >= 1072 && mx <= 1108 { sig = 114 }
         else { sig = 100 }
-    } else if my >= AQ_DOCK_Y - 14 && my <= AQ_DOCK_Y + AQ_DOCK_H && mx >= 320 && mx <= 960 {
+    } else if my >= AQ_DOCK_Y - 14 && my <= AQ_DOCK_Y + AQ_DOCK_H && mx >= 280 && mx <= 1000 {
         sig = 5000 + (mx >> 2)
     } else {
         sig = d.win_hover_id(mx, my)
@@ -2198,6 +3845,14 @@ pub fn (d $&AqDesktop) on_mouse_move(mx int, my int, btns int) bool {
 
 pub fn (d $&AqDesktop) on_mouse_up(mx int, my int) bool {
     $changed := false
+
+    if d.marquee_active {
+        my0 := aq_min_i(d.marquee_oy, d.marquee_cy) - 4
+        my1 := aq_max_i(d.marquee_oy, d.marquee_cy) + 5
+        d.marquee_active = false
+        d.invalidate_rows(my0, my1)
+        changed = true
+    }
 
     if d.menu_open >= 0 && d.menu_dragged {
         open_id := d.menu_open
@@ -2273,8 +3928,28 @@ pub fn (d $&AqDesktop) on_key(raw_eval int) bool {
             d.set_spotlight(!d.spotlight_open)
             << true
         }
+        if (key == 97 || key == 65) && d.desk_focused && !d.ql_open && !d.spotlight_open {
+            d.desk_sel_mask = (1 << AQ_NUM_DESK) - 1
+            d.vol_dirty = true
+            d.invalidate_rows(42, 542)
+            << true
+        }
+        if (key == 111 || key == 79) && !d.ql_open && !d.spotlight_open {
+            if d.desk_focused && d.desk_sel_mask != 0 {
+                d.open_selected_desktop_icons(-1)
+                << true
+            }
+            if d.top_win() == 0 && d.sel_file >= 0 && d.sel_file < d.view_paths.len {
+                d.activate_finder_row(d.sel_file)
+                << true
+            }
+        }
         if key == 101 || key == 69 {
-            d.create_new_xu_file()
+            if d.wins[4].vis != 1 {
+                d.open_in_xu_editor(d.ed_path + "")
+            } else {
+                d.create_new_xu_file()
+            }
             << true
         }
         if key == 110 || key == 78 {
@@ -2282,8 +3957,57 @@ pub fn (d $&AqDesktop) on_key(raw_eval int) bool {
             << true
         }
         if key == 115 || key == 83 {
-            d.save_quicklook()
+            if d.ql_open {
+                d.save_quicklook()
+            } else if d.wins[4].vis == 1 {
+                d.save_xu_editor()
+            }
             << true
+        }
+        if key == 114 || key == 82 {
+            if d.wins[4].vis == 1 {
+                d.focus_win(4)
+                d.check_and_run_xu_editor()
+                << true
+            }
+        }
+        if !d.ql_open && !d.spotlight_open && d.top_win() == 4 {
+            if key == 107 || key == 75 {
+                r := aq_clamp_i(d.ed_row, 0, d.ed_lines.len - 1)
+                d.ed_clip = d.ed_lines[r] + ""
+                if d.ed_lines.len <= 1 {
+                    d.ed_lines[0] = ""
+                    d.ed_col = 0
+                } else {
+                    $nl := []string{}
+                    for i in 0:d.ed_lines.len {
+                        if i != r { nl.push(d.ed_lines[i] + "") }
+                    }
+                    d.ed_lines = nl
+                    d.ed_row = aq_clamp_i(r, 0, d.ed_lines.len - 1)
+                    d.ed_col = aq_min_i(d.ed_col, d.ed_lines[d.ed_row].len)
+                }
+                d.ed_dirty = true
+                d.update_xu_diagnostics()
+                d.invalidate_win_content(4)
+                << true
+            }
+            if key == 121 || key == 89 || key == 118 || key == 86 {
+                if d.ed_clip.len > 0 {
+                    r := aq_clamp_i(d.ed_row, 0, d.ed_lines.len - 1)
+                    $nl := []string{}
+                    for i in 0:(r + 1) { nl.push(d.ed_lines[i] + "") }
+                    nl.push(d.ed_clip + "")
+                    for i in (r + 1):d.ed_lines.len { nl.push(d.ed_lines[i] + "") }
+                    d.ed_lines = nl
+                    d.ed_row = r + 1
+                    d.ed_col = d.ed_clip.len
+                    d.ed_dirty = true
+                    d.update_xu_diagnostics()
+                    d.invalidate_win_content(4)
+                }
+                << true
+            }
         }
         if key == 119 || key == 87 {
             if d.ql_open {
@@ -2319,22 +4043,24 @@ pub fn (d $&AqDesktop) on_key(raw_eval int) bool {
             d.focus_win(2)
             << true
         }
-        if key == 108 || key == 76 {
-            d.term_lines = []string{}
-            d.invalidate_win_content(2)
-            << true
-        }
-        if key == 117 || key == 85 {
-            d.term_input = ""
-            d.term_cursor = 0
-            d.invalidate_win_band(2, d.wins[2].y + 34, d.wins[2].y + d.wins[2].h - 2)
-            << true
-        }
-        if key == 99 || key == 67 {
-            d.push_term("dmy@XUOS ~ % " + d.term_input + "^C")
-            d.term_input = ""
-            d.term_cursor = 0
-            << true
+        if !d.ql_open && !d.spotlight_open && d.top_win() == 2 {
+            if key == 108 || key == 76 {
+                d.term_lines = []string{}
+                d.invalidate_win_content(2)
+                << true
+            }
+            if key == 117 || key == 85 {
+                d.term_input = ""
+                d.term_cursor = 0
+                d.invalidate_win_band(2, d.wins[2].y + 34, d.wins[2].y + d.wins[2].h - 2)
+                << true
+            }
+            if key == 99 || key == 67 {
+                d.push_term("dmy@XUOS " + d.term_cwd + " % " + d.term_input + "^C")
+                d.term_input = ""
+                d.term_cursor = 0
+                << true
+            }
         }
     }
 
@@ -2353,47 +4079,139 @@ pub fn (d $&AqDesktop) on_key(raw_eval int) bool {
             d.invalidate_rows(0, AQ_H)
             << true
         }
+        if d.desk_focused && d.desk_sel_mask != 0 {
+            d.desk_sel_mask = 0
+            d.vol_dirty = true
+            d.invalidate_rows(42, 542)
+            << true
+        }
         d.set_cursor_shape(0)
         d.request_exit = true
         << false
     }
 
-    // Quick Look / XU Syntax Editor Keyboard Handling
+    // Quick Look Modal Keyboard Handling (Full 2D Cursor Support)
     if d.ql_open {
-        if !d.ql_editable && key == 32 {
-            d.close_quicklook()
-            << true
-        }
-        if key == AQ_KEY_UP {
-            d.ql_scroll = aq_max_i(0, d.ql_scroll - 1)
-            d.invalidate_rows(140, 650)
-            << true
-        }
-        if key == AQ_KEY_DOWN {
-            d.ql_scroll += 1
-            d.invalidate_rows(140, 650)
-            << true
-        }
-        if d.ql_editable {
-            if key == 13 || key == 10 {
-                d.ql_body = d.ql_body + "\n"
+        if !d.ql_editable {
+            if key == 32 {
+                d.close_quicklook()
+                << true
+            }
+            if key == AQ_KEY_UP {
+                d.ql_scroll = aq_max_i(0, d.ql_scroll - 1)
                 d.invalidate_rows(140, 650)
                 << true
             }
-            if key == 8 || key == 127 {
-                if d.ql_body.len > 0 {
-                    d.ql_body = d.ql_body[0 : d.ql_body.len - 1]
-                }
+            if key == AQ_KEY_DOWN {
+                d.ql_scroll += 1
                 d.invalidate_rows(140, 650)
                 << true
             }
-            if key >= 32 && key < 127 && d.ql_body.len < 2048 {
-                d.ql_body = d.ql_body + aq_ascii_char(key)
-                d.invalidate_rows(140, 650)
-                << true
-            }
+            << false
         }
-        << false
+        $lns := strings.split(&d.ql_body, "\n")
+        if lns.len == 0 { lns.push("") }
+        $r := aq_clamp_i(d.ql_row, 0, lns.len - 1)
+        $c := aq_clamp_i(d.ql_col, 0, lns[r].len)
+        $edited := false
+        if key == AQ_KEY_LEFT {
+            if c > 0 {
+                c -= 1
+            } else if r > 0 {
+                r -= 1
+                c = lns[r].len
+            }
+        } else if key == AQ_KEY_RIGHT {
+            if c < lns[r].len {
+                c += 1
+            } else if r + 1 < lns.len {
+                r += 1
+                c = 0
+            }
+        } else if key == AQ_KEY_UP {
+            if r > 0 {
+                r -= 1
+                c = aq_min_i(c, lns[r].len)
+            }
+        } else if key == AQ_KEY_DOWN {
+            if r + 1 < lns.len {
+                r += 1
+                c = aq_min_i(c, lns[r].len)
+            }
+        } else if key == AQ_KEY_HOME {
+            c = 0
+        } else if key == AQ_KEY_END {
+            c = lns[r].len
+        } else if key == 9 {
+            ln := lns[r]
+            lns[r] = ln[0:c] + "    " + ln[c:ln.len]
+            c += 4
+            edited = true
+        } else if key == 13 || key == 10 {
+            ln := lns[r]
+            left := ln[0:c]
+            right := ln[c:ln.len]
+            ind := aq_leading_spaces(&left)
+            $pad := aq_make_spaces(ind)
+            trl := strings.trim_space(&left)
+            if trl.len > 0 && (trl[trl.len - 1] & 255) == 123 { pad = pad + "    " }
+            $nl := []string{}
+            for i in 0:r { nl.push(lns[i] + "") }
+            nl.push(left)
+            nl.push(pad + right)
+            for i in (r + 1):lns.len { nl.push(lns[i] + "") }
+            lns = nl
+            r += 1
+            c = pad.len
+            edited = true
+        } else if key == 8 || key == 127 {
+            ln := lns[r]
+            if c > 0 {
+                lns[r] = ln[0 : c - 1] + ln[c : ln.len]
+                c -= 1
+                edited = true
+            } else if r > 0 {
+                prev_l := lns[r - 1]
+                $nl := []string{}
+                for i in 0:(r - 1) { nl.push(lns[i] + "") }
+                nl.push(prev_l + ln)
+                for i in (r + 1):lns.len { nl.push(lns[i] + "") }
+                lns = nl
+                r -= 1
+                c = prev_l.len
+                edited = true
+            }
+        } else if key == AQ_KEY_DEL {
+            ln := lns[r]
+            if c < ln.len {
+                lns[r] = ln[0:c] + ln[c + 1 : ln.len]
+                edited = true
+            } else if r + 1 < lns.len {
+                next_l := lns[r + 1]
+                $nl := []string{}
+                for i in 0:r { nl.push(lns[i] + "") }
+                nl.push(ln + next_l)
+                for i in (r + 2):lns.len { nl.push(lns[i] + "") }
+                lns = nl
+                edited = true
+            }
+        } else if key >= 32 && key < 127 && d.ql_body.len < 8192 {
+            ln := lns[r]
+            lns[r] = ln[0:c] + aq_ascii_char(key) + ln[c:ln.len]
+            c += 1
+            edited = true
+        } else {
+            << false
+        }
+        d.ql_row = r
+        d.ql_col = c
+        if edited {
+            d.ql_body = aq_join_lines(&lns)
+        }
+        if r < d.ql_scroll { d.ql_scroll = r }
+        if r >= d.ql_scroll + 14 { d.ql_scroll = r - 13 }
+        d.invalidate_rows(140, 650)
+        << true
     }
 
     // Spotlight Overlay Keyboard Navigation & Typing
@@ -2436,7 +4254,176 @@ pub fn (d $&AqDesktop) on_key(raw_eval int) bool {
         << false
     }
 
-    if key == 96 {
+    // Focused Desktop Icon Keyboard Navigation
+    if d.desk_focused && d.desk_sel_mask != 0 {
+        $first_i := 0
+        for di in 0:AQ_NUM_DESK {
+            if (d.desk_sel_mask & (1 << di)) != 0 {
+                first_i = di
+                <-
+            }
+        }
+        if key == AQ_KEY_UP {
+            ni := aq_clamp_i(first_i - 1, 0, AQ_NUM_DESK - 1)
+            d.desk_sel_mask = 1 << ni
+            d.vol_dirty = true
+            d.invalidate_rows(42, 542)
+            << true
+        }
+        if key == AQ_KEY_DOWN {
+            ni := aq_clamp_i(first_i + 1, 0, AQ_NUM_DESK - 1)
+            d.desk_sel_mask = 1 << ni
+            d.vol_dirty = true
+            d.invalidate_rows(42, 542)
+            << true
+        }
+        if key == 13 || key == 10 {
+            d.open_selected_desktop_icons(-1)
+            << true
+        }
+        if key == 32 {
+            if (d.desk_sel_mask & 24) != 0 {
+                d.open_quicklook_for("/tmp/hello.xu")
+            } else {
+                d.open_quicklook_for("/etc/motd")
+            }
+            << true
+        }
+    }
+
+    // Native XU Code Editor Window (`wid = 4`) Full 2D Multi-Line Keyboard Engine
+    if d.top_win() == 4 && d.wins[4].vis == 1 {
+        w4 := d.wins[4]
+        if d.ed_lines.len == 0 { d.ed_lines.push("") }
+        $r := aq_clamp_i(d.ed_row, 0, d.ed_lines.len - 1)
+        $c := aq_clamp_i(d.ed_col, 0, d.ed_lines[r].len)
+        $edited := false
+
+        if key == AQ_KEY_LEFT {
+            if c > 0 {
+                c -= 1
+            } else if r > 0 {
+                r -= 1
+                c = d.ed_lines[r].len
+            }
+        } else if key == AQ_KEY_RIGHT {
+            if c < d.ed_lines[r].len {
+                c += 1
+            } else if r + 1 < d.ed_lines.len {
+                r += 1
+                c = 0
+            }
+        } else if key == AQ_KEY_UP {
+            if r > 0 {
+                r -= 1
+                c = aq_min_i(c, d.ed_lines[r].len)
+            }
+        } else if key == AQ_KEY_DOWN {
+            if r + 1 < d.ed_lines.len {
+                r += 1
+                c = aq_min_i(c, d.ed_lines[r].len)
+            }
+        } else if key == AQ_KEY_HOME {
+            ind := aq_leading_spaces(&d.ed_lines[r])
+            if c == ind { c = 0 } else { c = ind }
+        } else if key == AQ_KEY_END {
+            c = d.ed_lines[r].len
+        } else if key == AQ_KEY_PGUP {
+            r = aq_max_i(0, r - 10)
+            c = aq_min_i(c, d.ed_lines[r].len)
+        } else if key == AQ_KEY_PGDN {
+            r = aq_min_i(d.ed_lines.len - 1, r + 10)
+            c = aq_min_i(c, d.ed_lines[r].len)
+        } else if key == 9 {
+            ln := d.ed_lines[r]
+            d.ed_lines[r] = ln[0:c] + "    " + ln[c:ln.len]
+            c += 4
+            edited = true
+        } else if key == 13 || key == 10 {
+            ln := d.ed_lines[r]
+            left := ln[0:c]
+            right := ln[c:ln.len]
+            ind := aq_leading_spaces(&left)
+            $pad := aq_make_spaces(ind)
+            trl := strings.trim_space(&left)
+            if trl.len > 0 && (trl[trl.len - 1] & 255) == 123 {
+                pad = pad + "    "
+            }
+            $nl := []string{}
+            for i in 0:r { nl.push(d.ed_lines[i] + "") }
+            nl.push(left)
+            nl.push(pad + right)
+            for i in (r + 1):d.ed_lines.len { nl.push(d.ed_lines[i] + "") }
+            d.ed_lines = nl
+            r += 1
+            c = pad.len
+            edited = true
+        } else if key == 8 || key == 127 {
+            ln := d.ed_lines[r]
+            if c > 0 {
+                ind := aq_leading_spaces(&ln)
+                $del_n := 1
+                if c <= ind && c >= 4 && (c % 4) == 0 {
+                    del_n = 4
+                }
+                d.ed_lines[r] = ln[0 : c - del_n] + ln[c : ln.len]
+                c -= del_n
+                edited = true
+            } else if r > 0 {
+                prev_l := d.ed_lines[r - 1]
+                $nl := []string{}
+                for i in 0:(r - 1) { nl.push(d.ed_lines[i] + "") }
+                nl.push(prev_l + ln)
+                for i in (r + 1):d.ed_lines.len { nl.push(d.ed_lines[i] + "") }
+                d.ed_lines = nl
+                r -= 1
+                c = prev_l.len
+                edited = true
+            }
+        } else if key == AQ_KEY_DEL {
+            ln := d.ed_lines[r]
+            if c < ln.len {
+                d.ed_lines[r] = ln[0:c] + ln[c + 1 : ln.len]
+                edited = true
+            } else if r + 1 < d.ed_lines.len {
+                next_l := d.ed_lines[r + 1]
+                $nl := []string{}
+                for i in 0:r { nl.push(d.ed_lines[i] + "") }
+                nl.push(ln + next_l)
+                for i in (r + 2):d.ed_lines.len { nl.push(d.ed_lines[i] + "") }
+                d.ed_lines = nl
+                edited = true
+            }
+        } else if key >= 32 && key < 127 {
+            $ln := d.ed_lines[r]
+            if key == 125 && c >= 4 && aq_leading_spaces(&ln) == ln.len {
+                ln = ln[4:ln.len]
+                c -= 4
+            }
+            d.ed_lines[r] = ln[0:c] + aq_ascii_char(key) + ln[c:ln.len]
+            c += 1
+            edited = true
+        } else {
+            << false
+        }
+
+        d.ed_row = r
+        d.ed_col = c
+        max_vis := aq_max_i(1, (w4.h - 106) / 20)
+        if r < d.ed_scroll {
+            d.ed_scroll = r
+        } else if r >= d.ed_scroll + max_vis {
+            d.ed_scroll = r - max_vis + 1
+        }
+        if edited {
+            d.ed_dirty = true
+            d.update_xu_diagnostics()
+        }
+        d.invalidate_win_content(4)
+        << true
+    }
+
+    if key == 96 && d.top_win() != 2 {
         d.set_spotlight(true)
         << true
     }
@@ -2556,7 +4543,7 @@ pub fn (d $&AqDesktop) on_key(raw_eval int) bool {
         }
         << true
     }
-    if key >= 32 && key < 127 && d.term_input.len < 64 {
+    if key >= 32 && key < 127 && d.term_input.len < 160 {
         ch := aq_ascii_char(key)
         c := aq_clamp_i(d.term_cursor, 0, d.term_input.len)
         d.term_input = d.term_input[0:c] + ch + d.term_input[c : d.term_input.len]

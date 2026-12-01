@@ -283,6 +283,17 @@ fn vmmouse_init() bool {
     }
 }
 
+fn input_cur_mods(st *raw InputState) int {
+    unsafe {
+        $m := 0
+        if (*st).shift_down != 0 { m = m | KMOD_SHIFT }
+        if (*st).ctrl_down != 0 { m = m | KMOD_CTRL }
+        if (*st).alt_down != 0 { m = m | KMOD_ALT }
+        if (*st).cmd_down != 0 { m = m | KMOD_CMD }
+        << m
+    }
+}
+
 fn mouse_commit_state(st *raw InputState, raw_nx int, raw_ny int, btns int, wheel_dz int) {
     $nx := raw_nx
     $ny := raw_ny
@@ -298,39 +309,29 @@ fn mouse_commit_state(st *raw InputState, raw_nx int, raw_ny int, btns int, whee
         prev := (*st).prev_buttons
         (*st).prev_buttons = btns
         (*st).mouse_buttons = btns
+        mval := i32((btns & 0xFFFF) | (input_cur_mods(st) << 16))
         if (btns & 1) != 0 && (prev & 1) == 0 {
             (*st).click_pending = 1
             (*st).click_x = nx
             (*st).click_y = ny
         }
         if moved {
-            ev_push_irq(i32(1), i32(nx), i32(ny), i32(btns))
+            ev_push_irq(i32(1), i32(nx), i32(ny), mval)
         }
         if (btns & 1) != 0 && (prev & 1) == 0 {
-            ev_push_irq(i32(2), i32(nx), i32(ny), i32(btns))
+            ev_push_irq(i32(2), i32(nx), i32(ny), mval)
         } else if (btns & 1) == 0 && (prev & 1) != 0 {
-            ev_push_irq(i32(3), i32(nx), i32(ny), i32(btns))
+            ev_push_irq(i32(3), i32(nx), i32(ny), mval)
         }
         if (btns & 2) != 0 && (prev & 2) == 0 {
-            ev_push_irq(i32(4), i32(nx), i32(ny), i32(btns))
+            ev_push_irq(i32(4), i32(nx), i32(ny), mval)
         } else if (btns & 2) == 0 && (prev & 2) != 0 {
-            ev_push_irq(i32(5), i32(nx), i32(ny), i32(btns))
+            ev_push_irq(i32(5), i32(nx), i32(ny), mval)
         }
         if wheel_dz != 0 {
             ev_push_irq(i32(7), i32(nx), i32(ny), i32(wheel_dz))
         }
         (*st).mouse_dirty = 1
-    }
-}
-
-fn input_cur_mods(st *raw InputState) int {
-    unsafe {
-        $m := 0
-        if (*st).shift_down != 0 { m = m | KMOD_SHIFT }
-        if (*st).ctrl_down != 0 { m = m | KMOD_CTRL }
-        if (*st).alt_down != 0 { m = m | KMOD_ALT }
-        if (*st).cmd_down != 0 { m = m | KMOD_CMD }
-        << m
     }
 }
 
@@ -601,6 +602,14 @@ pub fn mouse_get_buttons() int {
         st := input_state()
         guard := (*st).lock.acquire()
         << (*st).mouse_buttons
+    }
+}
+
+pub fn input_get_mods() int {
+    unsafe {
+        st := input_state()
+        guard := (*st).lock.acquire()
+        << input_cur_mods(st)
     }
 }
 
