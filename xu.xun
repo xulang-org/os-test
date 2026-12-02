@@ -1,4 +1,4 @@
-module: os_test
-version: !ver 0.1.0
+module: xuos
+version: !ver 0.1.1
 xu: !ver 0.14.4
 profile: freestanding

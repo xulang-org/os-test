@@ -2,7 +2,7 @@
 $freestanding
 
 #core/arch
-#os_test/kmeta
+#xuos/kmeta
 
 static $kernel_boot_sig u64 = 0x58554F5300030400u64
 
@@ -35,7 +35,7 @@ fn main() int {
     serial_init()
 
     serial_puts("\n====================================================\n")
-    serial_puts("  Xu OS Test Kernel (x86_64 Long Mode, Freestanding)\n")
+    serial_puts("  XUOS Kernel (x86_64 Long Mode, Freestanding)\n")
     serial_puts("  IDT/PIC/PIT + PMM + 4-Level VMM + Heap + Preempt  \n")
     serial_puts("====================================================\n")
 
@@ -58,12 +58,12 @@ fn main() int {
             kernel_halt_forever()
         }
         if kmeta.kernel_ver_tag[0] != u8(118) || kmeta.boot_verified {
-            serial_puts("[BOOT] FATAL: #os_test/kmeta pub static mismatch\n")
+            serial_puts("[BOOT] FATAL: #xuos/kmeta pub static mismatch\n")
             kernel_halt_forever()
         }
         kmeta.boot_verified = true
         if !kmeta.boot_verified {
-            serial_puts("[BOOT] FATAL: #os_test/kmeta pub static write mismatch\n")
+            serial_puts("[BOOT] FATAL: #xuos/kmeta pub static write mismatch\n")
             kernel_halt_forever()
         }
         $p := kernel_boot_ok_msg

@@ -262,7 +262,7 @@ def main() -> int:
         sess = QemuSession(kernel, disk, nvme_img, sata_img, hostshare_dir, pipe_base, timeout=60.0)
         try:
             boot_out = sess.read_until("xu-os> ")
-            must_contain(boot_out, "Xu OS Test Kernel (x86_64 Long Mode, Freestanding)", "boot")
+            must_contain(boot_out, "XUOS Kernel (x86_64 Long Mode, Freestanding)", "boot")
             must_contain(boot_out, "[BOOT] IDT (48 vectors), PIC 8259A, PIT 1000 Hz initialized.", "boot")
             must_contain(boot_out, "[BOOT] PMM bitmap frame allocator initialized", "boot")
             must_contain(boot_out, "[BOOT] VMM 4-level paging active, CR3=0x", "boot")

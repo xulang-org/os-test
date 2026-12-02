@@ -1,4 +1,4 @@
-@os_test/kmeta
+@xuos/kmeta
 $freestanding
 
 pub static $boot_verified bool = false

@@ -1,4 +1,4 @@
-# Xu OS Test Kernel (`os-test`)
+# XUOS (`xuos`)
 
 A freestanding x86_64 Long Mode hybrid microkernel written in **Xu (`--profile=freestanding --target=x64-none --no-sse`, Xu v0.16.2+)**, modeled after **Apple's XNU / Darwin architecture (Mach + BSD + IOKit + Security + SkyLight)** alongside full Linux/POSIX compatibility and featuring **60 hardware-verified subsystems**:
 - **Apple XNU / Darwin Hybrid Core (`#49–#60`)**:
