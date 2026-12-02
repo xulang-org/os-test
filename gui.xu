@@ -47,6 +47,25 @@ const COL_TL_MIN      = 0xFEBC2E
 const COL_TL_ZOOM     = 0x28C840
 const COL_TL_INACT    = 0x64748B
 
+const TAG_COLS [6]u32 = [6]u32{
+    u32(COL_TEXT_LIGHT), u32(COL_GREEN), u32(COL_BRAND_GLOW),
+    u32(COL_CYAN), u32(COL_AMBER), u32(COL_INDIGO)
+}
+
+const MENU_XS [8]int = [8]int{8, 36, 108, 154, 200, 246, 282, 346}
+
+const DOCK_LABELS [9]string = [9]string{
+    "Finder (XUOS HD)",
+    "Ring 0 Console",
+    "Activity Monitor",
+    "Launch XUOS Desktop (Mach-O)",
+    "Launch XUOS Desktop (ELF64)",
+    "IOKit Registry",
+    "APFS Snapshots",
+    "Verify All (60/60)",
+    "Shut Down XUOS"
+}
+
 @repr("C")
 pub struct GuiWindow {
     pub x int
@@ -551,12 +570,9 @@ pub fn gui_init() {
 }
 
 fn tag_to_color(tag u8) u32 {
-    if tag == u8(1) { << u32(COL_GREEN) }
-    if tag == u8(2) { << u32(COL_BRAND_GLOW) }
-    if tag == u8(3) { << u32(COL_CYAN) }
-    if tag == u8(4) { << u32(COL_AMBER) }
-    if tag == u8(5) { << u32(COL_INDIGO) }
-    << u32(COL_TEXT_LIGHT)
+    ti := int(tag)
+    if ti >= 1 && ti <= 5 { << TAG_COLS[ti] }
+    << TAG_COLS[0]
 }
 
 fn top_visible_win() int {
@@ -587,14 +603,8 @@ fn r0_hit_menubar(mx int) int {
 }
 
 fn r0_menu_x(menu_id int) int {
-    if menu_id == 0 { << 8 }
-    if menu_id == 1 { << 36 }
-    if menu_id == 2 { << 108 }
-    if menu_id == 3 { << 154 }
-    if menu_id == 4 { << 200 }
-    if menu_id == 5 { << 246 }
-    if menu_id == 6 { << 282 }
-    << 346
+    if menu_id >= 0 && menu_id < 7 { << MENU_XS[menu_id] }
+    << MENU_XS[7]
 }
 
 fn r0_menu_count(menu_id int) int {
@@ -1192,15 +1202,8 @@ fn dock_btn_x(dock_x int, idx int) int {
 }
 
 fn dock_btn_label(idx int) string {
-    if idx == 0 { << "Finder (XUOS HD)" }
-    if idx == 1 { << "Ring 0 Console" }
-    if idx == 2 { << "Activity Monitor" }
-    if idx == 3 { << "Launch XUOS Desktop (Mach-O)" }
-    if idx == 4 { << "Launch XUOS Desktop (ELF64)" }
-    if idx == 5 { << "IOKit Registry" }
-    if idx == 6 { << "APFS Snapshots" }
-    if idx == 7 { << "Verify All (60/60)" }
-    << "Shut Down XUOS"
+    if idx >= 0 && idx < 8 { << DOCK_LABELS[idx] }
+    << DOCK_LABELS[8]
 }
 
 fn draw_dock_squircle_icon(idx int, bx int, by int) {

@@ -65,6 +65,26 @@ const XU_LIGHT_BORDER = 0xE2E5EA
 const XU_LIGHT_TEXT = 0x111827
 const XU_LIGHT_MUTED = 0x78716C
 
+const AQ_BAYER4 [16]f64 = [16]f64{
+    0.0 / 16.0 - 0.46875, 8.0 / 16.0 - 0.46875, 2.0 / 16.0 - 0.46875, 10.0 / 16.0 - 0.46875,
+    12.0 / 16.0 - 0.46875, 4.0 / 16.0 - 0.46875, 14.0 / 16.0 - 0.46875, 6.0 / 16.0 - 0.46875,
+    3.0 / 16.0 - 0.46875, 11.0 / 16.0 - 0.46875, 1.0 / 16.0 - 0.46875, 9.0 / 16.0 - 0.46875,
+    15.0 / 16.0 - 0.46875, 7.0 / 16.0 - 0.46875, 13.0 / 16.0 - 0.46875, 5.0 / 16.0 - 0.46875
+}
+
+const AQ_DOCK_LABELS [10]string = [10]string{
+    "Finder (XUOS HD & Quick Look)",
+    "XUUI Studio (#ui/widgets)",
+    "XU Code Editor (.xu Studio IDE)",
+    "Network Diagnostics (en0)",
+    "Terminal (zsh · POSIX & XU CLI)",
+    "Activity Monitor & Unified Log",
+    "About XUOS Studio (Cyber-Oracle)",
+    "Time Machine (APFS Snapshots)",
+    "Hardware Diagnostics (60/60)",
+    "Shut Down XUOS"
+}
+
 struct XuRgbaSample {
     r int
     g int
@@ -1338,19 +1358,7 @@ fn aq_bake_dock_sprites() []u32 {
 }
 
 fn aq_bayer4(x int, y int) f64 {
-    ix := x & 3
-    iy := y & 3
-    $m := 0
-    if iy == 0 {
-        if ix == 0 { m = 0 } else if ix == 1 { m = 8 } else if ix == 2 { m = 2 } else { m = 10 }
-    } else if iy == 1 {
-        if ix == 0 { m = 12 } else if ix == 1 { m = 4 } else if ix == 2 { m = 14 } else { m = 6 }
-    } else if iy == 2 {
-        if ix == 0 { m = 3 } else if ix == 1 { m = 11 } else if ix == 2 { m = 1 } else { m = 9 }
-    } else {
-        if ix == 0 { m = 15 } else if ix == 1 { m = 7 } else if ix == 2 { m = 13 } else { m = 5 }
-    }
-    << (f64(m) / 16.0) - 0.46875
+    << AQ_BAYER4[((y & 3) << 2) | (x & 3)]
 }
 
 fn aq_build_wallpaper(theme int) []u32 {
@@ -2757,16 +2765,8 @@ fn aq_draw_scrollbar(base *raw u32, x f64, y f64, h f64, scroll int, visible_row
 }
 
 fn aq_dock_label(idx int) string {
-    if idx == 0 { << "Finder (XUOS HD & Quick Look)" }
-    if idx == 1 { << "XUUI Studio (#ui/widgets)" }
-    if idx == 2 { << "XU Code Editor (.xu Studio IDE)" }
-    if idx == 3 { << "Network Diagnostics (en0)" }
-    if idx == 4 { << "Terminal (zsh · POSIX & XU CLI)" }
-    if idx == 5 { << "Activity Monitor & Unified Log" }
-    if idx == 6 { << "About XUOS Studio (Cyber-Oracle)" }
-    if idx == 7 { << "Time Machine (APFS Snapshots)" }
-    if idx == 8 { << "Hardware Diagnostics (60/60)" }
-    << "Shut Down XUOS"
+    if idx >= 0 && idx < 9 { << AQ_DOCK_LABELS[idx] }
+    << AQ_DOCK_LABELS[9]
 }
 
 fn aq_dock_slot_x(dock_x int, idx int) f64 {
