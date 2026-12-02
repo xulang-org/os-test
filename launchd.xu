@@ -1,0 +1,255 @@
+@main
+$freestanding
+
+#core/fmt
+#core/mem
+
+// Apple Darwin launchd (PID 1) & Mach Bootstrap Namespace (<servers/bootstrap.h>)
+// Manages system daemons & XPC/Mach service endpoints with lazy on-demand activation.
+
+pub const MACH_RPC_BOOTSTRAP_LOOKUP = 2040
+
+pub const LA_STATE_STOPPED = 0
+pub const LA_STATE_ONDEMAND = 1
+pub const LA_STATE_RUNNING = 2
+
+const LAUNCHD_MAX_SVCS = 12
+
+@repr("C")
+struct LaunchdService {
+    used u8
+    state u8
+    keep_alive u8
+    label_len u8
+    pid u32
+    port u32
+    activations u32
+    label [40]u8
+}
+
+static $g_launchd_ready int
+static $g_launchd_svcs [LAUNCHD_MAX_SVCS]LaunchdService
+static $g_launchd_lookups u64
+
+fn launchd_label_eq(svc_idx int, name *raw u8, nlen int) bool {
+    unsafe {
+        if int(g_launchd_svcs[svc_idx].label_len) != nlen {
+            << false
+        }
+        $i := 0
+        while i < nlen {
+            if g_launchd_svcs[svc_idx].label[i] != *(((name as usize) + usize(i)) as *raw u8) {
+                << false
+            }
+            i += 1
+        }
+    }
+    << true
+}
+
+pub fn launchd_register_service(label string, pid u32, start_running bool) u32 {
+    unsafe {
+        $slot := -1
+        $i := 0
+        while i < LAUNCHD_MAX_SVCS {
+            if g_launchd_svcs[i].used == u8(0) {
+                slot = i
+                <-
+            }
+            i += 1
+        }
+        if slot < 0 {
+            << u32(0)
+        }
+        p := mach_port_allocate_kernel(false)
+        if p == u32(0) {
+            << u32(0)
+        }
+        $llen := label.len
+        if llen > 39 { llen = 39 }
+        mem.memset(($&g_launchd_svcs[slot]) as *raw u8, u8(0), sizeof(LaunchdService))
+        g_launchd_svcs[slot].used = u8(1)
+        if start_running {
+            g_launchd_svcs[slot].state = u8(LA_STATE_RUNNING)
+            g_launchd_svcs[slot].keep_alive = u8(1)
+            g_launchd_svcs[slot].pid = pid
+            g_launchd_svcs[slot].activations = u32(1)
+        } else {
+            g_launchd_svcs[slot].state = u8(LA_STATE_ONDEMAND)
+            g_launchd_svcs[slot].keep_alive = u8(0)
+            g_launchd_svcs[slot].pid = u32(0)
+            g_launchd_svcs[slot].activations = u32(0)
+        }
+        g_launchd_svcs[slot].label_len = u8(llen)
+        g_launchd_svcs[slot].port = p
+        for li in 0:llen {
+            g_launchd_svcs[slot].label[li] = u8(label[li] & 255)
+        }
+        << p
+    }
+}
+
+pub fn launchd_init() {
+    unsafe {
+        if g_launchd_ready != 0 {
+            <<
+        }
+        g_launchd_ready = 1
+        mem.memset(($&g_launchd_svcs[0]) as *raw u8, u8(0), sizeof([LAUNCHD_MAX_SVCS]LaunchdService))
+        _ := launchd_register_service("com.apple.launchd", u32(1), true)
+        _ := launchd_register_service("com.apple.WindowServer", u32(88), true)
+        _ := launchd_register_service("com.apple.Finder", u32(102), true)
+        _ := launchd_register_service("com.apple.notifyd", u32(104), true)
+        _ := launchd_register_service("com.apple.syslogd", u32(0), false)
+        _ := launchd_register_service("com.apple.securityd", u32(0), false)
+        _ := launchd_register_service("com.apple.apfsd", u32(0), false)
+    }
+}
+
+/// Looks up a Mach service port in the `launchd` bootstrap namespace; lazily activates on-demand daemons!
+pub fn launchd_bootstrap_lookup(name *raw u8, nlen int, activate_on_lookup bool) u32 {
+    launchd_init()
+    if nlen <= 0 || nlen > 39 {
+        << u32(0)
+    }
+    // Enforce Seatbelt MAC mach-lookup policy when active!
+    if !sandbox_check_op(SBX_OP_MACH_LOOKUP, name, nlen) {
+        << u32(0)
+    }
+    unsafe {
+        g_launchd_lookups += u64(1)
+        $i := 0
+        while i < LAUNCHD_MAX_SVCS {
+            if g_launchd_svcs[i].used != u8(0) && launchd_label_eq(i, name, nlen) {
+                if activate_on_lookup && g_launchd_svcs[i].state == u8(LA_STATE_ONDEMAND) {
+                    g_launchd_svcs[i].state = u8(LA_STATE_RUNNING)
+                    g_launchd_svcs[i].pid = u32(200 + i)
+                    g_launchd_svcs[i].activations += u32(1)
+                }
+                << g_launchd_svcs[i].port
+            }
+            i += 1
+        }
+    }
+    << u32(0)
+}
+
+pub fn launchd_print_list() {
+    launchd_init()
+    serial_puts("PID\tStatus\tPort\tActivations\tLabel\n")
+    unsafe {
+        $i := 0
+        while i < LAUNCHD_MAX_SVCS {
+            if g_launchd_svcs[i].used != u8(0) {
+                if g_launchd_svcs[i].pid == u32(0) {
+                    serial_puts("-\t")
+                } else {
+                    serial_put_dec(int(g_launchd_svcs[i].pid))
+                    serial_puts("\t")
+                }
+                if g_launchd_svcs[i].state == u8(LA_STATE_RUNNING) {
+                    serial_puts("RUN\t")
+                } else {
+                    serial_puts("IDLE\t")
+                }
+                serial_puts("0x")
+                serial_put_dec(int(g_launchd_svcs[i].port))
+                serial_puts("\t")
+                serial_put_dec(int(g_launchd_svcs[i].activations))
+                serial_puts("\t\t")
+                serial_put_buf(($&g_launchd_svcs[i].label[0]) as *raw u8, int(g_launchd_svcs[i].label_len))
+                serial_puts("\n")
+            }
+            i += 1
+        }
+    }
+}
+
+pub fn launchd_service_count() int {
+    launchd_init()
+    $c := 0
+    unsafe {
+        $i := 0
+        while i < LAUNCHD_MAX_SVCS {
+            if g_launchd_svcs[i].used != u8(0) { c += 1 }
+            i += 1
+        }
+    }
+    << c
+}
+
+pub fn launchd_self_test() bool {
+    launchd_init()
+    free_before := pmm_free_frames()
+    $ok := true
+
+    // 1. Register ephemeral on-demand XPC service ("com.xuos.xpc.echo"), verify IDLE -> lazy activation -> RUNNING!
+    svc_lbl := "com.xuos.xpc.echo"
+    $lbuf := [32]u8{}
+    for i in 0:svc_lbl.len {
+        lbuf[i] = u8(svc_lbl[i] & 255)
+    }
+
+    port_reg := launchd_register_service("com.xuos.xpc.echo", u32(0), false)
+    if port_reg == u32(0) {
+        << false
+    }
+
+    unsafe {
+        lp := ($&lbuf[0]) as *raw u8
+        p_idle := launchd_bootstrap_lookup(lp, svc_lbl.len, false)
+        if p_idle != port_reg {
+            ok = false
+        }
+        // Trigger on-demand activation upon client connect/lookup
+        p_act := launchd_bootstrap_lookup(lp, svc_lbl.len, true)
+        if p_act != port_reg {
+            ok = false
+        }
+
+        // Verify state transitioned from LA_STATE_ONDEMAND -> LA_STATE_RUNNING with assigned PID & Cleanup
+        $found := false
+        $si := 0
+        while si < LAUNCHD_MAX_SVCS {
+            if g_launchd_svcs[si].used != u8(0) && g_launchd_svcs[si].port == port_reg {
+                found = true
+                if g_launchd_svcs[si].state != u8(LA_STATE_RUNNING) ||
+                   g_launchd_svcs[si].pid == u32(0) ||
+                   g_launchd_svcs[si].activations != u32(1) {
+                    ok = false
+                }
+                _ := mach_port_destroy_kernel(port_reg)
+                mem.memset(($&g_launchd_svcs[si]) as *raw u8, u8(0), sizeof(LaunchdService))
+            }
+            si += 1
+        }
+        if !found {
+            ok = false
+        }
+
+        // Verify core Apple WindowServer bootstrap lookup
+        ws_s := "com.apple.WindowServer"
+        $wb := [32]u8{}
+        for wi in 0:ws_s.len { wb[wi] = u8(ws_s[wi] & 255) }
+        if launchd_bootstrap_lookup(($&wb[0]) as *raw u8, ws_s.len, false) == u32(0) {
+            ok = false
+        }
+    }
+
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+
+    if ok {
+        oslog_record(1, "com.apple.launchd", "Mach bootstrap_look_up & on-demand XPC activation verified")
+        unsafe {
+            $buf := [128]u8{}
+            $fb := fmt.fmt_buf_new(($&buf[0]) as *raw u8, usize(128))
+            fb.write_str("[LAUNCHD] pid=1 bootstrap_svcs=")
+            fb.write_u64(u64(launchd_service_count()))
+            fb.write_str(" windowserver=OK ondemand_activate=OK\n")
+            serial_put_buf(fb.buf, int(fb.len))
+        }
+    }
+    << ok
+}

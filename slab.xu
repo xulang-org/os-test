@@ -1,0 +1,262 @@
+@main
+$freestanding
+
+#core/alloc
+#core/arch
+#core/mem
+#core/sync
+
+const SLAB_ARENA_PAGES = 64
+const SLAB_CACHE_BYTES = 32768
+const SLAB_SEQLOCK_ITERS = 512
+
+static $g_slab_seqlock sync.SeqLock
+static $g_slab_seq_a u64
+static $g_slab_seq_b u64
+static $g_slab_seq_sum u64
+static $g_slab_wake_sum u64
+
+fn slab_on_wake_cb(node *raw sync.WaitNode) {
+    if (node as usize) == usize(0) {
+        <<
+    }
+    unsafe {
+        g_slab_wake_sum += (*node).task_id * u64(10) + (*node).wake_arg
+    }
+}
+
+/// AP writer routine for dual-core SeqLock tear-free snapshot verification (SMP cmd 7).
+pub fn slab_ap_seqlock_writer_run() {
+    unsafe {
+        for i in 1:(SLAB_SEQLOCK_ITERS + 1) {
+            a := u64(i)
+            b := u64(i) * u64(0x10003) + u64(7)
+            g_slab_seqlock.write_begin()
+            volatile_write(($&g_slab_seq_a) as *raw u64, a)
+            volatile_write(($&g_slab_seq_b) as *raw u64, b)
+            volatile_write(($&g_slab_seq_sum) as *raw u64, a + b)
+            g_slab_seqlock.write_end()
+        }
+    }
+}
+
+fn slab_verify_buddy_and_slab() bool {
+    free_before := pmm_free_frames()
+    arena_pa := pmm_alloc_contiguous(SLAB_ARENA_PAGES)
+    if arena_pa == u64(0) {
+        serial_puts("[SLAB-BUDDY] FAIL: pmm_alloc_contiguous(64) failed\n")
+        << false
+    }
+
+    $ok := true
+    $buddy := alloc.BuddyAllocator{
+        base: u64(0),
+        total_pages: usize(0),
+        free_pages: usize(0),
+        max_order: 0,
+        pad0: u32(0),
+        free_lists: [11]u64{}
+    }
+
+    unsafe {
+        bp := ($&buddy) as *raw alloc.BuddyAllocator
+        if !alloc.buddy_init(bp, arena_pa, usize(SLAB_ARENA_PAGES)) {
+            ok = false
+        }
+        if ok && buddy.free_page_count() != usize(SLAB_ARENA_PAGES) {
+            ok = false
+        }
+
+        // Split down across orders 0..4 (1 + 2 + 4 + 8 + 16 = 31 pages)
+        b0 := buddy.alloc_order(0)
+        b1 := buddy.alloc_order(1)
+        b2 := buddy.alloc_order(2)
+        b3 := buddy.alloc_order(3)
+        b4 := buddy.alloc_order(4)
+        if b0 == u64(0) || b1 == u64(0) || b2 == u64(0) || b3 == u64(0) || b4 == u64(0) {
+            ok = false
+        }
+        if ((b1 - arena_pa) & u64(0x1FFF)) != u64(0) || ((b2 - arena_pa) & u64(0x3FFF)) != u64(0) ||
+           ((b3 - arena_pa) & u64(0x7FFF)) != u64(0) || ((b4 - arena_pa) & u64(0xFFFF)) != u64(0) {
+            ok = false
+        }
+        if buddy.free_page_count() != usize(SLAB_ARENA_PAGES - 31) {
+            ok = false
+        }
+
+        // Free order-2 block and verify double-free rejection
+        if !buddy.free_order(b2, 2) {
+            ok = false
+        }
+        if buddy.free_order(b2, 2) {
+            ok = false
+        }
+
+        // Free remaining blocks out-of-order and verify full XOR coalescing back to Order 6 (64 pages)
+        if !buddy.free_order(b4, 4) || !buddy.free_order(b0, 0) ||
+           !buddy.free_order(b3, 3) || !buddy.free_order(b1, 1) {
+            ok = false
+        }
+        if buddy.free_page_count() != usize(SLAB_ARENA_PAGES) {
+            ok = false
+        }
+
+        full_ord6 := buddy.alloc_order(6)
+        if full_ord6 != arena_pa || buddy.free_page_count() != usize(0) {
+            ok = false
+        }
+        if !buddy.free_order(full_ord6, 6) || buddy.free_page_count() != usize(SLAB_ARENA_PAGES) {
+            ok = false
+        }
+
+        // Exercise 8-class SlabAllocator (16B..2048B) inside the first 32 KiB of arena_pa
+        $slab := alloc.SlabAllocator{
+            pools: [8]alloc.FixedPoolAllocator{},
+            base: u64(0),
+            size: usize(0)
+        }
+        sp := ($&slab) as *raw alloc.SlabAllocator
+        if !alloc.slab_init(sp, arena_pa as *raw u8, usize(SLAB_CACHE_BYTES)) {
+            ok = false
+        }
+
+        $ptrs_a := [8]*raw u8{}
+        $ptrs_b := [8]*raw u8{}
+        for cls in 0:8 {
+            req_sz := usize(16) << usize(cls)
+            pa := slab.alloc_bytes(req_sz)
+            pb := slab.alloc_bytes(req_sz)
+            if pa == 0 as *raw u8 || pb == 0 as *raw u8 || pa == pb {
+                ok = false
+            } else {
+                *(pa as *raw u64) = 0x51AB0000u64 + u64(cls)
+                *(pb as *raw u64) = 0x51BB0000u64 + u64(cls)
+            }
+            ptrs_a[cls] = pa
+            ptrs_b[cls] = pb
+        }
+
+        for cls in 0:8 {
+            req_sz := usize(16) << usize(cls)
+            pa := ptrs_a[cls]
+            pb := ptrs_b[cls]
+            if pa != 0 as *raw u8 && pb != 0 as *raw u8 {
+                if *(pa as *raw u64) != (0x51AB0000u64 + u64(cls)) ||
+                   *(pb as *raw u64) != (0x51BB0000u64 + u64(cls)) {
+                    ok = false
+                }
+                if !slab.free_bytes(pa, req_sz) {
+                    ok = false
+                }
+                // Salted POOL_FREE_MAGIC double-free guard must reject duplicate free
+                if slab.free_bytes(pa, req_sz) {
+                    ok = false
+                }
+                if !slab.free_bytes(pb, req_sz) {
+                    ok = false
+                }
+            }
+        }
+    }
+
+    pmm_free_contiguous(arena_pa, SLAB_ARENA_PAGES)
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+    << ok
+}
+
+fn slab_verify_smp_seqlock_and_waitq() bool {
+    if !smp_ensure_online() {
+        << false
+    }
+
+    unsafe {
+        g_slab_seqlock = sync.seqlock_new()
+        g_slab_seq_a = u64(0)
+        g_slab_seq_b = u64(0)
+        g_slab_seq_sum = u64(0)
+
+        ack0 := smp_dispatch_cmd(u64(7))
+        $snapshots := 0
+        $torn := false
+        $guard_spins := 0
+        while guard_spins < 20000000 {
+            $s0 := u32(0)
+            $ra := u64(0)
+            $rb := u64(0)
+            $rsum := u64(0)
+            $retry_steps := 0
+            while retry_steps < 100000 {
+                s0 = g_slab_seqlock.read_begin()
+                ra = volatile_read(($&g_slab_seq_a) as *raw u64)
+                rb = volatile_read(($&g_slab_seq_b) as *raw u64)
+                rsum = volatile_read(($&g_slab_seq_sum) as *raw u64)
+                if !g_slab_seqlock.read_retry(s0) {
+                    <-
+                }
+                retry_steps += 1
+            }
+            if ra + rb != rsum {
+                torn = true
+                <-
+            }
+            snapshots += 1
+            if ra == u64(SLAB_SEQLOCK_ITERS) {
+                <-
+            }
+            guard_spins += 1
+        }
+
+        if !smp_wait_ack(ack0) || torn || snapshots == 0 {
+            << false
+        }
+        if volatile_read(($&g_slab_seq_a) as *raw u64) != u64(SLAB_SEQLOCK_ITERS) {
+            << false
+        }
+
+        // Exercise intrusive zero-heap WaitQueue (enqueue / remove / wake_one / wake_all)
+        $wq := sync.wait_queue_new()
+        $n1 := sync.wait_node_new(u64(1))
+        $n2 := sync.wait_node_new(u64(2))
+        $n3 := sync.wait_node_new(u64(3))
+        p1 := ($&n1) as *raw sync.WaitNode
+        p2 := ($&n2) as *raw sync.WaitNode
+        p3 := ($&n3) as *raw sync.WaitNode
+        if !wq.enqueue(p1, u64(1)) ||
+           !wq.enqueue(p2, u64(2)) ||
+           !wq.enqueue(p3, u64(3)) {
+            << false
+        }
+        if wq.len() != usize(3) {
+            << false
+        }
+        if !wq.remove(p2) || wq.len() != usize(2) {
+            << false
+        }
+        w1 := wq.wake_one(u64(0x77))
+        if w1 != p1 || (*p1).wake_arg != u64(0x77) || (*p1).state != u32(sync.WAIT_WOKEN) {
+            << false
+        }
+        g_slab_wake_sum = u64(0)
+        woken_rem := wq.wake_all(u64(0x88), slab_on_wake_cb)
+        if woken_rem != usize(1) || !wq.is_empty() || (*p3).wake_arg != u64(0x88) || g_slab_wake_sum != u64(30 + 0x88) {
+            << false
+        }
+    }
+    << true
+}
+
+/// Subsystem 45 self-test: BuddyAllocator + 8-class SlabAllocator + Dual-Core SeqLock + WaitQueue.
+pub fn slab_self_test() bool {
+    if !slab_verify_buddy_and_slab() {
+        serial_puts("[SLAB-BUDDY] FAIL: Buddy/Slab verification failed\n")
+        << false
+    }
+    if !slab_verify_smp_seqlock_and_waitq() {
+        serial_puts("[SLAB-BUDDY] FAIL: SMP SeqLock / WaitQueue verification failed\n")
+        << false
+    }
+    serial_puts("[SLAB-BUDDY] buddy_orders=0..6 coalesce=OK slab_classes=8 dblfree_guard=OK seqlock_smp=512 waitq=OK\n")
+    << true
+}

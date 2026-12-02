@@ -1,0 +1,175 @@
+@main
+$freestanding
+
+#core/arch
+
+const LNX_READ = 0
+const LNX_WRITE = 1
+const LNX_CLOSE = 3
+const LNX_FSTAT = 5
+const LNX_LSEEK = 8
+const LNX_PREAD64 = 17
+const LNX_PWRITE64 = 18
+const LNX_DUP2 = 33
+const LNX_EXIT = 60
+const LNX_UNAME = 63
+const LNX_OPENAT = 257
+const LNX_UNLINKAT = 263
+const LNX_PIPE2 = 293
+
+const O_RDWR = 2
+const O_CREAT = 0x40
+const O_TRUNC = 0x200
+const AT_FDCWD = 0xFFFFFFFFFFFFFF9Cu64
+
+const SEEK_SET = 0
+const SEEK_END = 2
+
+static vfs_test_path [15]u8 = "/tmp/u_vfs.dat"
+static pipe_msg [16]u8 = "XU-PIPE-DUP2-OK!"
+static file_part0 [12]u8 = "XUFS-VFS-012"
+static file_part1 [12]u8 = "3456789-END!"
+
+static $uname_buf [390]u8
+static $pipe_fds [2]u32
+static $io_buf [64]u8
+static $stat_buf [144]u8
+
+@noreturn
+fn fail_exit(code u64) {
+    arch.syscall1(u64(LNX_EXIT), code)
+    while true {
+        arch.pause()
+    }
+}
+
+@export("_start")
+@noreturn
+pub fn user_start() {
+    unsafe {
+        // 1. Verify sys_uname ("XuOS" + "x86_64")
+        up := (($&uname_buf[0]) as *raw u8) as u64
+        if arch.syscall1(u64(LNX_UNAME), up) != u64(0) {
+            fail_exit(u64(11))
+        }
+        if uname_buf[0] != u8(88) || uname_buf[1] != u8(117) ||
+           uname_buf[2] != u8(79) || uname_buf[3] != u8(83) {
+            fail_exit(u64(12))
+        }
+        // machine field starts at offset 4 * 65 = 260 ("x86_64")
+        if uname_buf[260] != u8(120) || uname_buf[261] != u8(56) || uname_buf[262] != u8(54) {
+            fail_exit(u64(13))
+        }
+
+        // 2. Verify sys_pipe2 + sys_dup2 + write/read + write-end close EOF
+        fp := (($&pipe_fds[0]) as *raw u32) as u64
+        if arch.syscall2(u64(LNX_PIPE2), fp, u64(0)) != u64(0) {
+            fail_exit(u64(21))
+        }
+        rfd := u64(pipe_fds[0])
+        wfd := u64(pipe_fds[1])
+        if rfd < u64(3) || wfd < u64(3) || rfd == wfd {
+            fail_exit(u64(22))
+        }
+
+        dup_rfd := u64(29)
+        if arch.syscall2(u64(LNX_DUP2), rfd, dup_rfd) != dup_rfd {
+            fail_exit(u64(23))
+        }
+        _ := arch.syscall1(u64(LNX_CLOSE), rfd)
+
+        mp := ((&pipe_msg[0]) as *raw u8) as u64
+        if arch.syscall3(u64(LNX_WRITE), wfd, mp, u64(16)) != u64(16) {
+            fail_exit(u64(24))
+        }
+        _ := arch.syscall1(u64(LNX_CLOSE), wfd)
+
+        ib := (($&io_buf[0]) as *raw u8) as u64
+        if arch.syscall3(u64(LNX_READ), dup_rfd, ib, u64(32)) != u64(16) {
+            fail_exit(u64(25))
+        }
+        for pi in 0:16 {
+            if io_buf[pi] != pipe_msg[pi] {
+                fail_exit(u64(26))
+            }
+        }
+        // Subsequent read after write-end closed must return 0 (EOF)
+        if arch.syscall3(u64(LNX_READ), dup_rfd, ib, u64(16)) != u64(0) {
+            fail_exit(u64(27))
+        }
+        _ := arch.syscall1(u64(LNX_CLOSE), dup_rfd)
+
+        // 3. Verify XuFS regular file openat(O_CREAT|O_TRUNC|O_RDWR), write, pwrite64, lseek, pread64, read, fstat, unlinkat
+        pp := ((&vfs_test_path[0]) as *raw u8) as u64
+        flags := u64(O_RDWR | O_CREAT | O_TRUNC)
+        ffd := arch.syscall4(u64(LNX_OPENAT), AT_FDCWD, pp, flags, u64(0x1A4))
+        if ffd >= 0xFFFFFFFFFFFFF000u64 {
+            fail_exit(u64(31))
+        }
+
+        p0 := ((&file_part0[0]) as *raw u8) as u64
+        p1 := ((&file_part1[0]) as *raw u8) as u64
+        if arch.syscall3(u64(LNX_WRITE), ffd, p0, u64(12)) != u64(12) {
+            fail_exit(u64(32))
+        }
+        if arch.syscall4(u64(LNX_PWRITE64), ffd, p1, u64(12), u64(12)) != u64(12) {
+            fail_exit(u64(33))
+        }
+
+        if arch.syscall3(u64(LNX_LSEEK), ffd, u64(0), u64(SEEK_END)) != u64(24) {
+            fail_exit(u64(34))
+        }
+
+        sp := (($&stat_buf[0]) as *raw u8) as u64
+        if arch.syscall2(u64(LNX_FSTAT), ffd, sp) != u64(0) {
+            fail_exit(u64(35))
+        }
+        st_size := *((sp + u64(48)) as *raw u64)
+        if st_size != u64(24) {
+            fail_exit(u64(36))
+        }
+
+        for zi in 0:32 {
+            io_buf[zi] = u8(0)
+        }
+        if arch.syscall4(u64(LNX_PREAD64), ffd, ib, u64(12), u64(12)) != u64(12) {
+            fail_exit(u64(37))
+        }
+        for k1 in 0:12 {
+            if io_buf[k1] != file_part1[k1] {
+                fail_exit(u64(38))
+            }
+        }
+
+        if arch.syscall3(u64(LNX_LSEEK), ffd, u64(0), u64(SEEK_SET)) != u64(0) {
+            fail_exit(u64(39))
+        }
+        if arch.syscall3(u64(LNX_READ), ffd, ib, u64(24)) != u64(24) {
+            fail_exit(u64(40))
+        }
+        for k0 in 0:12 {
+            if io_buf[k0] != file_part0[k0] || io_buf[12 + k0] != file_part1[k0] {
+                fail_exit(u64(41))
+            }
+        }
+        _ := arch.syscall1(u64(LNX_CLOSE), ffd)
+
+        if arch.syscall3(u64(LNX_UNLINKAT), AT_FDCWD, pp, u64(0)) != u64(0) {
+            fail_exit(u64(42))
+        }
+        // Re-opening without O_CREAT after unlinkat must fail with -ENOENT (-2)
+        reopen := arch.syscall4(u64(LNX_OPENAT), AT_FDCWD, pp, u64(0), u64(0))
+        if reopen != 0xFFFFFFFFFFFFFFFEu64 {
+            fail_exit(u64(43))
+        }
+    }
+
+    arch.syscall1(u64(LNX_EXIT), u64(0))
+    while true {
+        arch.pause()
+    }
+}
+
+fn main() int {
+    << 0
+}

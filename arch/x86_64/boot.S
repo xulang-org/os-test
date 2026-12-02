@@ -93,6 +93,22 @@ _boot64:
     or  $((1 << 9) | (1 << 10)), %rax /* CR4.OSFXSR | CR4.OSXMMEXCPT */
     mov %rax, %cr4
 
+    /* Probe CPUID.1:ECX.XSAVE (bit 26) & AVX (bit 28); enable CR4.OSXSAVE + XCR0[x87|SSE|AVX]. */
+    movl $1, %eax
+    xorl %ecx, %ecx
+    cpuid
+    andl $0x14000000, %ecx
+    cmpl $0x14000000, %ecx
+    jne .Lno_xsave_bsp
+    movq %cr4, %rax
+    orq  $(1 << 18), %rax          /* CR4.OSXSAVE */
+    movq %rax, %cr4
+    xorl %ecx, %ecx
+    xgetbv
+    orl  $0x7, %eax                /* XCR0: x87 (0) | SSE (1) | AVX YMM_Hi128 (2) */
+    xsetbv
+.Lno_xsave_bsp:
+
     /* Extract mem_upper_kb from Multiboot1 info if valid. */
     mov $130048, %rcx              /* fallback: 127 MiB upper (128 MiB total) */
     movq $0, os_boot_auto_ui(%rip)
@@ -426,6 +442,60 @@ user_fault_return_asm:
     sti
     ret
 
+/* ===== XSAVE/XRSTOR & PKRU Hardware Helpers ===== */
+.globl os_xgetbv
+/* u64 os_xgetbv(u32 idx) */
+os_xgetbv:
+    movl %edi, %ecx
+    xgetbv
+    shlq $32, %rdx
+    orq  %rdx, %rax
+    ret
+
+.globl os_xsetbv
+/* void os_xsetbv(u32 idx, u64 val) */
+os_xsetbv:
+    movl %edi, %ecx
+    movl %esi, %eax
+    movq %rsi, %rdx
+    shrq $32, %rdx
+    xsetbv
+    ret
+
+.globl os_xsave64
+/* void os_xsave64(u8 *buf, u64 mask) */
+os_xsave64:
+    movl %esi, %eax
+    movq %rsi, %rdx
+    shrq $32, %rdx
+    xsave64 (%rdi)
+    ret
+
+.globl os_xrstor64
+/* void os_xrstor64(u8 *buf, u64 mask) */
+os_xrstor64:
+    movl %esi, %eax
+    movq %rsi, %rdx
+    shrq $32, %rdx
+    xrstor64 (%rdi)
+    ret
+
+.globl os_rdpkru
+/* u32 os_rdpkru(void) */
+os_rdpkru:
+    xorl %ecx, %ecx
+    rdpkru
+    ret
+
+.globl os_wrpkru
+/* void os_wrpkru(u32 pkru) */
+os_wrpkru:
+    movl %edi, %eax
+    xorl %ecx, %ecx
+    xorl %edx, %edx
+    wrpkru
+    ret
+
 .globl vmmouse_cmd_asm
 /* void vmmouse_cmd_asm(u32 cmd, u32 arg, u32 *out_eax, u32 *out_ebx, u32 *out_ecx, u32 *out_edx) */
 vmmouse_cmd_asm:
@@ -513,6 +583,22 @@ ap_lm64:
     orq  $((1 << 9) | (1 << 10)), %rax
     movq %rax, %cr4
 
+    /* Enable CR4.OSXSAVE + XCR0[x87|SSE|AVX] on AP core as well. */
+    movl $1, %eax
+    xorl %ecx, %ecx
+    cpuid
+    andl $0x14000000, %ecx
+    cmpl $0x14000000, %ecx
+    jne .Lno_xsave_ap
+    movq %cr4, %rax
+    orq  $(1 << 18), %rax
+    movq %rax, %cr4
+    xorl %ecx, %ecx
+    xgetbv
+    orl  $0x7, %eax
+    xsetbv
+.Lno_xsave_ap:
+
     movq 0x8F18, %rax
     lidt (%rax)
 
@@ -598,6 +684,55 @@ user_demo_code_start:
     .ascii "[RING3] Hello from CPL=3 via syscall/sysret!\n"
 .Luser_msg_end:
 user_demo_code_end:
+
+/* Ring 3 FSGSBASE + PKRU (CR4.PKE) protection key test stub:
+   rdi = data_va, rsi = pku_va (mapped with PTE key 1), rdx = fs_target_va */
+.align 16
+.globl harden_pku_code_start
+.globl harden_pku_code_end
+harden_pku_code_start:
+    wrfsbase %rdx
+    xorq %rax, %rax
+    rdfsbase %rax
+    movq %rax, 0(%rdi)
+
+    xorl %ecx, %ecx
+    rdpkru
+    movl %eax, 16(%rdi)
+
+    movabs $0x1122334455667788, %rax
+    movq %rax, 0(%rsi)
+    movq 0(%rsi), %rcx
+    movq %rcx, 8(%rdi)
+
+    /* Set PKRU = 0x08 (WD1 = 1 -> disable writes to Protection Key 1) */
+    movl $0x08, %eax
+    xorl %ecx, %ecx
+    xorl %edx, %edx
+    wrpkru
+    movq $1, 24(%rdi)
+
+    /* Attempt write to Key-1 page -> hardware #PF (vec=14, err bit 5 PK=1) */
+    movabs $0xDEADBEEFCAFEBABE, %rax
+    movq %rax, 0(%rsi)
+
+    movq $60, %rax
+    movq $99, %rdi
+    syscall
+harden_pku_code_end:
+
+/* Ring 3 CR4.UMIP test stub: SGDT in CPL=3 must trap with #GP(0) (vec=13) */
+.align 16
+.globl harden_umip_code_start
+.globl harden_umip_code_end
+harden_umip_code_start:
+    subq $16, %rsp
+    sgdt (%rsp)
+    movq $60, %rax
+    movq $98, %rdi
+    syscall
+harden_umip_code_end:
+
 .align 16
 gdt64:
     .quad 0x0000000000000000       /* 0x00: Null descriptor */

@@ -2,6 +2,7 @@
 
 #errors
 #math
+#os
 #strings
 #ui/font
 #ui/internal/codec
@@ -33,11 +34,34 @@ struct SwEdge {
     dir int
 }
 
+struct XdfChunk {
+    start_off int
+    end_off int
+    bx0 int
+    by0 int
+    bx1 int
+    by1 int
+    hash int
+}
+
 pub struct SwRaster {
     pub width int
     pub height int
     pub pixels string
+    pub dirty_x0 int
+    pub dirty_y0 int
+    pub dirty_x1 int
+    pub dirty_y1 int
+    view_buf string
     saved_bg []u32
+    cov_row []int
+    prev_hashes []int
+    prev_bx0 []int
+    prev_by0 []int
+    prev_bx1 []int
+    prev_by1 []int
+    bg_clear_rgba int
+    has_bg_clear bool
     cursor_saved bool
     cursor_x int
     cursor_y int
@@ -50,11 +74,28 @@ pub fn sw_raster_new(w int, h int) SwRaster {
     for i in 0:400 {
         sbg.push(u32(0))
     }
+    $cov := []int{}
+    for ci in 0:w {
+        cov.push(0)
+    }
     << SwRaster{
         width: w,
         height: h,
         pixels: pixels,
+        dirty_x0: 0,
+        dirty_y0: 0,
+        dirty_x1: w,
+        dirty_y1: h,
+        view_buf: "",
         saved_bg: sbg,
+        cov_row: cov,
+        prev_hashes: []int{},
+        prev_bx0: []int{},
+        prev_by0: []int{},
+        prev_bx1: []int{},
+        prev_by1: []int{},
+        bg_clear_rgba: 0,
+        has_bg_clear: false,
         cursor_saved: false,
         cursor_x: 0,
         cursor_y: 0
@@ -68,12 +109,16 @@ fn (r $&SwRaster) pix_ptr() *raw u32 {
     }
 }
 
-fn default_state(w int, h int) SwState {
+fn default_state_clipped(cx0 int, cy0 int, cx1 int, cy1 int) SwState {
     << SwState{
         tx: 0.0, ty: 0.0, sx: 1.0, sy: 1.0,
-        cx0: 0, cy0: 0, cx1: w, cy1: h,
+        cx0: cx0, cy0: cy0, cx1: cx1, cy1: cy1,
         fill_rgba: -1, stroke_rgba: -1, stroke_w: 1.0
     }
+}
+
+fn default_state(w int, h int) SwState {
+    << default_state_clipped(0, 0, w, h)
 }
 
 fn clone_state(s &SwState) SwState {
@@ -103,9 +148,9 @@ fn blend_px(base *raw u32, idx int, sr int, sg int, sb int, a int) {
         dg := (dst >> 8) & 255
         db := dst & 255
         ia := 255 - a
-        or_c := (sr * a + dr * ia + 127) / 255
-        og_c := (sg * a + dg * ia + 127) / 255
-        ob_c := (sb * a + db * ia + 127) / 255
+        or_c := (sr * a + dr * ia + 127) >> 8
+        og_c := (sg * a + dg * ia + 127) >> 8
+        ob_c := (sb * a + db * ia + 127) >> 8
         *p = u32(0xFF000000) | u32(or_c << 16) | u32(og_c << 8) | u32(ob_c)
     }
 }
@@ -124,33 +169,62 @@ fn fill_rect_raw(base *raw u32, w int, x0 int, y0 int, x1 int, y1 int, rgba int,
     sb := (rgba >> 8) & 255
     if a >= 255 {
         packed := u32(0xFF000000) | u32(sr << 16) | u32(sg << 8) | u32(sb)
+        pair := (u64(packed) << u64(32)) | u64(packed)
         unsafe {
             $y := ay0
             while y < ay1 {
                 row := y * w
                 $x := ax0
-                while x < ax1 {
-                    p := ((base as usize) + usize((row + x) * 4)) as *raw u32
-                    *p = packed
+                if (x & 1) != 0 && x < ax1 {
+                    *(((base as usize) + usize((row + x) * 4)) as *raw u32) = packed
                     x += 1
+                }
+                while x + 8 <= ax1 {
+                    p0 := (base as usize) + usize((row + x) * 4)
+                    *(p0 as *raw u64) = pair
+                    *((p0 + usize(8)) as *raw u64) = pair
+                    *((p0 + usize(16)) as *raw u64) = pair
+                    *((p0 + usize(24)) as *raw u64) = pair
+                    x += 8
+                }
+                while x + 2 <= ax1 {
+                    *(((base as usize) + usize((row + x) * 4)) as *raw u64) = pair
+                    x += 2
+                }
+                if x < ax1 {
+                    *(((base as usize) + usize((row + x) * 4)) as *raw u32) = packed
                 }
                 y += 1
             }
         }
         <<
     }
-    $y := ay0
-    while y < ay1 {
-        row := y * w
-        $x := ax0
-        while x < ax1 {
-            blend_px(base, row + x, sr, sg, sb, a)
-            x += 1
+    sra := sr * a + 127
+    sga := sg * a + 127
+    sba := sb * a + 127
+    ia := 255 - a
+    unsafe {
+        $y := ay0
+        while y < ay1 {
+            $p := (base as usize) + usize((y * w + ax0) * 4)
+            end_p := (base as usize) + usize((y * w + ax1) * 4)
+            while p < end_p {
+                dst := int(*(p as *raw u32))
+                dr := (dst >> 16) & 255
+                dg := (dst >> 8) & 255
+                db := dst & 255
+                or_c := (sra + dr * ia) >> 8
+                og_c := (sga + dg * ia) >> 8
+                ob_c := (sba + db * ia) >> 8
+                *(p as *raw u32) = u32(0xFF000000) | u32(or_c << 16) | u32(og_c << 8) | u32(ob_c)
+                p += usize(4)
+            }
+            y += 1
         }
-        y += 1
     }
 }
 
+/// Fixed-point Q4 (`1 px = 16`) circle rasterizer — zero per-pixel floating-point `math.sqrt`.
 fn fill_circle_raw(base *raw u32, w int, cx f64, cy f64, rad f64, rgba int, st &SwState) {
     a := rgba & 255
     if a <= 0 || rad <= 0.0 { << }
@@ -161,27 +235,33 @@ fn fill_circle_raw(base *raw u32, w int, cx f64, cy f64, rad f64, rgba int, st &
     y0 := clamp_i(int(math.floor(cy - rad - 1.5)), st.cy0, st.cy1)
     x1 := clamp_i(int(math.ceil(cx + rad + 1.5)), st.cx0, st.cx1)
     y1 := clamp_i(int(math.ceil(cy + rad + 1.5)), st.cy0, st.cy1)
-    r_in := math.max(0.0, rad - 0.5)
-    r_out := rad + 0.5
+    if x0 >= x1 || y0 >= y1 { << }
+
+    cx_q4 := int(cx * 16.0 + 0.5)
+    cy_q4 := int(cy * 16.0 + 0.5)
+    rad_q4 := int(rad * 16.0 + 0.5)
+    $r_in := rad_q4 - 8
+    if r_in < 0 { r_in = 0 }
+    r_out := rad_q4 + 8
+    r_in2 := r_in * r_in
     r_out2 := r_out * r_out
+    $band := r_out2 - r_in2
+    if band < 1 { band = 1 }
+
     $y := y0
     while y < y1 {
-        dy := (f64(y) + 0.5) - cy
+        dy := (y * 16 + 8) - cy_q4
         dy2 := dy * dy
-        if dy2 <= r_out2 {
-            dx_max := math.sqrt(r_out2 - dy2)
-            lx := clamp_i(int(math.floor(cx - dx_max)), x0, x1)
-            rx := clamp_i(int(math.ceil(cx + dx_max)), x0, x1)
+        if dy2 < r_out2 {
             row := y * w
-            $x := lx
-            while x < rx {
-                dx := (f64(x) + 0.5) - cx
-                d := math.sqrt(dx * dx + dy2)
-                if d <= r_in {
+            $x := x0
+            while x < x1 {
+                dx := (x * 16 + 8) - cx_q4
+                d2 := dx * dx + dy2
+                if d2 <= r_in2 {
                     blend_px(base, row + x, sr, sg, sb, a)
-                } else if d < r_out {
-                    cov := r_out - d
-                    eff_a := int(math.floor(f64(a) * cov + 0.5))
+                } else if d2 < r_out2 {
+                    eff_a := ((r_out2 - d2) * a + (band >> 1)) / band
                     if eff_a > 0 {
                         blend_px(base, row + x, sr, sg, sb, eff_a)
                     }
@@ -193,6 +273,7 @@ fn fill_circle_raw(base *raw u32, w int, cx f64, cy f64, rad f64, rgba int, st &
     }
 }
 
+/// Squared-distance band ellipse rasterizer — zero per-pixel `math.sqrt`.
 fn fill_ellipse_raw(base *raw u32, w int, x f64, y f64, ew f64, eh f64, rgba int, st &SwState) {
     a := rgba & 255
     if a <= 0 || ew <= 0.0 || eh <= 0.0 { << }
@@ -200,7 +281,7 @@ fn fill_ellipse_raw(base *raw u32, w int, x f64, y f64, ew f64, eh f64, rgba int
     ry := eh * 0.5
     cx := x + rx
     cy := y + ry
-    min_r := math.min(rx, ry)
+    min_r := math.max(0.5, math.min(rx, ry))
     sr := (rgba >> 24) & 255
     sg := (rgba >> 16) & 255
     sb := (rgba >> 8) & 255
@@ -208,22 +289,32 @@ fn fill_ellipse_raw(base *raw u32, w int, x f64, y f64, ew f64, eh f64, rgba int
     y0 := clamp_i(int(math.floor(y - 1.0)), st.cy0, st.cy1)
     x1 := clamp_i(int(math.ceil(x + ew + 1.0)), st.cx0, st.cx1)
     y1 := clamp_i(int(math.ceil(y + eh + 1.0)), st.cy0, st.cy1)
+    if x0 >= x1 || y0 >= y1 { << }
+
+    half_band := 0.5 / min_r
+    n_in := math.max(0.0, 1.0 - half_band)
+    n_out := 1.0 + half_band
+    n_in2 := n_in * n_in
+    n_out2 := n_out * n_out
+    inv_band := 1.0 / math.max(0.0001, n_out2 - n_in2)
+    inv_rx := 1.0 / rx
+    inv_ry := 1.0 / ry
+
     $py := y0
     while py < y1 {
-        ny := ((f64(py) + 0.5) - cy) / ry
+        ny := ((f64(py) + 0.5) - cy) * inv_ry
         ny2 := ny * ny
-        if ny2 <= 1.25 {
+        if ny2 < n_out2 {
             row := py * w
             $px := x0
             while px < x1 {
-                nx := ((f64(px) + 0.5) - cx) / rx
-                nd := math.sqrt(nx * nx + ny2)
-                px_dist := (nd - 1.0) * min_r
-                if px_dist <= -0.5 {
+                nx := ((f64(px) + 0.5) - cx) * inv_rx
+                nd2 := nx * nx + ny2
+                if nd2 <= n_in2 {
                     blend_px(base, row + px, sr, sg, sb, a)
-                } else if px_dist < 0.5 {
-                    cov := 0.5 - px_dist
-                    eff_a := int(math.floor(f64(a) * cov + 0.5))
+                } else if nd2 < n_out2 {
+                    cov := (n_out2 - nd2) * inv_band
+                    eff_a := int(f64(a) * cov + 0.5)
                     if eff_a > 0 {
                         blend_px(base, row + px, sr, sg, sb, eff_a)
                     }
@@ -235,6 +326,7 @@ fn fill_ellipse_raw(base *raw u32, w int, x f64, y f64, ew f64, eh f64, rgba int
     }
 }
 
+/// Thick line rasterizer using squared-radius AA band — zero per-pixel `math.sqrt`.
 fn draw_thick_line(base *raw u32, w int, x0 f64, y0 f64, x1 f64, y1 f64, lw f64, rgba int, st &SwState) {
     a := rgba & 255
     if a <= 0 { << }
@@ -243,7 +335,6 @@ fn draw_thick_line(base *raw u32, w int, x0 f64, y0 f64, x1 f64, y1 f64, lw f64,
     sg := (rgba >> 16) & 255
     sb := (rgba >> 8) & 255
 
-    // Crisp fast path for axis-aligned horizontal/vertical segments
     dx := x1 - x0
     dy := y1 - y0
     if math.abs(dy) < 0.01 {
@@ -262,7 +353,7 @@ fn draw_thick_line(base *raw u32, w int, x0 f64, y0 f64, x1 f64, y1 f64, lw f64,
             c_bot := math.min(fy1, f64(py + 1))
             if c_bot > c_top {
                 cov := c_bot - c_top
-                eff_a := int(math.floor(f64(a) * cov + 0.5))
+                eff_a := int(f64(a) * cov + 0.5)
                 if eff_a > 0 {
                     blend_rgb := (sr << 24) | (sg << 16) | (sb << 8) | eff_a
                     fill_rect_raw(base, w, ix0, py, ix1, py + 1, blend_rgb, st)
@@ -288,7 +379,7 @@ fn draw_thick_line(base *raw u32, w int, x0 f64, y0 f64, x1 f64, y1 f64, lw f64,
             c_r := math.min(fx1, f64(px + 1))
             if c_r > c_l {
                 cov := c_r - c_l
-                eff_a := int(math.floor(f64(a) * cov + 0.5))
+                eff_a := int(f64(a) * cov + 0.5)
                 if eff_a > 0 {
                     blend_rgb := (sr << 24) | (sg << 16) | (sb << 8) | eff_a
                     fill_rect_raw(base, w, px, iy0, px + 1, iy1, blend_rgb, st)
@@ -303,38 +394,36 @@ fn draw_thick_line(base *raw u32, w int, x0 f64, y0 f64, x1 f64, y1 f64, lw f64,
     miny := clamp_i(int(math.floor(math.min(y0, y1) - half - 1.5)), st.cy0, st.cy1)
     maxx := clamp_i(int(math.ceil(math.max(x0, x1) + half + 1.5)), st.cx0, st.cx1)
     maxy := clamp_i(int(math.ceil(math.max(y0, y1) + half + 1.5)), st.cy0, st.cy1)
+    if minx >= maxx || miny >= maxy { << }
     len2 := dx * dx + dy * dy
+    inv_len2 := 1.0 / math.max(0.000001, len2)
     r_in := math.max(0.0, half - 0.5)
     r_out := half + 0.5
+    r_in2 := r_in * r_in
     r_out2 := r_out * r_out
+    inv_band := 1.0 / math.max(0.0001, r_out2 - r_in2)
+
     $py := miny
     while py < maxy {
         fy := f64(py) + 0.5
+        dy_p := (fy - y0) * dy
         row := py * w
         $px := minx
         while px < maxx {
             fx := f64(px) + 0.5
-            $t := 0.0
-            if len2 > 0.000001 {
-                t = ((fx - x0) * dx + (fy - y0) * dy) / len2
-                if t < 0.0 { t = 0.0 }
-                if t > 1.0 { t = 1.0 }
-            }
-            cx := x0 + t * dx
-            cy := y0 + t * dy
-            ex := fx - cx
-            ey := fy - cy
+            $t := ((fx - x0) * dx + dy_p) * inv_len2
+            if t < 0.0 { t = 0.0 }
+            if t > 1.0 { t = 1.0 }
+            ex := fx - (x0 + t * dx)
+            ey := fy - (y0 + t * dy)
             d2 := ex * ex + ey * ey
-            if d2 <= r_out2 {
-                d := math.sqrt(d2)
-                if d <= r_in {
-                    blend_px(base, row + px, sr, sg, sb, a)
-                } else {
-                    cov := r_out - d
-                    eff_a := int(math.floor(f64(a) * cov + 0.5))
-                    if eff_a > 0 {
-                        blend_px(base, row + px, sr, sg, sb, eff_a)
-                    }
+            if d2 <= r_in2 {
+                blend_px(base, row + px, sr, sg, sb, a)
+            } else if d2 < r_out2 {
+                cov := (r_out2 - d2) * inv_band
+                eff_a := int(f64(a) * cov + 0.5)
+                if eff_a > 0 {
+                    blend_px(base, row + px, sr, sg, sb, eff_a)
                 }
             }
             px += 1
@@ -364,7 +453,9 @@ fn stroke_cluster_aa(base *raw u32, w int, xs &[]f64, ys &[]f64, start_i int, en
     half := math.max(0.45, lw * 0.5)
     r_in := math.max(0.0, half - 0.5)
     r_out := half + 0.5
+    r_in2 := r_in * r_in
     r_out2 := r_out * r_out
+    inv_band := 1.0 / math.max(0.0001, r_out2 - r_in2)
     sr := (rgba >> 24) & 255
     sg := (rgba >> 16) & 255
     sb := (rgba >> 8) & 255
@@ -417,16 +508,13 @@ fn stroke_cluster_aa(base *raw u32, w int, xs &[]f64, ys &[]f64, start_i int, en
                 if d2 < best2 { best2 = d2 }
                 k += 1
             }
-            if best2 <= r_out2 {
-                d := math.sqrt(best2)
-                if d <= r_in {
-                    blend_px(base, row + px, sr, sg, sb, a)
-                } else {
-                    cov := r_out - d
-                    eff_a := int(math.floor(f64(a) * cov + 0.5))
-                    if eff_a > 0 {
-                        blend_px(base, row + px, sr, sg, sb, eff_a)
-                    }
+            if best2 <= r_in2 {
+                blend_px(base, row + px, sr, sg, sb, a)
+            } else if best2 < r_out2 {
+                cov := (r_out2 - best2) * inv_band
+                eff_a := int(f64(a) * cov + 0.5)
+                if eff_a > 0 {
+                    blend_px(base, row + px, sr, sg, sb, eff_a)
                 }
             }
             px += 1
@@ -519,18 +607,55 @@ fn add_sub_span(cov_row $&[]int, raw_x0 f64, raw_x1 f64, st &SwState, span_lo $&
     if ix0 < *span_lo { *span_lo = ix0 }
     if ix1 > *span_hi { *span_hi = ix1 }
     if ix0 == ix1 {
-        cov_row[ix0] += int(math.floor((s1 - s0) * 64.0 + 0.5))
+        cov_row[ix0] += int((s1 - s0) * 64.0 + 0.5)
         <<
     }
     f_l := f64(ix0 + 1) - s0
-    cov_row[ix0] += int(math.floor(f_l * 64.0 + 0.5))
+    cov_row[ix0] += int(f_l * 64.0 + 0.5)
     $px := ix0 + 1
     while px < ix1 {
         cov_row[px] += 64
         px += 1
     }
     f_r := s1 - f64(ix1)
-    cov_row[ix1] += int(math.floor(f_r * 64.0 + 0.5))
+    cov_row[ix1] += int(f_r * 64.0 + 0.5)
+}
+
+/// Fast multi-row burst for vertical-walled rounded rectangles (`[sy .. band_end)`).
+fn fill_vertical_span_band(base *raw u32, w int, raw_x0 f64, raw_x1 f64, sy0 int, sy1 int, rgba int, st &SwState) {
+    s0 := math.max(raw_x0, f64(st.cx0))
+    s1 := math.min(raw_x1, f64(st.cx1))
+    if s1 <= s0 || sy0 >= sy1 { << }
+    $ix0 := int(math.floor(s0))
+    $ix1 := int(math.floor(s1 - 0.000001))
+    if ix0 < st.cx0 { ix0 = st.cx0 }
+    if ix1 >= st.cx1 { ix1 = st.cx1 - 1 }
+    if ix0 > ix1 { << }
+
+    a := rgba & 255
+    sr := (rgba >> 24) & 255
+    sg := (rgba >> 16) & 255
+    sb := (rgba >> 8) & 255
+
+    if ix0 == ix1 {
+        cov := int((s1 - s0) * f64(a) + 0.5)
+        if cov > 0 {
+            fill_rect_raw(base, w, ix0, sy0, ix0 + 1, sy1, (sr << 24) | (sg << 16) | (sb << 8) | cov, st)
+        }
+        <<
+    }
+
+    cov_l := int((f64(ix0 + 1) - s0) * f64(a) + 0.5)
+    if cov_l > 0 {
+        fill_rect_raw(base, w, ix0, sy0, ix0 + 1, sy1, (sr << 24) | (sg << 16) | (sb << 8) | cov_l, st)
+    }
+    if ix0 + 1 < ix1 {
+        fill_rect_raw(base, w, ix0 + 1, sy0, ix1, sy1, rgba, st)
+    }
+    cov_r := int((s1 - f64(ix1)) * f64(a) + 0.5)
+    if cov_r > 0 {
+        fill_rect_raw(base, w, ix1, sy0, ix1 + 1, sy1, (sr << 24) | (sg << 16) | (sb << 8) | cov_r, st)
+    }
 }
 
 fn fill_polygon_edges(base *raw u32, w int, edges &[]SwEdge, miny_f f64, maxy_f f64, rgba int, evenodd bool, st &SwState, cov_row $&[]int) {
@@ -548,6 +673,46 @@ fn fill_polygon_edges(base *raw u32, w int, edges &[]SwEdge, miny_f f64, maxy_f 
     $dirs := []int{}
     $sy := y0
     while sy < y1 {
+        fy_top := f64(sy)
+        fy_bot := f64(sy + 1)
+        $v_cnt := 0
+        $vx0 := 0.0
+        $vx1 := 0.0
+        $band_y1 := y1
+        $all_vert := true
+        for ei in 0:edges.len {
+            e := &edges[ei]
+            if e.y0 < fy_bot && e.y1 > fy_top {
+                if e.y0 <= fy_top && e.y1 >= fy_bot && math.abs(e.x1 - e.x0) < 0.001 {
+                    if v_cnt == 0 {
+                        vx0 = e.x0
+                    } else if v_cnt == 1 {
+                        vx1 = e.x0
+                    }
+                    ey_end := int(math.floor(e.y1))
+                    if ey_end < band_y1 { band_y1 = ey_end }
+                    v_cnt += 1
+                } else {
+                    all_vert = false
+                    <-
+                }
+            } else if e.y0 >= fy_bot {
+                ey_start := int(math.floor(e.y0))
+                if ey_start < band_y1 { band_y1 = ey_start }
+            }
+        }
+        if all_vert && v_cnt == 2 && band_y1 > sy {
+            $lx := vx0
+            $rx := vx1
+            if lx > rx {
+                lx = vx1
+                rx = vx0
+            }
+            fill_vertical_span_band(base, w, lx, rx, sy, band_y1, rgba, st)
+            sy = band_y1
+            ->
+        }
+
         $span_lo := w
         $span_hi := -1
         for sub in 0:4 {
@@ -648,7 +813,6 @@ fn render_path_op(base *raw u32, w int, payload &string, p int, st &SwState, cov
         verb := codec.read_word32(payload, cursor)
         cursor += 4
         if verb == 1 {
-            // Flush previous open figure for fill/stroke
             if fig_xs.len >= 2 {
                 if !is_stroke {
                     for pi in 1:fig_xs.len {
@@ -753,17 +917,24 @@ fn safe_utf8_w(text &string, pos int) int {
 fn draw_text_op_raw(base *raw u32, w int, stack &font.FontStack, atl $&font.GlyphAtlas, x f64, y f64, size f64, rgba int, text &string, st &SwState) {
     a := rgba & 255
     if a <= 0 || text.len == 0 || size <= 0.0 { << }
+
+    scaled_sz := size * st.sy
+    dy_est := st.ty + st.sy * y
+    if dy_est + scaled_sz * 1.6 < f64(st.cy0) || dy_est - scaled_sz * 0.4 > f64(st.cy1) {
+        <<
+    }
+
     sr := (rgba >> 24) & 255
     sg := (rgba >> 16) & 255
     sb := (rgba >> 8) & 255
 
-    scaled_sz := size * st.sy
     lm := stack.line_metrics(scaled_sz) >>> (err) { << }
     $pen_x := st.tx + st.sx * x
-    baseline_y := st.ty + st.sy * y + lm.ascent
+    baseline_y := dy_est + lm.ascent
 
     $pos := 0
     while pos < text.len {
+        if pen_x > f64(st.cx1) + scaled_sz { <- }
         cp := safe_utf8_cp(text, pos)
         $step := safe_utf8_w(text, pos)
         if step < 1 { step = 1 }
@@ -781,27 +952,29 @@ fn draw_text_op_raw(base *raw u32, w int, stack &font.FontStack, atl $&font.Glyp
             ->
         }
         if entry.has_ink {
-            gx0 := int(math.floor(pen_x + 0.5)) + entry.offset_x
-            gy0 := int(math.floor(baseline_y + 0.5)) + entry.offset_y
-            $gy := 0
-            while gy < entry.h {
-                py := gy0 + gy
-                if py >= st.cy0 && py < st.cy1 {
-                    row := py * w
-                    $gx := 0
-                    while gx < entry.w {
-                        px := gx0 + gx
-                        if px >= st.cx0 && px < st.cx1 {
-                            cov := atl.sample_alpha(entry.x + gx, entry.y + gy)
-                            if cov > 0 {
-                                eff_a := (cov * a + 127) / 255
-                                blend_px(base, row + px, sr, sg, sb, eff_a)
+            gx0 := int(pen_x + 0.5) + entry.offset_x
+            gy0 := int(baseline_y + 0.5) + entry.offset_y
+            if gx0 + entry.w > st.cx0 && gx0 < st.cx1 && gy0 + entry.h > st.cy0 && gy0 < st.cy1 {
+                $gy := 0
+                while gy < entry.h {
+                    py := gy0 + gy
+                    if py >= st.cy0 && py < st.cy1 {
+                        row := py * w
+                        $gx := 0
+                        while gx < entry.w {
+                            px := gx0 + gx
+                            if px >= st.cx0 && px < st.cx1 {
+                                cov := atl.sample_alpha(entry.x + gx, entry.y + gy)
+                                if cov > 0 {
+                                    eff_a := (cov * a + 127) >> 8
+                                    blend_px(base, row + px, sr, sg, sb, eff_a)
+                                }
                             }
+                            gx += 1
                         }
-                        gx += 1
                     }
+                    gy += 1
                 }
-                gy += 1
             }
         }
         pen_x += entry.advance_x
@@ -813,33 +986,46 @@ fn rd_f64(payload &string, off int, fallback f64) f64 {
     << codec.read_float64(payload, off) >>> (err) { << fallback }
 }
 
-pub fn (r $&SwRaster) render_xdf(payload &string, fstack &font.FontStack, atl $&font.GlyphAtlas) {
-    if payload.len < 32 || payload[0:4] != "XDF1" { << }
-    r.cursor_saved = false
-    total_len := codec.read_word32(payload, 8)
-    $limit := total_len
-    if limit > payload.len { limit = payload.len }
+/// Fast 64-bit word FNV-1a hash over `payload[start_off : end_off]`.
+fn hash_xdf_range(payload &string, start_off int, end_off int) int {
+    if end_off <= start_off { << 0 }
+    unsafe {
+        desc := (payload as *raw u64)
+        raw_p := (*desc) as *raw u8
+        base := raw_p as usize
+        $p := base + usize(start_off)
+        end_p := base + usize(end_off)
+        $h := (u64(0xCBF29CE4) << u64(32)) | u64(0x84222325)
+        prime := u64(0x100000001B3)
+        while p + usize(8) <= end_p {
+            w := *(p as *raw u64)
+            h = (h ^ w) * prime
+            p += usize(8)
+        }
+        while p < end_p {
+            b := u64(*(p as *raw u8))
+            h = (h ^ b) * prime
+            p += usize(1)
+        }
+        << int((h ^ (h >> u64(32))) & u64(0x7FFFFFFF))
+    }
+}
 
-    base := r.pix_ptr()
-    w := r.width
-    $st := default_state(w, r.height)
-    $stack := []SwState{}
+fn replay_xdf_range(base *raw u32, w int, payload &string, start_off int, end_off int,
+                    init_st &SwState, stack $&[]SwState, cov_row $&[]int,
+                    fstack &font.FontStack, atl $&font.GlyphAtlas) {
+    $st := clone_state(init_st)
     $stack_top := 0
-    $cov_row := []int{}
-    for ci in 0:w { cov_row.push(0) }
-
-    $off := 32
-    while off + 8 <= limit {
+    $off := start_off
+    while off + 8 <= end_off {
         op := codec.read_word32(payload, off)
         rec_size := codec.read_word32(payload, off + 4)
-        if rec_size < 8 || off + rec_size > limit { <- }
+        if rec_size < 8 || off + rec_size > end_off { <- }
         p := off + 8
 
         if op == 1 && rec_size >= 12 {
-            // XDF_BACKGROUND: clear full framebuffer
             col := codec.read_word32(payload, p)
-            full_st := default_state(r.width, r.height)
-            fill_rect_raw(base, r.width, 0, 0, r.width, r.height, col, &full_st)
+            fill_rect_raw(base, w, init_st.cx0, init_st.cy0, init_st.cx1, init_st.cy1, col, init_st)
         } else if op == 2 && rec_size >= 12 {
             col := codec.read_word32(payload, p)
             st.fill_rgba = col
@@ -892,81 +1078,268 @@ pub fn (r $&SwRaster) render_xdf(payload &string, fstack &font.FontStack, atl $&
             if ny1 < st.cy1 { st.cy1 = ny1 }
             if st.cx1 < st.cx0 { st.cx1 = st.cx0 }
             if st.cy1 < st.cy0 { st.cy1 = st.cy0 }
-        } else if (op == 13 || op == 15) && rec_size >= 40 {
-            x := st.tx + st.sx * rd_f64(payload, p, 0.0)
-            y := st.ty + st.sy * rd_f64(payload, p + 8, 0.0)
-            rw := st.sx * rd_f64(payload, p + 16, 0.0)
-            rh := st.sy * rd_f64(payload, p + 24, 0.0)
-            $col := st.fill_rgba
-            if op == 15 && rec_size >= 44 { col = codec.read_word32(payload, p + 32) }
-            fill_rect_raw(base, r.width, int(math.floor(x + 0.5)), int(math.floor(y + 0.5)),
-                          int(math.floor(x + rw + 0.5)), int(math.floor(y + rh + 0.5)), col, &st)
-        } else if (op == 14 || op == 16) && rec_size >= 40 {
-            x := st.tx + st.sx * rd_f64(payload, p, 0.0)
-            y := st.ty + st.sy * rd_f64(payload, p + 8, 0.0)
-            rw := st.sx * rd_f64(payload, p + 16, 0.0)
-            rh := st.sy * rd_f64(payload, p + 24, 0.0)
-            $lw := st.stroke_w
-            $col := st.stroke_rgba
-            if op == 16 && rec_size >= 52 {
-                lw = rd_f64(payload, p + 32, 1.0)
-                col = codec.read_word32(payload, p + 40)
+        } else if st.cx0 < st.cx1 && st.cy0 < st.cy1 {
+            if (op == 13 || op == 15) && rec_size >= 40 {
+                x := st.tx + st.sx * rd_f64(payload, p, 0.0)
+                y := st.ty + st.sy * rd_f64(payload, p + 8, 0.0)
+                rw := st.sx * rd_f64(payload, p + 16, 0.0)
+                rh := st.sy * rd_f64(payload, p + 24, 0.0)
+                $col := st.fill_rgba
+                if op == 15 && rec_size >= 44 { col = codec.read_word32(payload, p + 32) }
+                fill_rect_raw(base, w, int(math.floor(x + 0.5)), int(math.floor(y + 0.5)),
+                              int(math.floor(x + rw + 0.5)), int(math.floor(y + rh + 0.5)), col, &st)
+            } else if (op == 14 || op == 16) && rec_size >= 40 {
+                x := st.tx + st.sx * rd_f64(payload, p, 0.0)
+                y := st.ty + st.sy * rd_f64(payload, p + 8, 0.0)
+                rw := st.sx * rd_f64(payload, p + 16, 0.0)
+                rh := st.sy * rd_f64(payload, p + 24, 0.0)
+                $lw := st.stroke_w
+                $col := st.stroke_rgba
+                if op == 16 && rec_size >= 52 {
+                    lw = rd_f64(payload, p + 32, 1.0)
+                    col = codec.read_word32(payload, p + 40)
+                }
+                bw := int(math.max(1.0, math.floor(lw * st.sx + 0.5)))
+                ix0 := int(math.floor(x + 0.5))
+                iy0 := int(math.floor(y + 0.5))
+                ix1 := int(math.floor(x + rw + 0.5))
+                iy1 := int(math.floor(y + rh + 0.5))
+                fill_rect_raw(base, w, ix0, iy0, ix1, iy0 + bw, col, &st)
+                fill_rect_raw(base, w, ix0, iy1 - bw, ix1, iy1, col, &st)
+                fill_rect_raw(base, w, ix0, iy0, ix0 + bw, iy1, col, &st)
+                fill_rect_raw(base, w, ix1 - bw, iy0, ix1, iy1, col, &st)
+            } else if op == 17 && rec_size >= 52 {
+                x1 := st.tx + st.sx * rd_f64(payload, p, 0.0)
+                y1 := st.ty + st.sy * rd_f64(payload, p + 8, 0.0)
+                x2 := st.tx + st.sx * rd_f64(payload, p + 16, 0.0)
+                y2 := st.ty + st.sy * rd_f64(payload, p + 24, 0.0)
+                lw := rd_f64(payload, p + 32, 1.0)
+                col := codec.read_word32(payload, p + 40)
+                draw_thick_line(base, w, x1, y1, x2, y2, lw * st.sx, col, &st)
+            } else if op == 18 && rec_size >= 36 {
+                tx := rd_f64(payload, p, 0.0)
+                ty := rd_f64(payload, p + 8, 0.0)
+                sz := rd_f64(payload, p + 16, 14.0)
+                col := codec.read_word32(payload, p + 24)
+                txt := payload[p + 28 : off + rec_size]
+                draw_text_op_raw(base, w, fstack, atl, tx, ty, sz, col, &txt, &st)
+            } else if op == 19 && rec_size >= 32 {
+                cx := st.tx + st.sx * rd_f64(payload, p, 0.0)
+                cy := st.ty + st.sy * rd_f64(payload, p + 8, 0.0)
+                rad := st.sx * rd_f64(payload, p + 16, 0.0)
+                fill_circle_raw(base, w, cx, cy, rad, st.fill_rgba, &st)
+            } else if op == 20 && rec_size >= 40 {
+                x := st.tx + st.sx * rd_f64(payload, p, 0.0)
+                y := st.ty + st.sy * rd_f64(payload, p + 8, 0.0)
+                ew := st.sx * rd_f64(payload, p + 16, 0.0)
+                eh := st.sy * rd_f64(payload, p + 24, 0.0)
+                fill_ellipse_raw(base, w, x, y, ew, eh, st.fill_rgba, &st)
+            } else if op == 21 && rec_size >= 56 {
+                x1 := st.tx + st.sx * rd_f64(payload, p, 0.0)
+                y1 := st.ty + st.sy * rd_f64(payload, p + 8, 0.0)
+                x2 := st.tx + st.sx * rd_f64(payload, p + 16, 0.0)
+                y2 := st.ty + st.sy * rd_f64(payload, p + 24, 0.0)
+                x3 := st.tx + st.sx * rd_f64(payload, p + 32, 0.0)
+                y3 := st.ty + st.sy * rd_f64(payload, p + 40, 0.0)
+                $edges := []SwEdge{}
+                push_edge($&edges, x1, y1, x2, y2)
+                push_edge($&edges, x2, y2, x3, y3)
+                push_edge($&edges, x3, y3, x1, y1)
+                miny := math.min(y1, math.min(y2, y3))
+                maxy := math.max(y1, math.max(y2, y3))
+                fill_polygon_edges(base, w, &edges, miny, maxy, st.fill_rgba, false, &st, cov_row)
+            } else if op == 24 && rec_size >= 56 {
+                render_path_op(base, w, payload, p, &st, cov_row)
             }
-            bw := int(math.max(1.0, math.floor(lw * st.sx + 0.5)))
-            ix0 := int(math.floor(x + 0.5))
-            iy0 := int(math.floor(y + 0.5))
-            ix1 := int(math.floor(x + rw + 0.5))
-            iy1 := int(math.floor(y + rh + 0.5))
-            fill_rect_raw(base, r.width, ix0, iy0, ix1, iy0 + bw, col, &st)
-            fill_rect_raw(base, r.width, ix0, iy1 - bw, ix1, iy1, col, &st)
-            fill_rect_raw(base, r.width, ix0, iy0, ix0 + bw, iy1, col, &st)
-            fill_rect_raw(base, r.width, ix1 - bw, iy0, ix1, iy1, col, &st)
-        } else if op == 17 && rec_size >= 52 {
-            x1 := st.tx + st.sx * rd_f64(payload, p, 0.0)
-            y1 := st.ty + st.sy * rd_f64(payload, p + 8, 0.0)
-            x2 := st.tx + st.sx * rd_f64(payload, p + 16, 0.0)
-            y2 := st.ty + st.sy * rd_f64(payload, p + 24, 0.0)
-            lw := rd_f64(payload, p + 32, 1.0)
-            col := codec.read_word32(payload, p + 40)
-            draw_thick_line(base, r.width, x1, y1, x2, y2, lw * st.sx, col, &st)
-        } else if op == 18 && rec_size >= 36 {
-            tx := rd_f64(payload, p, 0.0)
-            ty := rd_f64(payload, p + 8, 0.0)
-            sz := rd_f64(payload, p + 16, 14.0)
-            col := codec.read_word32(payload, p + 24)
-            txt := payload[p + 28 : off + rec_size]
-            draw_text_op_raw(base, w, fstack, atl, tx, ty, sz, col, &txt, &st)
-        } else if op == 19 && rec_size >= 32 {
-            cx := st.tx + st.sx * rd_f64(payload, p, 0.0)
-            cy := st.ty + st.sy * rd_f64(payload, p + 8, 0.0)
-            rad := st.sx * rd_f64(payload, p + 16, 0.0)
-            fill_circle_raw(base, r.width, cx, cy, rad, st.fill_rgba, &st)
-        } else if op == 20 && rec_size >= 40 {
-            x := st.tx + st.sx * rd_f64(payload, p, 0.0)
-            y := st.ty + st.sy * rd_f64(payload, p + 8, 0.0)
-            ew := st.sx * rd_f64(payload, p + 16, 0.0)
-            eh := st.sy * rd_f64(payload, p + 24, 0.0)
-            fill_ellipse_raw(base, r.width, x, y, ew, eh, st.fill_rgba, &st)
-        } else if op == 21 && rec_size >= 56 {
-            x1 := st.tx + st.sx * rd_f64(payload, p, 0.0)
-            y1 := st.ty + st.sy * rd_f64(payload, p + 8, 0.0)
-            x2 := st.tx + st.sx * rd_f64(payload, p + 16, 0.0)
-            y2 := st.ty + st.sy * rd_f64(payload, p + 24, 0.0)
-            x3 := st.tx + st.sx * rd_f64(payload, p + 32, 0.0)
-            y3 := st.ty + st.sy * rd_f64(payload, p + 40, 0.0)
-            $edges := []SwEdge{}
-            push_edge($&edges, x1, y1, x2, y2)
-            push_edge($&edges, x2, y2, x3, y3)
-            push_edge($&edges, x3, y3, x1, y1)
-            miny := math.min(y1, math.min(y2, y3))
-            maxy := math.max(y1, math.max(y2, y3))
-            fill_polygon_edges(base, r.width, &edges, miny, maxy, st.fill_rgba, false, &st, $&cov_row)
-        } else if op == 24 && rec_size >= 56 {
-            render_path_op(base, r.width, payload, p, &st, $&cov_row)
         }
 
         off += rec_size
     }
+}
+
+/// Incremental XDF1 block-diffing & dirty-rect rasterizer (`< 2 ms` on single-widget hover/click).
+pub fn (r $&SwRaster) render_xdf_dirty(payload &string, fstack &font.FontStack, atl $&font.GlyphAtlas, force_full bool) bool {
+    if payload.len < 32 || payload[0:4] != "XDF1" {
+        r.dirty_x0 = r.width
+        r.dirty_y0 = r.height
+        r.dirty_x1 = 0
+        r.dirty_y1 = 0
+        << false
+    }
+    r.cursor_saved = false
+    total_len := codec.read_word32(payload, 8)
+    $limit := total_len
+    if limit > payload.len { limit = payload.len }
+
+    w := r.width
+    h := r.height
+    while r.cov_row.len < w { r.cov_row.push(0) }
+
+    $chunks := []XdfChunk{}
+    $bg_col := r.bg_clear_rgba
+    $saw_bg := false
+
+    $off := 32
+    while off + 8 <= limit {
+        op := codec.read_word32(payload, off)
+        rec_size := codec.read_word32(payload, off + 4)
+        if rec_size < 8 || off + rec_size > limit { <- }
+
+        if op == 1 && rec_size >= 12 {
+            bg_col = codec.read_word32(payload, off + 8)
+            saw_bg = true
+            off += rec_size
+        } else if op == 6 {
+            blk_start := off
+            $bx0 := 0
+            $by0 := 0
+            $bx1 := w
+            $by1 := h
+            $got_clip := false
+            $depth := 1
+            off += rec_size
+            while off + 8 <= limit && depth > 0 {
+                iop := codec.read_word32(payload, off)
+                isz := codec.read_word32(payload, off + 4)
+                if isz < 8 || off + isz > limit {
+                    off = limit
+                    <-
+                }
+                if iop == 6 {
+                    depth += 1
+                } else if iop == 7 {
+                    depth -= 1
+                } else if iop == 12 && depth == 1 && !got_clip && isz >= 40 {
+                    ip := off + 8
+                    cx := rd_f64(payload, ip, 0.0)
+                    cy := rd_f64(payload, ip + 8, 0.0)
+                    cw := rd_f64(payload, ip + 16, 0.0)
+                    ch := rd_f64(payload, ip + 24, 0.0)
+                    bx0 = clamp_i(int(math.floor(cx)) - 1, 0, w)
+                    by0 = clamp_i(int(math.floor(cy)) - 1, 0, h)
+                    bx1 = clamp_i(int(math.ceil(cx + cw)) + 1, 0, w)
+                    by1 = clamp_i(int(math.ceil(cy + ch)) + 1, 0, h)
+                    got_clip = true
+                }
+                off += isz
+            }
+            blk_end := off
+            chunks.push(XdfChunk{
+                start_off: blk_start,
+                end_off: blk_end,
+                bx0: bx0,
+                by0: by0,
+                bx1: bx1,
+                by1: by1,
+                hash: hash_xdf_range(payload, blk_start, blk_end)
+            })
+        } else {
+            blk_start := off
+            blk_end := off + rec_size
+            chunks.push(XdfChunk{
+                start_off: blk_start,
+                end_off: blk_end,
+                bx0: 0,
+                by0: 0,
+                bx1: w,
+                by1: h,
+                hash: hash_xdf_range(payload, blk_start, blk_end)
+            })
+            off = blk_end
+        }
+    }
+
+    $dx0 := w
+    $dy0 := h
+    $dx1 := 0
+    $dy1 := 0
+
+    if force_full || !r.has_bg_clear || (saw_bg && bg_col != r.bg_clear_rgba) || chunks.len != r.prev_hashes.len {
+        dx0 = 0
+        dy0 = 0
+        dx1 = w
+        dy1 = h
+    } else {
+        for ci in 0:chunks.len {
+            c := chunks[ci]
+            if c.hash != r.prev_hashes[ci] || c.bx0 != r.prev_bx0[ci] || c.by0 != r.prev_by0[ci] || c.bx1 != r.prev_bx1[ci] || c.by1 != r.prev_by1[ci] {
+                if r.prev_bx0[ci] < dx0 { dx0 = r.prev_bx0[ci] }
+                if r.prev_by0[ci] < dy0 { dy0 = r.prev_by0[ci] }
+                if r.prev_bx1[ci] > dx1 { dx1 = r.prev_bx1[ci] }
+                if r.prev_by1[ci] > dy1 { dy1 = r.prev_by1[ci] }
+                if c.bx0 < dx0 { dx0 = c.bx0 }
+                if c.by0 < dy0 { dy0 = c.by0 }
+                if c.bx1 > dx1 { dx1 = c.bx1 }
+                if c.by1 > dy1 { dy1 = c.by1 }
+            }
+        }
+    }
+
+    if r.prev_hashes.len != chunks.len {
+        r.prev_hashes = []int{}
+        r.prev_bx0 = []int{}
+        r.prev_by0 = []int{}
+        r.prev_bx1 = []int{}
+        r.prev_by1 = []int{}
+        for ci in 0:chunks.len {
+            c := chunks[ci]
+            r.prev_hashes.push(c.hash)
+            r.prev_bx0.push(c.bx0)
+            r.prev_by0.push(c.by0)
+            r.prev_bx1.push(c.bx1)
+            r.prev_by1.push(c.by1)
+        }
+    } else {
+        for ci in 0:chunks.len {
+            c := chunks[ci]
+            r.prev_hashes[ci] = c.hash
+            r.prev_bx0[ci] = c.bx0
+            r.prev_by0[ci] = c.by0
+            r.prev_bx1[ci] = c.bx1
+            r.prev_by1[ci] = c.by1
+        }
+    }
+    if saw_bg {
+        r.bg_clear_rgba = bg_col
+        r.has_bg_clear = true
+    }
+
+    if dx0 >= dx1 || dy0 >= dy1 {
+        r.dirty_x0 = w
+        r.dirty_y0 = h
+        r.dirty_x1 = 0
+        r.dirty_y1 = 0
+        << false
+    }
+
+    dx0 = clamp_i(dx0, 0, w)
+    dy0 = clamp_i(dy0, 0, h)
+    dx1 = clamp_i(dx1, 0, w)
+    dy1 = clamp_i(dy1, 0, h)
+
+    base := r.pix_ptr()
+    dirty_st := default_state_clipped(dx0, dy0, dx1, dy1)
+    if r.has_bg_clear {
+        fill_rect_raw(base, w, dx0, dy0, dx1, dy1, r.bg_clear_rgba, &dirty_st)
+    }
+
+    $stack := []SwState{}
+    for ci in 0:chunks.len {
+        c := chunks[ci]
+        if c.bx1 > dx0 && c.bx0 < dx1 && c.by1 > dy0 && c.by0 < dy1 {
+            replay_xdf_range(base, w, payload, c.start_off, c.end_off, &dirty_st, $&stack, $&r.cov_row, fstack, atl)
+        }
+    }
+
+    r.dirty_x0 = dx0
+    r.dirty_y0 = dy0
+    r.dirty_x1 = dx1
+    r.dirty_y1 = dy1
+    << true
+}
+
+pub fn (r $&SwRaster) render_xdf(payload &string, fstack &font.FontStack, atl $&font.GlyphAtlas) {
+    _ := r.render_xdf_dirty(payload, fstack, atl, true)
 }
 
 pub fn (r $&SwRaster) draw_cursor(mx int, my int) {
@@ -1003,7 +1376,6 @@ pub fn (r $&SwRaster) draw_cursor(mx int, my int) {
                     if px >= 0 && px < r.width {
                         p := ((base as usize) + usize((py * r.width + px) * 4)) as *raw u32
                         r.saved_bg[dy * 12 + dx] = *p
-                        // Arrow silhouette: width shrinks below dy==10
                         $max_w := dy + 1
                         if dy >= 11 { max_w = 15 - dy + 2 }
                         if max_w > 11 { max_w = 11 }
@@ -1021,6 +1393,40 @@ pub fn (r $&SwRaster) draw_cursor(mx int, my int) {
             }
             dy += 1
         }
+    }
+}
+
+pub fn (r $&SwRaster) present_rows(f &os.File, y0 int, y1 int) {
+    cy0 := clamp_i(y0, 0, r.height)
+    cy1 := clamp_i(y1, 0, r.height)
+    if cy0 >= cy1 { << }
+    if cy0 == 0 && cy1 == r.height {
+        _ := f.write_at(0, &r.pixels) >>> (err) { << }
+        <<
+    }
+    byte_off := cy0 * r.width * 4
+    byte_len := (cy1 - cy0) * r.width * 4
+    unsafe {
+        src_desc := ($&r.pixels) as *raw u64
+        dst_desc := ($&r.view_buf) as *raw u64
+        *dst_desc = *src_desc + u64(byte_off)
+        *(((dst_desc as usize) + usize(8)) as *raw u64) = u64(byte_len)
+        *(((dst_desc as usize) + usize(16)) as *raw u64) = u64(0)
+    }
+    _ := f.write_at(byte_off, &r.view_buf) >>> (err) {
+        unsafe {
+            dst_desc := ($&r.view_buf) as *raw u64
+            *dst_desc = u64(0)
+            *(((dst_desc as usize) + usize(8)) as *raw u64) = u64(0)
+            *(((dst_desc as usize) + usize(16)) as *raw u64) = u64(0)
+        }
+        <<
+    }
+    unsafe {
+        dst_desc := ($&r.view_buf) as *raw u64
+        *dst_desc = u64(0)
+        *(((dst_desc as usize) + usize(8)) as *raw u64) = u64(0)
+        *(((dst_desc as usize) + usize(16)) as *raw u64) = u64(0)
     }
 }
 

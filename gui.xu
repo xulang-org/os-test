@@ -4,38 +4,67 @@ $freestanding
 #core/arch
 #core/mem
 
-const TERM_COLS = 72
-const TERM_ROWS = 34
-const TERM_CELLS = 2448 // 72 * 34
-const TITLE_H = 26
-const TOPBAR_H = 32
-const DOCK_Y = 740
-const DOCK_H = 48
-const NUM_DOCK_BTNS = 8
+const TERM_COLS = 66
+const TERM_ROWS = 24
+const TERM_CELLS = 1584 // 66 * 24
+const TITLE_H = 30
+const TOPBAR_H = 26
+const DOCK_Y = 720
+const DOCK_H = 68
+const NUM_DOCK_BTNS = 9
 
-// Palette (Slate / Indigo OS Desktop)
-const COL_BG_TOP    = 0x0F172A
-const COL_BG_BOT    = 0x1E293B
-const COL_TOPBAR    = 0x0B1120
-const COL_TOP_LINE  = 0x334155
-const COL_WIN_BG    = 0x111827
-const COL_WIN_HDR   = 0x1E293B
-const COL_WIN_ACT   = 0x312E81
-const COL_BORDER    = 0x334155
-const COL_BORDER_HI = 0x6366F1
-const COL_TEXT      = 0xE2E8F0
-const COL_MUTED     = 0x94A3B8
-const COL_GREEN     = 0x4ADE80
-const COL_RED       = 0xF87171
-const COL_CYAN      = 0x38BDF8
-const COL_AMBER     = 0xFBBF24
-const COL_INDIGO    = 0x818CF8
-const COL_BAR_BG    = 0x1E293B
-const COL_DOCK_BG   = 0x0F172A
-const COL_BTN_BG    = 0x1E293B
-const COL_BTN_HOV   = 0x3730A3
-const COL_BTN_RED   = 0x991B1B
-const COL_BTN_RED_H = 0xDC2626
+// Official XU Cyber-Oracle Design System Palette (`VI_MANUAL.md` v2.6.0, `--no-sse` integer RGB)
+const COL_WHITE       = 0xFFFFFF
+const COL_BRAND_500   = 0xE11D48
+const COL_BRAND_600   = 0xBE123C
+const COL_BRAND_GLOW  = 0xFF385C
+const COL_AMBER       = 0xF59E0B
+const COL_GOLD        = 0xFBBF24
+
+const COL_VOID        = 0x050508
+const COL_CANVAS      = 0x0A090D
+const COL_DARK_WIN    = 0x121118
+const COL_DARK_HDR    = 0x1A1824
+const COL_DARK_BRD    = 0x2A2738
+const COL_DARK_BRD_HI = 0xFF385C
+const COL_TEXT_LIGHT  = 0xF8FAFC
+const COL_TEXT_MUTED  = 0x94A3B8
+
+const COL_FINDER_SIDE = 0x151320
+const COL_FINDER_BG   = 0x121118
+const COL_FINDER_HDR  = 0x1A1824
+const COL_FINDER_ROW  = 0x171522
+const COL_FINDER_LINE = 0x2A2738
+
+const COL_GREEN       = 0x10B981
+const COL_RED         = 0xF87171
+const COL_CYAN        = 0x38BDF8
+const COL_INDIGO      = 0xA855F7
+
+// Window Traffic-Light Control Colors
+const COL_TL_CLOSE    = 0xFF5F57
+const COL_TL_MIN      = 0xFEBC2E
+const COL_TL_ZOOM     = 0x28C840
+const COL_TL_INACT    = 0x64748B
+
+const TAG_COLS [6]u32 = [6]u32{
+    u32(COL_TEXT_LIGHT), u32(COL_GREEN), u32(COL_BRAND_GLOW),
+    u32(COL_CYAN), u32(COL_AMBER), u32(COL_INDIGO)
+}
+
+const MENU_XS [8]int = [8]int{8, 36, 108, 154, 200, 246, 282, 346}
+
+const DOCK_LABELS [9]string = [9]string{
+    "Finder (XUOS HD)",
+    "Ring 0 Console",
+    "Activity Monitor",
+    "Launch XUOS Desktop (Mach-O)",
+    "Launch XUOS Desktop (ELF64)",
+    "IOKit Registry",
+    "APFS Snapshots",
+    "Verify All (60/60)",
+    "Shut Down XUOS"
+}
 
 @repr("C")
 pub struct GuiWindow {
@@ -50,6 +79,7 @@ pub struct GuiState {
     pub ready int
     pub dirty int
     pub force_draw int
+    pub splash_only int
     pub term_row int
     pub term_col int
     pub drag_win int
@@ -57,10 +87,27 @@ pub struct GuiState {
     pub drag_off_y int
     pub selected_file int
     pub pending_len int
+    pub last_hov_sig int
+    pub last_sec int
+    pub menu_open int
+    pub wallpaper_addr u64
     pub last_draw_tick u64
     pub frame_count u64
     pub win_order [3]int
     pub wins [3]GuiWindow
+    pub saved_wins [3]GuiWindow
+    pub win_vis [3]u8
+    pub win_zoomed [3]u8
+    pub menu_dragged u8
+    pub desk_sel_mask int
+    pub last_click_tick u64
+    pub last_click_id int
+    pub marquee_active int
+    pub marquee_ox int
+    pub marquee_oy int
+    pub marquee_cx int
+    pub marquee_cy int
+    pub marquee_base_mask int
 }
 
 static $g_gui GuiState
@@ -69,30 +116,240 @@ static $term_row_tag [TERM_ROWS]u8
 static $pending_cmd [64]u8
 static $xufs_name_buf [40]u8
 
-// 12x16 arrow cursor bitmap: 0=transparent, 1=black outline, 2=white fill
-static cursor_bmp [192]u8 = [
-    1,0,0,0,0,0,0,0,0,0,0,0,
-    1,1,0,0,0,0,0,0,0,0,0,0,
-    1,2,1,0,0,0,0,0,0,0,0,0,
-    1,2,2,1,0,0,0,0,0,0,0,0,
-    1,2,2,2,1,0,0,0,0,0,0,0,
-    1,2,2,2,2,1,0,0,0,0,0,0,
-    1,2,2,2,2,2,1,0,0,0,0,0,
-    1,2,2,2,2,2,2,1,0,0,0,0,
-    1,2,2,2,2,2,2,2,1,0,0,0,
-    1,2,2,2,2,2,2,2,2,1,0,0,
-    1,2,2,2,2,2,1,1,1,1,1,0,
-    1,2,2,1,2,2,1,0,0,0,0,0,
-    1,2,1,0,1,2,2,1,0,0,0,0,
-    1,1,0,0,1,2,2,1,0,0,0,0,
-    1,0,0,0,0,1,2,1,0,0,0,0,
-    0,0,0,0,0,1,1,0,0,0,0,0
-]
-
 fn gui_state() *raw GuiState {
     unsafe {
         << ($&g_gui) as *raw GuiState
     }
+}
+
+fn lerp_chan(a int, b int, num int, den int) int {
+    if den <= 0 { << a }
+    << a + ((b - a) * num) / den
+}
+
+fn lerp_rgb(c0 u32, c1 u32, num int, den int) u32 {
+    $n := num
+    if n < 0 { n = 0 }
+    if n > den { n = den }
+    r0 := int((c0 >> u32(16)) & u32(0xFF))
+    g0 := int((c0 >> u32(8)) & u32(0xFF))
+    b0 := int(c0 & u32(0xFF))
+    r1 := int((c1 >> u32(16)) & u32(0xFF))
+    g1 := int((c1 >> u32(8)) & u32(0xFF))
+    b1 := int(c1 & u32(0xFF))
+    r := lerp_chan(r0, r1, n, den)
+    g := lerp_chan(g0, g1, n, den)
+    b := lerp_chan(b0, b1, n, den)
+    << u32((r << 16) | (g << 8) | b)
+}
+
+fn isin512(idx int) int {
+    p := ((idx % 512) + 512) % 512
+    $half := p
+    $sign := 1
+    if p >= 256 {
+        half = p - 256
+        sign = -1
+    }
+    val := (4 * half * (256 - half)) / 256
+    << sign * val
+}
+
+/// Integer squared distance from `(px, py)` to segment `(x0, y0)-(x1, y1)` in `512x512` XU Logo space.
+fn xu_seg_dist2_512(px int, py int, x0 int, y0 int, x1 int, y1 int) int {
+    dx := x1 - x0
+    dy := y1 - y0
+    len2 := dx * dx + dy * dy
+    if len2 <= 0 {
+        ex0 := px - x0
+        ey0 := py - y0
+        << ex0 * ex0 + ey0 * ey0
+    }
+    $num := (px - x0) * dx + (py - y0) * dy
+    if num < 0 { num = 0 }
+    if num > len2 { num = len2 }
+    cx := x0 + (num * dx) / len2
+    cy := y0 + (num * dy) / len2
+    ex := px - cx
+    ey := py - cy
+    << ex * ex + ey * ey
+}
+
+/// Evaluates minimum squared distance to Official XU Oracle Totem (`xu_app_logo.svg` 512x512 geometry).
+fn xu_oracle_dist2_512(sx int, sy int) int {
+    $best := xu_seg_dist2_512(sx, sy, 120, 145, 105, 290)
+    d1 := xu_seg_dist2_512(sx, sy, 105, 290, 256, 365)
+    if d1 < best { best = d1 }
+    d2 := xu_seg_dist2_512(sx, sy, 256, 365, 407, 290)
+    if d2 < best { best = d2 }
+    d3 := xu_seg_dist2_512(sx, sy, 407, 290, 392, 145)
+    if d3 < best { best = d3 }
+
+    d4 := xu_seg_dist2_512(sx, sy, 175, 160, 236, 220)
+    if d4 < best { best = d4 }
+    d5 := xu_seg_dist2_512(sx, sy, 236, 220, 175, 280)
+    if d5 < best { best = d5 }
+
+    d6 := xu_seg_dist2_512(sx, sy, 337, 160, 276, 220)
+    if d6 < best { best = d6 }
+    d7 := xu_seg_dist2_512(sx, sy, 276, 220, 337, 280)
+    if d7 < best { best = d7 }
+    << best
+}
+
+fn xu_grad_rgb_512(sx int, sy int) u32 {
+    $gx := ((sx - 105) * 256) / 302
+    if gx < 0 { gx = 0 }
+    if gx > 256 { gx = 256 }
+    $gy := ((sy - 145) * 256) / 220
+    if gy < 0 { gy = 0 }
+    if gy > 256 { gy = 256 }
+    gt := (gx + gy) / 2
+    if gt < 128 {
+        << lerp_rgb(u32(COL_BRAND_GLOW), u32(COL_BRAND_500), gt, 128)
+    }
+    << lerp_rgb(u32(COL_BRAND_500), u32(COL_AMBER), gt - 128, 128)
+}
+
+/// Renders the Official XU Oracle Totem at `(dx, dy)` of square size `sz` using 2x2 integer supersampling (`--no-sse`).
+fn draw_xu_oracle_totem(dx int, dy int, sz int, stroke_512 int, with_glow bool) {
+    if sz <= 4 { << }
+    denom4 := sz * 4
+    if denom4 <= 0 { << }
+    r_core2 := stroke_512 * stroke_512
+    r_glow2 := (stroke_512 + 22) * (stroke_512 + 22)
+    $py := 0
+    while py < sz {
+        $px := 0
+        while px < sz {
+            $cov := 0
+            $glow := 0
+            $sy_i := 0
+            while sy_i < 2 {
+                $sx_i := 0
+                while sx_i < 2 {
+                    u512 := 80 + ((px * 4 + 1 + sx_i * 2) * 352) / denom4
+                    v512 := 92 + ((py * 4 + 1 + sy_i * 2) * 352) / denom4
+                    d2 := xu_oracle_dist2_512(u512, v512)
+                    if d2 <= r_core2 {
+                        cov += 1
+                    } else if with_glow && d2 < r_glow2 {
+                        glow += 1
+                    }
+                    sx_i += 1
+                }
+                sy_i += 1
+            }
+            if cov > 0 || glow > 0 {
+                uc := 80 + (px * 1408) / denom4
+                vc := 92 + (py * 1408) / denom4
+                gcol := xu_grad_rgb_512(uc, vc)
+                if cov == 4 {
+                    fb_put_pixel(dx + px, dy + py, gcol)
+                } else if cov > 0 {
+                    fb_blend_rect(dx + px, dy + py, 1, 1, gcol, cov * 62)
+                } else {
+                    fb_blend_rect(dx + px, dy + py, 1, 1, gcol, glow * 18)
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Pre-renders the XUOS Cyber-Oracle Obsidian Cosmos wallpaper once into `wp_addr` (`1280x800x32`).
+fn build_xu_oracle_wallpaper(wp_addr u64) {
+    if wp_addr == u64(0) { << }
+    unsafe {
+        $y := 0
+        while y < FB_HEIGHT {
+            $sky := u32(0)
+            if y < 360 {
+                sky = lerp_rgb(u32(0x161224), u32(0x0D0B16), y, 360)
+            } else {
+                sky = lerp_rgb(u32(0x0D0B16), u32(0x07060B), y - 360, 440)
+            }
+
+            row_ptr := wp_addr + u64(y * FB_WIDTH * 4)
+            $x := 0
+            while x < FB_WIDTH {
+                $col := sky
+
+                // Ribbon 1: XU Cinnabar-Crimson -> Sunset Amber horizon wave
+                w1 := 284 + (isin512((x * 330) / 1280 + 36) * 72) / 256 - (x * 32) / 1280
+                if y >= w1 - 16 && y < w1 + 220 {
+                    $d1 := y - (w1 - 16)
+                    if d1 < 0 { d1 = 0 }
+                    ribbon := lerp_rgb(u32(COL_BRAND_500), u32(COL_AMBER), x, 1280)
+                    fade := 188 - (d1 * 188) / 236
+                    if fade > 0 {
+                        col = lerp_rgb(col, ribbon, fade, 256)
+                    }
+                }
+
+                // Ribbon 2: Deep Cyber-Cyan & Obsidian foreground ridge
+                w2 := 468 + (isin512((x * 290) / 1280 + 190) * 60) / 256
+                if y >= w2 {
+                    d2 := y - w2
+                    if d2 < 240 {
+                        ridge := lerp_rgb(u32(0x163A5F), u32(0x08070D), d2, 240)
+                        col = lerp_rgb(col, ridge, 196, 256)
+                    } else {
+                        col = u32(0x08070D)
+                    }
+                }
+
+                // Subtle centered Official XU Oracle Totem watermark
+                if x >= 460 && x <= 820 && y >= 76 && y <= 436 {
+                    sx512 := ((x - 460) * 512) / 360
+                    sy512 := ((y - 76) * 512) / 360
+                    d2 := xu_oracle_dist2_512(sx512, sy512)
+                    if d2 <= 225 {
+                        col = lerp_rgb(col, u32(COL_BRAND_GLOW), 44, 256)
+                    } else if d2 <= 784 {
+                        col = lerp_rgb(col, u32(COL_BRAND_500), 18, 256)
+                    }
+                }
+
+                *((row_ptr + u64(x * 4)) as *raw u32) = col
+                x += 1
+            }
+            y += 1
+        }
+    }
+}
+
+/// Renders a zero-flicker XUOS Cyber-Oracle Boot Splash while VirtIO/SMP/XNU initialize prior to Ring 3 launch.
+fn render_boot_splash() {
+    fb_fill_gradient_v(0, 0, FB_WIDTH, FB_HEIGHT, u32(0x0D0B14), u32(COL_VOID))
+
+    // Official XU App Squircle Hero Card (112x112 centered)
+    bx := (FB_WIDTH - 112) / 2
+    by := 248
+    fb_blend_round_rect(bx + 4, by + 8, 112, 112, 24, u32(0x000000), 150)
+    fb_fill_round_gradient_v(bx, by, 112, 112, 24, u32(0x1C1917), u32(COL_VOID))
+    fb_draw_round_rect(bx, by, 112, 112, 24, u32(COL_BRAND_500))
+    draw_xu_oracle_totem(bx + 14, by + 14, 84, 20, true)
+
+    // Canonical uppercase `XUOS` wordmark (`VI_MANUAL.md` §1.1)
+    wx := (FB_WIDTH - 4 * 16 - 12) / 2
+    fb_draw_char_2x(wx,      382, u8(88), u32(COL_TEXT_LIGHT)) // X
+    fb_draw_char_2x(wx + 20, 382, u8(85), u32(COL_TEXT_LIGHT)) // U
+    fb_draw_char_2x(wx + 40, 382, u8(79), u32(COL_BRAND_GLOW)) // O
+    fb_draw_char_2x(wx + 60, 382, u8(83), u32(COL_AMBER))      // S
+
+    sub := "ROCK-SOLID  *  ZERO GC  *  SUPERSONIC"
+    fb_draw_str_bold((FB_WIDTH - sub.len * 8) / 2, 414, sub, u32(COL_TEXT_MUTED))
+
+    // Sleek progress bar
+    pw := 240
+    px := (FB_WIDTH - pw) / 2
+    py := 446
+    fb_fill_round_rect(px, py, pw, 6, 3, u32(0x1E1B2B))
+    fb_fill_round_rect(px, py, 168, 6, 3, u32(COL_BRAND_GLOW))
+
+    fb_present()
 }
 
 fn gui_queue_cmd(cmd string) {
@@ -129,18 +386,22 @@ fn classify_term_row(row int) u8 {
         c0 := term_chars[base]
         c1 := term_chars[base + 1]
         c2 := term_chars[base + 2]
-        if c0 == u8(91) { // '['
-            if c1 == u8(80) && c2 == u8(65) { << u8(1) } // [PA -> [PASS]
-            if c1 == u8(83) && c2 == u8(69) { << u8(1) } // [SE -> [SELFTEST]
-            if c1 == u8(70) && c2 == u8(65) { << u8(2) } // [FA -> [FAIL]
-            if c1 == u8(75) && c2 == u8(69) { << u8(2) } // [KE -> [KERNEL
-            if c1 == u8(85) && c2 == u8(83) { << u8(3) } // [US -> [USER
-            if c1 == u8(82) && c2 == u8(73) { << u8(3) } // [RI -> [RING3
-            if c1 == u8(69) && c2 == u8(76) { << u8(3) } // [EL -> [ELF]
-            if c1 == u8(80) && c2 == u8(70) { << u8(3) } // [PF -> [PF]
-            if c1 == u8(66) && c2 == u8(79) { << u8(4) } // [BO -> [BOOT]
+        if c0 == u8(91) {
+            if c1 == u8(80) && c2 == u8(65) { << u8(1) }
+            if c1 == u8(83) && c2 == u8(69) { << u8(1) }
+            if c1 == u8(70) && c2 == u8(65) { << u8(2) }
+            if c1 == u8(75) && c2 == u8(69) { << u8(2) }
+            if c1 == u8(77) && c2 == u8(65) { << u8(3) }
+            if c1 == u8(75) && c2 == u8(81) { << u8(3) }
+            if c1 == u8(71) && c2 == u8(67) { << u8(3) }
+            if c1 == u8(67) && c2 == u8(79) { << u8(3) }
+            if c1 == u8(73) && c2 == u8(79) { << u8(3) }
+            if c1 == u8(65) && c2 == u8(80) { << u8(3) }
+            if c1 == u8(85) && c2 == u8(83) { << u8(3) }
+            if c1 == u8(69) && c2 == u8(76) { << u8(3) }
+            if c1 == u8(66) && c2 == u8(79) { << u8(4) }
         }
-        if c0 == u8(120) && c1 == u8(117) && c2 == u8(45) { // xu-os>
+        if c0 == u8(120) && c1 == u8(117) && c2 == u8(45) {
             << u8(5)
         }
     }
@@ -239,6 +500,7 @@ pub fn gui_force_redraw() {
     unsafe {
         st := gui_state()
         if (*st).ready != 0 {
+            (*st).splash_only = 0
             (*st).dirty = 1
             (*st).force_draw = 1
         }
@@ -248,6 +510,10 @@ pub fn gui_force_redraw() {
 pub fn gui_init() {
     if !fb_is_ready() {
         <<
+    }
+    wp := pmm_alloc_contiguous(FB_PAGES)
+    if wp != u64(0) {
+        build_xu_oracle_wallpaper(wp)
     }
     unsafe {
         mem.memset((($&g_gui) as *raw GuiState) as *raw u8, u8(0), sizeof(GuiState))
@@ -259,32 +525,271 @@ pub fn gui_init() {
         (*st).ready = 1
         (*st).dirty = 1
         (*st).force_draw = 1
+        (*st).splash_only = 0
+        if boot_auto_ui() {
+            (*st).splash_only = 1
+        }
         (*st).drag_win = -1
-        (*st).selected_file = 0
-        g_gui.win_order[0] = 1
-        g_gui.win_order[1] = 2
-        g_gui.win_order[2] = 0
+        (*st).selected_file = 4
+        (*st).last_hov_sig = -999
+        (*st).last_sec = -1
+        (*st).menu_open = -1
+        (*st).wallpaper_addr = wp
+        (*st).menu_dragged = u8(0)
+        (*st).desk_sel_mask = 0
+        (*st).last_click_tick = u64(0)
+        (*st).last_click_id = -1
+        (*st).marquee_active = 0
+        (*st).marquee_ox = 0
+        (*st).marquee_oy = 0
+        (*st).marquee_cx = 0
+        (*st).marquee_cy = 0
+        (*st).marquee_base_mask = 0
 
-        // Window 0: Xu Terminal
-        g_gui.wins[0] = GuiWindow{x: 18, y: 44, w: 620, h: 680}
-        // Window 1: System Monitor
-        g_gui.wins[1] = GuiWindow{x: 654, y: 44, w: 608, h: 336}
-        // Window 2: XuFS Explorer
-        g_gui.wins[2] = GuiWindow{x: 654, y: 394, w: 608, h: 330}
+        g_gui.win_order[0] = 1
+        g_gui.win_order[1] = 0
+        g_gui.win_order[2] = 2
+
+        g_gui.wins[0] = GuiWindow{x: 34, y: 248, w: 560, h: 446}
+        g_gui.wins[1] = GuiWindow{x: 616, y: 48, w: 536, h: 286}
+        g_gui.wins[2] = GuiWindow{x: 68, y: 54, w: 636, h: 356}
+
+        $wi := 0
+        while wi < 3 {
+            g_gui.saved_wins[wi] = g_gui.wins[wi]
+            g_gui.win_vis[wi] = u8(1)
+            g_gui.win_zoomed[wi] = u8(0)
+            wi += 1
+        }
     }
-    gui_render()
+    if boot_auto_ui() {
+        render_boot_splash()
+    } else {
+        gui_render()
+    }
 }
 
 fn tag_to_color(tag u8) u32 {
-    if tag == u8(1) { << u32(COL_GREEN) }
-    if tag == u8(2) { << u32(COL_RED) }
-    if tag == u8(3) { << u32(COL_CYAN) }
-    if tag == u8(4) { << u32(COL_AMBER) }
-    if tag == u8(5) { << u32(COL_INDIGO) }
-    << u32(COL_TEXT)
+    ti := int(tag)
+    if ti >= 1 && ti <= 5 { << TAG_COLS[ti] }
+    << TAG_COLS[0]
 }
 
-fn draw_window_frame(wid int, title string, active bool) {
+fn top_visible_win() int {
+    unsafe {
+        $oi := 2
+        while oi >= 0 {
+            wid := g_gui.win_order[oi]
+            if g_gui.win_vis[wid] == u8(1) {
+                << wid
+            }
+            oi -= 1
+        }
+    }
+    << -1
+}
+
+// === Ring 0 System Menu Bar & Dropdown Helpers (Menus 0..7) ===
+fn r0_hit_menubar(mx int) int {
+    if mx >= 6 && mx < 36 { << 0 }
+    if mx >= 36 && mx < 108 { << 1 }
+    if mx >= 108 && mx < 154 { << 2 }
+    if mx >= 154 && mx < 200 { << 3 }
+    if mx >= 200 && mx < 246 { << 4 }
+    if mx >= 246 && mx < 282 { << 5 }
+    if mx >= 282 && mx < 346 { << 6 }
+    if mx >= 346 && mx < 396 { << 7 }
+    << -1
+}
+
+fn r0_menu_x(menu_id int) int {
+    if menu_id >= 0 && menu_id < 7 { << MENU_XS[menu_id] }
+    << MENU_XS[7]
+}
+
+fn r0_menu_count(menu_id int) int {
+    if menu_id == 0 { << 6 }
+    << 5
+}
+
+fn r0_menu_label(menu_id int, idx int) string {
+    if menu_id == 0 {
+        if idx == 0 { << "About XUOS XNU 24.0" }
+        if idx == 1 { << "Launch XUOS Desktop (ELF64)" }
+        if idx == 2 { << "Launch XUOS Desktop (Mach-O)" }
+        if idx == 3 { << "Run 60/60 Diagnostics" }
+        if idx == 4 { << "Reset Ring 0 Window Layout" }
+        << "Shut Down XUOS..."
+    }
+    if menu_id == 1 {
+        if idx == 0 { << "Focus Ring 0 Console" }
+        if idx == 1 { << "Focus Activity Monitor" }
+        if idx == 2 { << "Focus XUOS HD Finder" }
+        if idx == 3 { << "Clear Console Buffer" }
+        << "Enter Ring 3 XUOS Studio"
+    }
+    if menu_id == 2 {
+        if idx == 0 { << "Read /etc/motd" }
+        if idx == 1 { << "List XuFS Inodes" }
+        if idx == 2 { << "Run /bin/darwin_xnu.elf" }
+        if idx == 3 { << "Run /bin/linux_app" }
+        << "Run /bin/macos_app"
+    }
+    if menu_id == 3 {
+        if idx == 0 { << "Clear Terminal Screen" }
+        if idx == 1 { << "Print Kernel Version" }
+        if idx == 2 { << "Print VM Statistics" }
+        if idx == 3 { << "Print IOKit Registry" }
+        << "Print launchd Daemons"
+    }
+    if menu_id == 4 {
+        if idx == 0 { << "Show All 3 Windows" }
+        if idx == 1 { << "Zoom / Restore Top Window" }
+        if idx == 2 { << "APFS CoW Snapshots" }
+        if idx == 3 { << "NVMe FAT32 Storage" }
+        << "HostShare 9P Mount"
+    }
+    if menu_id == 5 {
+        if idx == 0 { << "XUOS HD (Finder)" }
+        if idx == 1 { << "Ring 0 Console" }
+        if idx == 2 { << "Activity Monitor" }
+        if idx == 3 { << "VirtIO Network (en0)" }
+        << "SATA AHCI ext2"
+    }
+    if menu_id == 6 {
+        if idx == 0 { << "Tile Finder & Console" }
+        if idx == 1 { << "Cascade Default Layout" }
+        if idx == 2 { << "Minimize Top Window" }
+        if idx == 3 { << "Zoom Top Window" }
+        << "Bring All to Front"
+    }
+    if idx == 0 { << "Ring 0 Command Reference" }
+    if idx == 1 { << "Verify CodeSign & Seatbelt" }
+    if idx == 2 { << "Verify WKdm Compressor" }
+    if idx == 3 { << "Verify GCD 4-Band QoS" }
+    << "Run Full 60/60 Selftest"
+}
+
+fn r0_menu_shortcut(menu_id int, idx int) string {
+    if menu_id == 0 {
+        if idx == 1 { << "ui" }
+        if idx == 2 { << "uimac" }
+        if idx == 3 { << "60/60" }
+        << ""
+    }
+    if menu_id == 1 {
+        if idx == 3 { << "clear" }
+        if idx == 4 { << "ui" }
+        << ""
+    }
+    if menu_id == 2 {
+        if idx == 0 { << "cat" }
+        if idx == 1 { << "ls" }
+        if idx == 2 { << "xnu" }
+        if idx == 3 { << "elf" }
+        << "macho"
+    }
+    if menu_id == 3 {
+        if idx == 1 { << "sw_vers" }
+        if idx == 2 { << "vm_stat" }
+        if idx == 3 { << "ioreg" }
+        if idx == 4 { << "launchd" }
+        << ""
+    }
+    if menu_id == 7 && idx == 0 { << "help" }
+    << ""
+}
+
+fn r0_menu_active(menu_id int, idx int) bool {
+    tw := top_visible_win()
+    if menu_id == 1 {
+        if idx == 0 { << tw == 0 }
+        if idx == 1 { << tw == 1 }
+        if idx == 2 { << tw == 2 }
+    }
+    if menu_id == 5 {
+        if idx == 0 { << tw == 2 }
+        if idx == 1 { << tw == 0 }
+        if idx == 2 { << tw == 1 }
+    }
+    << false
+}
+
+fn r0_hit_dropdown_item(menu_id int, mx int, my int) int {
+    if menu_id < 0 || menu_id > 7 { << -1 }
+    dx := r0_menu_x(menu_id)
+    dy := TOPBAR_H + 4
+    dw := 316
+    cnt := r0_menu_count(menu_id)
+    dh := 10 + cnt * 24
+    if mx < dx + 4 || mx >= dx + dw - 4 || my < dy + 5 || my >= dy + dh - 5 {
+        << -1
+    }
+    idx := (my - (dy + 5)) / 24
+    if idx < 0 || idx >= cnt { << -1 }
+    << idx
+}
+
+fn render_r0_dropdown(menu_id int, mx int, my int) {
+    if menu_id < 0 || menu_id > 7 { << }
+    dx := r0_menu_x(menu_id)
+    dy := TOPBAR_H + 4
+    dw := 316
+    cnt := r0_menu_count(menu_id)
+    dh := 10 + cnt * 24
+
+    fb_blend_round_rect(dx + 6, dy + 8, dw, dh, 10, u32(COL_VOID), 150)
+    fb_blend_round_rect(dx, dy, dw, dh, 10, u32(COL_DARK_WIN), 242)
+    fb_draw_round_rect(dx, dy, dw, dh, 10, u32(COL_BRAND_GLOW))
+
+    $i := 0
+    while i < cnt {
+        iy := dy + 5 + i * 24
+        hov := mx >= dx + 5 && mx < dx + dw - 5 && my >= iy && my < iy + 22
+        if hov {
+            fb_fill_round_gradient_v(dx + 5, iy, dw - 10, 22, 5, u32(COL_BRAND_GLOW), u32(COL_BRAND_600))
+        }
+        if r0_menu_active(menu_id, i) {
+            fb_fill_circle(dx + 12, iy + 11, 3, u32(COL_BRAND_GLOW))
+        }
+        lbl := r0_menu_label(menu_id, i)
+        sc := r0_menu_shortcut(menu_id, i)
+        $fg := u32(COL_TEXT_LIGHT)
+        $sc_col := u32(COL_TEXT_MUTED)
+        if hov {
+            fg = u32(COL_WHITE)
+            sc_col = u32(0xFFE4E6)
+        }
+        fb_draw_str_ref(dx + 22, iy + 7, &lbl, fg)
+        if sc.len > 0 {
+            sx := dx + dw - 12 - sc.len * 8
+            fb_draw_str_ref(sx, iy + 7, &sc, sc_col)
+        }
+        i += 1
+    }
+}
+
+fn draw_traffic_lights(wx int, wy int, active bool, mx int, my int) {
+    hover_tl := mx >= wx + 10 && mx <= wx + 66 && my >= wy + 7 && my <= wy + 23
+    if active || hover_tl {
+        fb_fill_circle(wx + 20, wy + 15, 6, u32(COL_TL_CLOSE))
+        fb_fill_circle(wx + 40, wy + 15, 6, u32(COL_TL_MIN))
+        fb_fill_circle(wx + 60, wy + 15, 6, u32(COL_TL_ZOOM))
+        if hover_tl {
+            fb_fill_rect(wx + 18, wy + 15, 5, 1, u32(0x450A0A))
+            fb_fill_rect(wx + 20, wy + 13, 1, 5, u32(0x450A0A))
+            fb_fill_rect(wx + 37, wy + 15, 7, 1, u32(0x78350F))
+            fb_fill_rect(wx + 57, wy + 15, 7, 1, u32(0x064E3B))
+            fb_fill_rect(wx + 60, wy + 12, 1, 7, u32(0x064E3B))
+        }
+    } else {
+        fb_fill_circle(wx + 20, wy + 15, 6, u32(COL_TL_INACT))
+        fb_fill_circle(wx + 40, wy + 15, 6, u32(COL_TL_INACT))
+        fb_fill_circle(wx + 60, wy + 15, 6, u32(COL_TL_INACT))
+    }
+}
+
+fn draw_dark_window_frame(wid int, title string, active bool, mx int, my int) {
     unsafe {
         st := gui_state()
         wx := (*st).wins[wid].x
@@ -292,32 +797,169 @@ fn draw_window_frame(wid int, title string, active bool) {
         ww := (*st).wins[wid].w
         wh := (*st).wins[wid].h
 
-        // Subtle drop shadow
-        fb_fill_rect(wx + 4, wy + 4, ww, wh, u32(0x070B14))
-        // Window body
-        fb_fill_rect(wx, wy, ww, wh, u32(COL_WIN_BG))
-        // Title bar
-        $hdr_col := u32(COL_WIN_HDR)
-        $brd_col := u32(COL_BORDER)
+        fb_blend_round_rect(wx + 8, wy + 12, ww, wh, 12, u32(COL_VOID), 130)
+        fb_blend_round_rect(wx + 4, wy + 6, ww, wh, 12, u32(COL_VOID), 95)
+
+        fb_blend_round_rect(wx, wy, ww, wh, 12, u32(COL_DARK_WIN), 238)
+        fb_fill_round_rect(wx + 1, wy + 1, ww - 2, TITLE_H, 11, u32(COL_DARK_HDR))
+        fb_fill_rect(wx + 1, wy + TITLE_H - 8, ww - 2, 8, u32(COL_DARK_HDR))
+        fb_fill_rect(wx + 1, wy + TITLE_H, ww - 2, 1, u32(COL_DARK_BRD))
+
+        $brd := u32(COL_DARK_BRD)
         if active {
-            hdr_col = u32(COL_WIN_ACT)
-            brd_col = u32(COL_BORDER_HI)
+            brd = u32(COL_DARK_BRD_HI)
         }
-        fb_fill_rect(wx + 1, wy + 1, ww - 2, TITLE_H, hdr_col)
-        fb_fill_rect(wx + 1, wy + TITLE_H, ww - 2, 1, brd_col)
-        fb_draw_rect(wx, wy, ww, wh, brd_col)
+        fb_draw_round_rect(wx, wy, ww, wh, 12, brd)
+        draw_traffic_lights(wx, wy, active, mx, my)
 
-        // Window traffic-light dots
-        fb_fill_rect(wx + 10, wy + 9, 8, 8, u32(COL_RED))
-        fb_fill_rect(wx + 22, wy + 9, 8, 8, u32(COL_AMBER))
-        fb_fill_rect(wx + 34, wy + 9, 8, 8, u32(COL_GREEN))
-
-        fb_draw_str_ref(wx + 52, wy + 10, &title, u32(COL_TEXT))
+        $tx := wx + (ww - title.len * 8) / 2
+        if tx < wx + 78 { tx = wx + 78 }
+        fb_draw_str_ref(tx, wy + 11, &title, u32(COL_TEXT_LIGHT))
     }
 }
 
-fn render_terminal_win(wid int, active bool) {
-    draw_window_frame(wid, "Xu Terminal (UART + PS/2 Keyboard)", active)
+fn render_finder_win(wid int, active bool, mx int, my int) {
+    unsafe {
+        st := gui_state()
+        wx := (*st).wins[wid].x
+        wy := (*st).wins[wid].y
+        ww := (*st).wins[wid].w
+        wh := (*st).wins[wid].h
+        side_w := 148
+
+        fb_blend_round_rect(wx + 8, wy + 12, ww, wh, 12, u32(COL_VOID), 135)
+        fb_blend_round_rect(wx + 4, wy + 6, ww, wh, 12, u32(COL_VOID), 95)
+
+        fb_fill_round_rect(wx, wy, ww, wh, 12, u32(COL_FINDER_BG))
+        fb_blend_round_rect(wx, wy, side_w + 10, wh, 12, u32(COL_FINDER_SIDE), 220)
+        fb_fill_rect(wx + side_w, wy + 1, ww - side_w - 1, wh - 2, u32(COL_FINDER_BG))
+
+        fb_fill_round_rect(wx + side_w, wy + 1, ww - side_w - 1, 38, 11, u32(COL_FINDER_HDR))
+        fb_fill_rect(wx + side_w, wy + 28, ww - side_w - 1, 11, u32(COL_FINDER_HDR))
+        fb_fill_rect(wx + side_w, wy + 39, ww - side_w - 1, 1, u32(COL_FINDER_LINE))
+        fb_fill_rect(wx + side_w, wy + 1, 1, wh - 2, u32(COL_FINDER_LINE))
+
+        fb_fill_round_rect(wx + side_w + 12, wy + 9, 22, 20, 5, u32(0x232030))
+        fb_draw_round_rect(wx + side_w + 12, wy + 9, 22, 20, 5, u32(COL_FINDER_LINE))
+        fb_draw_str(wx + side_w + 19, wy + 15, "<", u32(COL_TEXT_MUTED))
+        fb_fill_round_rect(wx + side_w + 38, wy + 9, 22, 20, 5, u32(0x232030))
+        fb_draw_round_rect(wx + side_w + 38, wy + 9, 22, 20, 5, u32(COL_FINDER_LINE))
+        fb_draw_str(wx + side_w + 45, wy + 15, ">", u32(COL_TEXT_MUTED))
+
+        fb_draw_str_bold(wx + side_w + 72, wy + 15, "XUOS HD", u32(COL_TEXT_LIGHT))
+
+        sb_x := wx + ww - 142
+        fb_fill_round_rect(sb_x, wy + 9, 128, 20, 6, u32(0x232030))
+        fb_draw_round_rect(sb_x, wy + 9, 128, 20, 6, u32(COL_FINDER_LINE))
+        fb_draw_str(sb_x + 10, wy + 15, "Search XUFS", u32(COL_TEXT_MUTED))
+
+        draw_traffic_lights(wx, wy + 4, active, mx, my)
+
+        sx := wx + 14
+        fb_draw_str(sx, wy + 44, "Favorites", u32(COL_TEXT_MUTED))
+        fb_blend_round_rect(wx + 8, wy + 58, side_w - 16, 22, 6, u32(COL_BRAND_500), 85)
+        fb_fill_circle(sx + 5, wy + 69, 4, u32(COL_BRAND_GLOW))
+        fb_draw_str_bold(sx + 16, wy + 65, "XUOS HD", u32(COL_WHITE))
+
+        fb_fill_circle(sx + 5, wy + 93, 4, u32(COL_AMBER))
+        fb_draw_str(sx + 16, wy + 89, "Applications", u32(COL_TEXT_LIGHT))
+        fb_fill_circle(sx + 5, wy + 115, 4, u32(COL_INDIGO))
+        fb_draw_str(sx + 16, wy + 111, "System XNU", u32(COL_TEXT_LIGHT))
+        fb_fill_circle(sx + 5, wy + 137, 4, u32(COL_GREEN))
+        fb_draw_str(sx + 16, wy + 133, "HostShare 9P", u32(COL_TEXT_LIGHT))
+
+        fb_draw_str(sx, wy + 166, "Storage Volumes", u32(COL_TEXT_MUTED))
+        fb_fill_circle(sx + 5, wy + 188, 4, u32(COL_BRAND_GLOW))
+        fb_draw_str(sx + 16, wy + 184, "APFS CoW", u32(COL_TEXT_LIGHT))
+        fb_fill_circle(sx + 5, wy + 210, 4, u32(COL_AMBER))
+        fb_draw_str(sx + 16, wy + 206, "NVMe FAT32", u32(COL_TEXT_LIGHT))
+        fb_fill_circle(sx + 5, wy + 232, 4, u32(COL_GREEN))
+        fb_draw_str(sx + 16, wy + 228, "SATA ext2", u32(COL_TEXT_LIGHT))
+
+        cx0 := wx + side_w + 14
+        rw := ww - side_w - 24
+        fb_draw_str(cx0 + 20, wy + 46, "Name", u32(COL_TEXT_MUTED))
+        fb_draw_str(cx0 + 214, wy + 46, "Size", u32(COL_TEXT_MUTED))
+        fb_draw_str(cx0 + 286, wy + 46, "Kind (Click to Launch)", u32(COL_TEXT_MUTED))
+        fb_fill_rect(wx + side_w + 1, wy + 58, ww - side_w - 2, 1, u32(COL_FINDER_LINE))
+
+        $sz := u32(0)
+        $secs := u32(0)
+        $fl := u32(0)
+        $row := 0
+        $i := 0
+        nbuf := ($&xufs_name_buf[0]) as *raw u8
+        while i < 24 && row < 11 {
+            ry := wy + 64 + row * 23
+            if ry + 22 > wy + wh - 22 { <- }
+            if fs_inode_summary(i, (&sz) as *raw u32, (&secs) as *raw u32, (&fl) as *raw u32, nbuf, 40) {
+                sel := row == (*st).selected_file
+                if sel {
+                    fb_fill_round_gradient_v(cx0 - 4, ry - 2, rw, 20, 5, u32(COL_BRAND_GLOW), u32(COL_BRAND_600))
+                } else if (row & 1) == 1 {
+                    fb_fill_round_rect(cx0 - 4, ry - 2, rw, 20, 4, u32(COL_FINDER_ROW))
+                }
+
+                $nlen := 0
+                while nlen < 39 && xufs_name_buf[nlen] != u8(0) { nlen += 1 }
+
+                $ic_col := u32(COL_CYAN)
+                if xufs_name_eq(nbuf, nlen, "/bin/darwin_xnu.elf") { ic_col = u32(COL_INDIGO) }
+                else if xufs_name_eq(nbuf, nlen, "/bin/desktop_macos") || xufs_name_eq(nbuf, nlen, "/bin/desktop_linux") { ic_col = u32(COL_BRAND_GLOW) }
+                else if xufs_name_eq(nbuf, nlen, "/etc/motd") { ic_col = u32(COL_GREEN) }
+                else if xufs_name_eq(nbuf, nlen, "/etc/font.ttf") { ic_col = u32(COL_AMBER) }
+                fb_fill_round_rect(cx0 + 2, ry + 1, 12, 13, 3, ic_col)
+
+                $txt_c := u32(COL_TEXT_LIGHT)
+                $sub_c := u32(COL_TEXT_MUTED)
+                $act_c := u32(COL_CYAN)
+                if sel {
+                    txt_c = u32(COL_WHITE)
+                    sub_c = u32(0xFFE4E6)
+                    act_c = u32(COL_WHITE)
+                }
+
+                fb_draw_buf(cx0 + 20, ry + 4, nbuf, nlen, txt_c)
+                fb_draw_dec(cx0 + 214, ry + 4, int(sz), sub_c)
+
+                if xufs_name_eq(nbuf, nlen, "/bin/darwin_xnu.elf") {
+                    fb_draw_str(cx0 + 286, ry + 4, "XU Darwin XNU Bundle", act_c)
+                } else if xufs_name_eq(nbuf, nlen, "/bin/desktop_macos") {
+                    fb_draw_str(cx0 + 286, ry + 4, "XUUI Mach-O Desktop", act_c)
+                } else if xufs_name_eq(nbuf, nlen, "/bin/desktop_linux") {
+                    fb_draw_str(cx0 + 286, ry + 4, "XUUI ELF64 Desktop", act_c)
+                } else if xufs_name_eq(nbuf, nlen, "/bin/macos_app") {
+                    fb_draw_str(cx0 + 286, ry + 4, "XU Mach-O CLI Binary", act_c)
+                } else if xufs_name_eq(nbuf, nlen, "/bin/linux_app") {
+                    fb_draw_str(cx0 + 286, ry + 4, "XU ELF64 CLI Binary", act_c)
+                } else if xufs_name_eq(nbuf, nlen, "/bin/vfs_ipc.elf") {
+                    fb_draw_str(cx0 + 286, ry + 4, "POSIX Pipe Utility", act_c)
+                } else if xufs_name_eq(nbuf, nlen, "/bin/hello.elf") {
+                    fb_draw_str(cx0 + 286, ry + 4, "XU Native Executable", act_c)
+                } else if xufs_name_eq(nbuf, nlen, "/bin/fault.elf") {
+                    fb_draw_str(cx0 + 286, ry + 4, "#PF Guard Probe", sub_c)
+                } else if xufs_name_eq(nbuf, nlen, "/etc/font.ttf") {
+                    fb_draw_str(cx0 + 286, ry + 4, "TrueType Font", sub_c)
+                } else {
+                    fb_draw_str(cx0 + 286, ry + 4, "Plain Text Document", act_c)
+                }
+                row += 1
+            }
+            i += 1
+        }
+
+        fb_fill_rect(wx + side_w + 1, wy + wh - 22, ww - side_w - 2, 1, u32(COL_FINDER_LINE))
+        fb_draw_str(cx0, wy + wh - 15, "XUOS HD (APFS + XuFS)  |  CoW Snapshots: ", u32(COL_TEXT_MUTED))
+        fb_draw_dec(cx0 + 336, wy + wh - 15, int(apfs_snapshot_count()), u32(COL_GREEN))
+
+        $fbrd := u32(COL_DARK_BRD)
+        if active { fbrd = u32(COL_BRAND_GLOW) }
+        fb_draw_round_rect(wx, wy, ww, wh, 12, fbrd)
+    }
+}
+
+fn render_terminal_win(wid int, active bool, mx int, my int) {
+    draw_dark_window_frame(wid, "dmy@XUOS - Ring 0 Console - 66x24", active, mx, my)
     unsafe {
         st := gui_state()
         wx := (*st).wins[wid].x
@@ -326,109 +968,105 @@ fn render_terminal_win(wid int, active bool) {
         wh := (*st).wins[wid].h
 
         tx := wx + 14
-        ty := wy + TITLE_H + 10
-        $r := 0
-        while r < TERM_ROWS {
-            row_y := ty + r * 17
-            if row_y + 10 < wy + wh - 24 {
-                fg := tag_to_color(term_row_tag[r])
-                $col := 0
-                while col < TERM_COLS {
-                    ch := term_chars[r * TERM_COLS + col]
-                    if ch != u8(32) && ch != u8(0) {
-                        fb_draw_char(tx + col * 8, row_y, ch, fg, u32(0), true)
-                    }
-                    col += 1
-                }
-            }
-            r += 1
+        ty := wy + TITLE_H + 8
+        max_vis_rows := (wh - TITLE_H - 32) / 16
+        $start_r := 0
+        if (*st).term_row >= max_vis_rows {
+            start_r = (*st).term_row - max_vis_rows + 1
         }
 
-        // Cursor block
-        cr := (*st).term_row
+        $vr := 0
+        while vr < max_vis_rows && (start_r + vr) < TERM_ROWS {
+            r := start_r + vr
+            row_y := ty + vr * 16
+            fg := tag_to_color(term_row_tag[r])
+            $col := 0
+            while col < TERM_COLS {
+                ch := term_chars[r * TERM_COLS + col]
+                if ch != u8(32) && ch != u8(0) {
+                    fb_draw_char(tx + col * 8, row_y, ch, fg, u32(0), true)
+                }
+                col += 1
+            }
+            vr += 1
+        }
+
+        cr := (*st).term_row - start_r
         $cc := (*st).term_col
         if cc >= TERM_COLS { cc = TERM_COLS - 1 }
-        cx := tx + cc * 8
-        cy := ty + cr * 17
-        if cy + 10 < wy + wh - 24 {
-            fb_fill_rect(cx, cy, 7, 10, u32(COL_INDIGO))
+        if cr >= 0 && cr < max_vis_rows {
+            fb_fill_rect(tx + cc * 8, ty + cr * 16, 7, 11, u32(COL_BRAND_GLOW))
         }
 
-        fb_fill_rect(wx + 1, wy + wh - 22, ww - 2, 1, u32(COL_BORDER))
-        fb_draw_str(wx + 12, wy + wh - 15, "Tip: Click window & type commands (help, selftest, elftest, pftest)", u32(COL_MUTED))
+        fb_fill_rect(wx + 10, wy + wh - 21, ww - 20, 1, u32(COL_DARK_BRD))
+        fb_draw_str(wx + 14, wy + wh - 14, "Try: ui | uimac | sw_vers | vm_stat | launchctl | selftest", u32(COL_TEXT_MUTED))
     }
 }
 
 fn draw_progress_bar(x int, y int, w int, h int, used int, total int, fill_col u32) {
-    fb_fill_rect(x, y, w, h, u32(COL_BAR_BG))
-    fb_draw_rect(x, y, w, h, u32(COL_BORDER))
+    fb_fill_round_rect(x, y, w, h, 4, u32(COL_CANVAS))
+    fb_draw_round_rect(x, y, w, h, 4, u32(COL_DARK_BRD))
     if total > 0 && used > 0 {
         $fw := (used * (w - 2)) / total
-        if fw < 2 { fw = 2 }
+        if fw < 4 { fw = 4 }
         if fw > w - 2 { fw = w - 2 }
-        fb_fill_rect(x + 1, y + 1, fw, h - 2, fill_col)
+        fb_fill_round_rect(x + 1, y + 1, fw, h - 2, 3, fill_col)
     }
 }
 
-fn render_sysmon_win(wid int, active bool) {
-    draw_window_frame(wid, "System Monitor (PMM / VMM / Heap / Sched)", active)
+fn render_sysmon_win(wid int, active bool, mx int, my int) {
+    draw_dark_window_frame(wid, "Activity Monitor - XUOS XNU 24.0", active, mx, my)
     unsafe {
         st := gui_state()
         wx := (*st).wins[wid].x
         wy := (*st).wins[wid].y
+        ww := (*st).wins[wid].w
         ps := pmm_state()
         vs := vmm_state()
         hs := heap_state()
-        ss := sched_state()
-        ds := demo_state()
 
         px := wx + 14
-        $cy := wy + TITLE_H + 12
+        bar_w := ww - 28
+        $cy := wy + TITLE_H + 10
 
-        // PMM usage
         used_k := (*ps).used_frames * 4
-        fb_draw_str(px, cy, "PMM Physical RAM:", u32(COL_MUTED))
-        fb_draw_dec(px + 152, cy, used_k / 1024, u32(COL_TEXT))
-        fb_draw_str(px + 184, cy, "/128 MiB", u32(COL_MUTED))
-        draw_progress_bar(px, cy + 13, 336, 12, (*ps).used_frames, (*ps).total_frames, u32(COL_CYAN))
-        cy += 34
+        fb_draw_str(px, cy, "Memory Pressure:", u32(COL_TEXT_MUTED))
+        fb_draw_dec(px + 136, cy, used_k / 1024, u32(COL_TEXT_LIGHT))
+        fb_draw_str(px + 164, cy, "/ 128 MiB", u32(COL_TEXT_MUTED))
+        fb_draw_str(px + 264, cy, "CoW Splits:", u32(COL_TEXT_MUTED))
+        fb_draw_dec(px + 360, cy, int((*vs).cow_faults), u32(COL_GREEN))
+        draw_progress_bar(px, cy + 12, bar_w, 10, (*ps).used_frames, (*ps).total_frames, u32(COL_BRAND_GLOW))
+        cy += 29
 
-        // Heap usage
-        fb_draw_str(px, cy, "Kernel Heap (1 MiB):", u32(COL_MUTED))
-        fb_draw_dec(px + 176, cy, int((*hs).bytes_used), u32(COL_TEXT))
-        fb_draw_str(px + 232, cy, "bytes", u32(COL_MUTED))
-        draw_progress_bar(px, cy + 13, 336, 12, int((*hs).bytes_used), int((*hs).size), u32(COL_GREEN))
-        cy += 36
+        fb_draw_str(px, cy, "Wired Heap:", u32(COL_TEXT_MUTED))
+        fb_draw_dec(px + 96, cy, int((*hs).bytes_used), u32(COL_TEXT_LIGHT))
+        fb_draw_str(px + 148, cy, "B", u32(COL_TEXT_MUTED))
+        fb_draw_str(px + 264, cy, "Demand #PF:", u32(COL_TEXT_MUTED))
+        fb_draw_dec(px + 360, cy, int((*vs).demand_faults), u32(COL_CYAN))
+        draw_progress_bar(px, cy + 12, bar_w, 10, int((*hs).bytes_used) + 8192, int((*hs).size), u32(COL_AMBER))
+        cy += 29
 
-        // VMM & CPU info
-        fb_draw_str(px, cy, "CR3:", u32(COL_MUTED))
-        fb_draw_hex(px + 40, cy, (*vs).kernel_pml4, u32(COL_INDIGO))
-        fb_draw_str(px + 168, cy, "NXE:", u32(COL_MUTED))
-        if (*vs).nx_enabled != 0 {
-            fb_draw_str(px + 208, cy, "ON", u32(COL_GREEN))
-        } else {
-            fb_draw_str(px + 208, cy, "OFF", u32(COL_RED))
-        }
-        fb_draw_str(px + 244, cy, "PF:", u32(COL_MUTED))
-        fb_draw_dec(px + 276, cy, int((*vs).demand_faults), u32(COL_CYAN))
+        fb_draw_str(px, cy, "TSC:", u32(COL_TEXT_MUTED))
+        fb_draw_dec(px + 36, cy, int(commpage_tsc_khz() / u64(1000)), u32(COL_GOLD))
+        fb_draw_str(px + 76, cy, "MHz", u32(COL_TEXT_MUTED))
+        fb_draw_str(px + 120, cy, "GCD:", u32(COL_TEXT_MUTED))
+        fb_draw_dec(px + 156, cy, int(gcd_total_completed()), u32(COL_GREEN))
+        fb_draw_str(px + 208, cy, "kqueue:", u32(COL_TEXT_MUTED))
+        fb_draw_dec(px + 268, cy, int(kqueue_total_events()), u32(COL_CYAN))
+        fb_draw_str(px + 312, cy, "IOKit:", u32(COL_TEXT_MUTED))
+        fb_draw_dec(px + 364, cy, iokit_matched_count(), u32(COL_INDIGO))
         cy += 18
 
-        fb_draw_str(px, cy, "Switches:", u32(COL_MUTED))
-        fb_draw_dec(px + 80, cy, int((*ss).total_switches), u32(COL_TEXT))
-        fb_draw_str(px + 150, cy, "Shared:", u32(COL_MUTED))
-        fb_draw_dec(px + 214, cy, int((*ds).shared_counter), u32(COL_AMBER))
-        cy += 22
-
-        fb_fill_rect(wx + 10, cy - 4, 346, 1, u32(COL_BORDER))
-        fb_draw_str(px, cy + 4, "TID  STATE    TICKS    NAME", u32(COL_INDIGO))
-        cy += 18
+        fb_fill_rect(wx + 10, cy - 3, ww - 20, 1, u32(COL_DARK_BRD))
+        fb_draw_str(px, cy + 3, "PID  STATE     TICKS   SWITCHES  PROCESS", u32(COL_AMBER))
+        cy += 17
 
         $i := 0
         $shown := 0
-        while i < 16 && shown < 7 {
+        while i < 16 && shown < 6 {
             t := tcb_at(i)
             if (*t).state != 0 {
-                fb_draw_dec(px, cy, (*t).tid, u32(COL_TEXT))
+                fb_draw_dec(px, cy, (*t).tid, u32(COL_TEXT_LIGHT))
                 if (*t).state == 2 {
                     fb_draw_str(px + 40, cy, "RUNNING", u32(COL_GREEN))
                 } else if (*t).state == 1 {
@@ -438,8 +1076,9 @@ fn render_sysmon_win(wid int, active bool) {
                 } else {
                     fb_draw_str(px + 40, cy, "DEAD   ", u32(COL_RED))
                 }
-                fb_draw_dec(px + 112, cy, int((*t).ticks), u32(COL_MUTED))
-                fb_draw_buf(px + 184, cy, tcb_name_ptr(i), (*t).name_len, u32(COL_TEXT))
+                fb_draw_dec(px + 112, cy, int((*t).ticks), u32(COL_TEXT_MUTED))
+                fb_draw_dec(px + 184, cy, int((*t).switches), u32(COL_TEXT_MUTED))
+                fb_draw_buf(px + 264, cy, tcb_name_ptr(i), (*t).name_len, u32(COL_TEXT_LIGHT))
                 cy += 16
                 shown += 1
             }
@@ -460,88 +1099,175 @@ fn xufs_name_eq(buf *raw u8, nlen int, s string) bool {
     << true
 }
 
-fn render_xufs_win(wid int, active bool) {
-    draw_window_frame(wid, "XuFS Explorer (VirtIO-Blk PCI)", active)
+fn render_desktop_icons(mx int, my int) {
+    $sel_mask := 0
     unsafe {
         st := gui_state()
-        wx := (*st).wins[wid].x
-        wy := (*st).wins[wid].y
-        ww := (*st).wins[wid].w
-        px := wx + 14
-        fb_draw_str(px, wy + TITLE_H + 10, "Click a file row to inspect or launch:", u32(COL_MUTED))
-        fb_draw_str(px, wy + TITLE_H + 26, "NAME                      SIZE      ACTION", u32(COL_INDIGO))
-
-        $sz := u32(0)
-        $secs := u32(0)
-        $fl := u32(0)
-        $row := 0
-        $i := 0
-        nbuf := ($&xufs_name_buf[0]) as *raw u8
-        while i < 24 && row < 9 {
-            if fs_inode_summary(i, (&sz) as *raw u32, (&secs) as *raw u32, (&fl) as *raw u32, nbuf, 40) {
-                ry := wy + TITLE_H + 46 + row * 24
-                if row == (*st).selected_file {
-                    fb_fill_rect(wx + 8, ry - 4, ww - 16, 20, u32(0x1E293B))
-                    fb_draw_rect(wx + 8, ry - 4, ww - 16, 20, u32(COL_BORDER_HI))
-                }
-                $nlen := 0
-                while nlen < 39 && xufs_name_buf[nlen] != u8(0) {
-                    nlen += 1
-                }
-                fb_draw_buf(px, ry + 2, nbuf, nlen, u32(COL_TEXT))
-                fb_draw_dec(px + 216, ry + 2, int(sz), u32(COL_MUTED))
-                if xufs_name_eq(nbuf, nlen, "/bin/desktop_linux") || xufs_name_eq(nbuf, nlen, "/bin/desktop_macos") {
-                    fb_draw_str(px + 308, ry + 2, "[Launch UI]", u32(COL_GREEN))
-                } else if xufs_name_eq(nbuf, nlen, "/bin/linux_app") {
-                    fb_draw_str(px + 308, ry + 2, "Linux ELF64 [Run]", u32(COL_CYAN))
-                } else if xufs_name_eq(nbuf, nlen, "/bin/macos_app") {
-                    fb_draw_str(px + 308, ry + 2, "macOS Mach-O [Run]", u32(COL_CYAN))
-                } else if xufs_name_eq(nbuf, nlen, "/bin/hello.elf") {
-                    fb_draw_str(px + 308, ry + 2, "ELF64 [Run]", u32(COL_CYAN))
-                } else if xufs_name_eq(nbuf, nlen, "/bin/fault.elf") {
-                    fb_draw_str(px + 308, ry + 2, "ELF64 [#PF Test]", u32(COL_AMBER))
-                } else if xufs_name_eq(nbuf, nlen, "/etc/font.ttf") {
-                    fb_draw_str(px + 308, ry + 2, "TrueType Font", u32(COL_MUTED))
-                } else if fl == u32(2) {
-                    fb_draw_str(px + 308, ry + 2, "BIN [Inspect]", u32(COL_CYAN))
-                } else {
-                    fb_draw_str(px + 308, ry + 2, "TEXT [View]", u32(COL_GREEN))
-                }
-                row += 1
-            }
-            i += 1
+        sel_mask = (*st).desk_sel_mask
+    }
+    $idx := 0
+    while idx < 3 {
+        ix := 1184
+        iy := 52 + idx * 96
+        sel := (sel_mask & (1 << idx)) != 0
+        hov := mx >= ix - 10 && mx < ix + 78 && my >= iy - 4 && my < iy + 78
+        if sel {
+            fb_blend_round_rect(ix + 3, iy - 3, 58, 50, 8, u32(COL_BRAND_GLOW), 68)
+            fb_draw_round_rect(ix + 3, iy - 3, 58, 50, 8, u32(COL_BRAND_GLOW))
+        } else if hov {
+            fb_blend_round_rect(ix - 8, iy - 4, 84, 78, 8, u32(COL_BRAND_GLOW), 50)
         }
-        fb_draw_str(px, wy + (*st).wins[wid].h - 18, "Superblock: XUFS0010 (32768 sectors / 16 MiB)", u32(COL_MUTED))
+        fb_blend_round_rect(ix + 10, iy + 6, 48, 42, 8, u32(COL_VOID), 115)
+        if idx == 0 {
+            fb_fill_round_gradient_v(ix + 8, iy + 2, 48, 42, 8, u32(0x231F2E), u32(0x0E0D15))
+            fb_draw_round_rect(ix + 8, iy + 2, 48, 42, 8, u32(COL_BRAND_GLOW))
+            draw_xu_oracle_totem(ix + 22, iy + 7, 20, 26, false)
+            fb_fill_rect(ix + 14, iy + 34, 36, 5, u32(0x1E1B2B))
+            fb_fill_circle(ix + 44, iy + 36, 2, u32(COL_BRAND_GLOW))
+            if sel {
+                fb_fill_round_gradient_v(ix, iy + 50, 64, 14, 4, u32(COL_BRAND_GLOW), u32(COL_BRAND_600))
+            }
+            fb_draw_str_bold(ix + 4, iy + 52, "XUOS HD", u32(COL_WHITE))
+        } else if idx == 1 {
+            fb_fill_round_gradient_v(ix + 8, iy + 2, 48, 42, 8, u32(0xF8FAFC), u32(0x94A3B8))
+            fb_draw_round_rect(ix + 8, iy + 2, 48, 42, 8, u32(0xE2E8F0))
+            fb_fill_rect(ix + 14, iy + 34, 36, 5, u32(0x334155))
+            fb_fill_circle(ix + 44, iy + 36, 2, u32(COL_GREEN))
+            fb_fill_round_rect(ix + 22, iy + 11, 20, 14, 3, u32(COL_AMBER))
+            if sel {
+                fb_fill_round_gradient_v(ix - 8, iy + 50, 96, 14, 4, u32(COL_BRAND_GLOW), u32(COL_BRAND_600))
+            }
+            fb_draw_str(ix - 4, iy + 52, "XuFS VirtIO", u32(COL_WHITE))
+        } else {
+            fb_fill_round_gradient_v(ix + 8, iy + 2, 48, 42, 8, u32(0xF8FAFC), u32(0x94A3B8))
+            fb_draw_round_rect(ix + 8, iy + 2, 48, 42, 8, u32(0xE2E8F0))
+            fb_fill_rect(ix + 14, iy + 34, 36, 5, u32(0x334155))
+            fb_fill_circle(ix + 44, iy + 36, 2, u32(COL_CYAN))
+            fb_fill_round_rect(ix + 22, iy + 11, 20, 14, 3, u32(COL_GREEN))
+            if sel {
+                fb_fill_round_gradient_v(ix - 16, iy + 50, 104, 14, 4, u32(COL_BRAND_GLOW), u32(COL_BRAND_600))
+            }
+            fb_draw_str(ix - 12, iy + 52, "HostShare 9P", u32(COL_WHITE))
+        }
+        idx += 1
     }
 }
 
-fn dock_btn_label(idx int) string {
-    if idx == 0 { << "Selftest" }
-    if idx == 1 { << "UI Linux" }
-    if idx == 2 { << "UI macOS" }
-    if idx == 3 { << "Linux App" }
-    if idx == 4 { << "macOS App" }
-    if idx == 5 { << "ELF Ring3" }
-    if idx == 6 { << "#PF Test" }
-    << "Clear"
+fn render_r0_marquee() {
+    $act := 0
+    $x0 := 0
+    $x1 := 0
+    $y0 := 0
+    $y1 := 0
+    unsafe {
+        st := gui_state()
+        act = (*st).marquee_active
+        x0 = (*st).marquee_ox
+        x1 = (*st).marquee_cx
+        y0 = (*st).marquee_oy
+        y1 = (*st).marquee_cy
+    }
+    if act == 0 { << }
+    if x0 > x1 {
+        t := x0
+        x0 = x1
+        x1 = t
+    }
+    if y0 > y1 {
+        t := y0
+        y0 = y1
+        y1 = t
+    }
+    if x0 < 0 { x0 = 0 }
+    if x1 >= FB_WIDTH { x1 = FB_WIDTH - 1 }
+    if y0 < TOPBAR_H { y0 = TOPBAR_H }
+    if y1 >= DOCK_Y { y1 = DOCK_Y - 1 }
+    w := x1 - x0 + 1
+    h := y1 - y0 + 1
+    if w < 3 && h < 3 { << }
+    if w > 2 && h > 2 {
+        fb_blend_rect(x0 + 1, y0 + 1, w - 2, h - 2, u32(COL_BRAND_500), 46)
+    }
+    fb_fill_rect(x0, y0, w, 1, u32(COL_BRAND_GLOW))
+    fb_fill_rect(x0, y1, w, 1, u32(COL_BRAND_GLOW))
+    fb_fill_rect(x0, y0, 1, h, u32(COL_BRAND_GLOW))
+    fb_fill_rect(x1, y0, 1, h, u32(COL_BRAND_GLOW))
 }
 
-fn draw_cursor(mx int, my int) {
-    unsafe {
-        $r := 0
-        while r < 16 {
-            $c := 0
-            while c < 12 {
-                px := cursor_bmp[r * 12 + c]
-                if px == u8(1) {
-                    fb_put_pixel(mx + c, my + r, u32(0x020617))
-                } else if px == u8(2) {
-                    fb_put_pixel(mx + c, my + r, u32(0xFFFFFF))
-                }
-                c += 1
-            }
-            r += 1
-        }
+fn dock_btn_x(dock_x int, idx int) int {
+    if idx == 8 {
+        << dock_x + 18 + idx * 58 + 16
+    }
+    << dock_x + 18 + idx * 58
+}
+
+fn dock_btn_label(idx int) string {
+    if idx >= 0 && idx < 8 { << DOCK_LABELS[idx] }
+    << DOCK_LABELS[8]
+}
+
+fn draw_dock_squircle_icon(idx int, bx int, by int) {
+    fb_blend_round_rect(bx + 2, by + 4, 46, 46, 11, u32(COL_VOID), 125)
+
+    if idx == 0 {
+        fb_fill_round_gradient_v(bx, by, 46, 46, 11, u32(0x38BDF8), u32(0x0284C7))
+        fb_fill_round_rect(bx + 22, by + 2, 22, 42, 9, u32(0xF1F5F9))
+        fb_fill_rect(bx + 22, by + 2, 10, 42, u32(0xF1F5F9))
+        fb_fill_rect(bx + 13, by + 14, 3, 6, u32(0x0F172A))
+        fb_fill_rect(bx + 30, by + 14, 3, 6, u32(0x0F172A))
+        fb_fill_rect(bx + 21, by + 10, 2, 16, u32(0x1E3A8A))
+        fb_fill_rect(bx + 21, by + 25, 5, 2, u32(0x1E3A8A))
+        fb_fill_rect(bx + 13, by + 33, 20, 2, u32(0x0F172A))
+        fb_draw_round_rect(bx, by, 46, 46, 11, u32(0x93C5FD))
+    } else if idx == 1 {
+        fb_fill_round_gradient_v(bx, by, 46, 46, 11, u32(0x232030), u32(0x09080E))
+        fb_draw_str_bold(bx + 9, by + 14, ">_", u32(COL_BRAND_GLOW))
+        fb_fill_rect(bx + 9, by + 29, 22, 2, u32(COL_GREEN))
+        fb_draw_round_rect(bx, by, 46, 46, 11, u32(COL_DARK_BRD))
+    } else if idx == 2 {
+        fb_fill_round_gradient_v(bx, by, 46, 46, 11, u32(0x1E293B), u32(0x090D16))
+        fb_fill_rect(bx + 6, by + 25, 9, 2, u32(COL_GREEN))
+        fb_fill_rect(bx + 15, by + 15, 2, 12, u32(0x34D399))
+        fb_fill_rect(bx + 17, by + 12, 3, 22, u32(COL_CYAN))
+        fb_fill_rect(bx + 20, by + 22, 3, 12, u32(0x34D399))
+        fb_fill_rect(bx + 23, by + 18, 4, 8, u32(COL_GREEN))
+        fb_fill_rect(bx + 27, by + 25, 13, 2, u32(COL_GREEN))
+        fb_draw_round_rect(bx, by, 46, 46, 11, u32(COL_GREEN))
+    } else if idx == 3 {
+        // Official XU App Icon (Mach-O Ring 3 Desktop)
+        fb_fill_round_gradient_v(bx, by, 46, 46, 11, u32(0x1C1917), u32(COL_VOID))
+        draw_xu_oracle_totem(bx + 6, by + 6, 34, 24, true)
+        fb_draw_round_rect(bx, by, 46, 46, 11, u32(COL_BRAND_GLOW))
+    } else if idx == 4 {
+        // XUUI Launchpad (ELF64 Ring 3 Desktop)
+        fb_fill_round_gradient_v(bx, by, 46, 46, 11, u32(0x2A2438), u32(0x0F0D18))
+        draw_xu_oracle_totem(bx + 8, by + 8, 30, 24, false)
+        fb_draw_round_rect(bx, by, 46, 46, 11, u32(COL_AMBER))
+    } else if idx == 5 {
+        fb_fill_round_gradient_v(bx, by, 46, 46, 11, u32(0x374151), u32(0x111827))
+        fb_fill_round_rect(bx + 10, by + 10, 26, 26, 5, u32(0x1F2937))
+        fb_draw_round_rect(bx + 10, by + 10, 26, 26, 5, u32(COL_GOLD))
+        fb_draw_str_bold(bx + 15, by + 19, "IO", u32(0xFDE68A))
+        fb_draw_round_rect(bx, by, 46, 46, 11, u32(0x6B7280))
+    } else if idx == 6 {
+        fb_fill_round_gradient_v(bx, by, 46, 46, 11, u32(0x34D399), u32(0x059669))
+        fb_fill_circle(bx + 23, by + 23, 14, u32(COL_WHITE))
+        fb_fill_circle(bx + 23, by + 23, 11, u32(0x059669))
+        fb_fill_rect(bx + 22, by + 14, 2, 10, u32(COL_WHITE))
+        fb_fill_rect(bx + 22, by + 22, 8, 2, u32(COL_WHITE))
+        fb_draw_round_rect(bx, by, 46, 46, 11, u32(0xA7F3D0))
+    } else if idx == 7 {
+        fb_fill_round_gradient_v(bx, by, 46, 46, 11, u32(0x4F46E5), u32(0x1E1B4B))
+        fb_draw_str_bold(bx + 15, by + 14, "60", u32(COL_GOLD))
+        fb_draw_str(bx + 15, by + 26, "OK", u32(0x4ADE80))
+        fb_draw_round_rect(bx, by, 46, 46, 11, u32(COL_AMBER))
+    } else {
+        fb_fill_round_gradient_v(bx, by, 46, 46, 11, u32(COL_BRAND_GLOW), u32(COL_BRAND_600))
+        fb_fill_circle(bx + 23, by + 24, 11, u32(COL_WHITE))
+        fb_fill_circle(bx + 23, by + 24, 8, u32(COL_BRAND_500))
+        fb_fill_rect(bx + 20, by + 11, 6, 9, u32(COL_BRAND_500))
+        fb_fill_rect(bx + 22, by + 11, 2, 12, u32(COL_WHITE))
+        fb_draw_round_rect(bx, by, 46, 46, 11, u32(0xFDA4AF))
     }
 }
 
@@ -549,84 +1275,214 @@ pub fn gui_render() {
     if !fb_is_ready() {
         <<
     }
+    unsafe {
+        if (*gui_state()).splash_only != 0 {
+            render_boot_splash()
+            <<
+        }
+    }
     mx := mouse_get_x()
     my := mouse_get_y()
 
-    // 1. Desktop gradient background
-    fb_fill_gradient_v(0, TOPBAR_H, FB_WIDTH, FB_HEIGHT - TOPBAR_H, u32(COL_BG_TOP), u32(COL_BG_BOT))
+    $m_open := -1
+    unsafe {
+        st := gui_state()
+        m_open = (*st).menu_open
+        if (*st).wallpaper_addr != u64(0) {
+            fb_blit_from((*st).wallpaper_addr)
+        } else {
+            fb_fill_gradient_v(0, 0, FB_WIDTH, FB_HEIGHT, u32(0x161224), u32(COL_VOID))
+        }
+    }
 
-    // 2. Top status bar
-    fb_fill_rect(0, 0, FB_WIDTH, TOPBAR_H, u32(COL_TOPBAR))
-    fb_fill_rect(0, TOPBAR_H - 1, FB_WIDTH, 1, u32(COL_TOP_LINE))
-    fb_draw_str(14, 12, "Xu OS v0.14.2  |  x86_64 Long Mode", u32(COL_TEXT))
+    // Translucent Obsidian Menu Bar at top (26px) with Official XU Oracle Totem & Interactive Menus
+    fb_blend_rect(0, 0, FB_WIDTH, TOPBAR_H, u32(COL_CANVAS), 212)
+    fb_blend_rect(0, TOPBAR_H - 1, FB_WIDTH, 1, u32(COL_BRAND_500), 95)
 
-    ticks := int(trap_ticks())
-    fb_draw_str(380, 12, "Uptime:", u32(COL_MUTED))
-    fb_draw_dec(444, 12, ticks / 100, u32(COL_GREEN))
-    fb_draw_str(476, 12, "s", u32(COL_MUTED))
+    hov_m := r0_hit_menubar(mx)
+    if m_open == 0 || (m_open < 0 && my < TOPBAR_H && hov_m == 0) {
+        $a0 := 58
+        if m_open == 0 { a0 = 145 }
+        fb_blend_round_rect(6, 3, 28, 20, 5, u32(COL_BRAND_500), a0)
+    }
+    draw_xu_oracle_totem(11, 4, 18, 28, true)
+
+    top_wid := top_visible_win()
+    if m_open == 1 || (m_open < 0 && my < TOPBAR_H && hov_m == 1) {
+        $a1 := 58
+        if m_open == 1 { a1 = 145 }
+        fb_blend_round_rect(36, 3, 70, 20, 5, u32(COL_BRAND_500), a1)
+    }
+    if top_wid == 0 {
+        fb_draw_str_bold(42, 9, "Console", u32(COL_TEXT_LIGHT))
+    } else if top_wid == 1 {
+        fb_draw_str_bold(42, 9, "Monitor", u32(COL_TEXT_LIGHT))
+    } else {
+        fb_draw_str_bold(42, 9, "XUOS HD", u32(COL_TEXT_LIGHT))
+    }
+
+    $mi := 2
+    while mi <= 7 {
+        $mx0 := 114
+        $mw := 32
+        $mtxt := "File"
+        if mi == 3 {
+            mx0 = 160
+            mw = 32
+            mtxt = "Edit"
+        } else if mi == 4 {
+            mx0 = 206
+            mw = 32
+            mtxt = "View"
+        } else if mi == 5 {
+            mx0 = 256
+            mw = 16
+            mtxt = "Go"
+        } else if mi == 6 {
+            mx0 = 290
+            mw = 48
+            mtxt = "Window"
+        } else if mi == 7 {
+            mx0 = 354
+            mw = 32
+            mtxt = "Help"
+        }
+        is_sel := m_open == mi
+        is_hov := m_open < 0 && my < TOPBAR_H && hov_m == mi
+        if is_sel || is_hov {
+            $am := 58
+            if is_sel { am = 145 }
+            fb_blend_round_rect(mx0 - 6, 3, mw + 12, 20, 5, u32(COL_BRAND_500), am)
+        }
+        $tc := u32(COL_TEXT_LIGHT)
+        if is_sel { tc = u32(COL_WHITE) }
+        fb_draw_str_ref(mx0, 9, &mtxt, tc)
+        mi += 1
+    }
+
+    // Ring 0 badge + status bar
+    fb_fill_round_gradient_v(844, 4, 74, 18, 5, u32(COL_BRAND_GLOW), u32(COL_BRAND_600))
+    fb_draw_str_bold(854, 9, "XU*Ring0", u32(COL_WHITE))
+
+    fb_fill_rect(930, 9, 10, 2, u32(COL_TEXT_LIGHT))
+    fb_fill_rect(932, 12, 6, 2, u32(COL_TEXT_LIGHT))
+    fb_fill_rect(934, 15, 2, 2, u32(COL_TEXT_LIGHT))
+    fb_draw_str(946, 9, "en0", u32(COL_TEXT_MUTED))
 
     free_mib := (pmm_free_frames() * 4) / 1024
-    fb_draw_str(540, 12, "Free RAM:", u32(COL_MUTED))
-    fb_draw_dec(620, 12, free_mib, u32(COL_CYAN))
-    fb_draw_str(656, 12, "MiB", u32(COL_MUTED))
+    fb_draw_round_rect(986, 7, 24, 12, 3, u32(COL_TEXT_LIGHT))
+    fb_fill_rect(988, 9, 18, 8, u32(COL_GREEN))
+    fb_fill_rect(1010, 10, 2, 6, u32(COL_TEXT_LIGHT))
+    fb_draw_dec(1018, 9, free_mib, u32(COL_TEXT_LIGHT))
+    fb_draw_str(1044, 9, "MiB", u32(COL_TEXT_MUTED))
 
-    // Poweroff button (x=1184..1268, y=4..28)
-    $pwr_col := u32(COL_BTN_RED)
-    if mx >= 1184 && mx < 1268 && my >= 4 && my < 28 {
-        pwr_col = u32(COL_BTN_RED_H)
+    fb_draw_round_rect(1082, 6, 18, 6, 3, u32(COL_TEXT_LIGHT))
+    fb_fill_circle(1095, 9, 2, u32(COL_BRAND_GLOW))
+    fb_draw_round_rect(1082, 14, 18, 6, 3, u32(COL_TEXT_LIGHT))
+    fb_fill_circle(1086, 17, 2, u32(COL_TEXT_LIGHT))
+
+    ticks := int(trap_ticks())
+    secs := ticks / 1000
+    mins := (secs / 60) % 60
+    rem_s := secs % 60
+    fb_draw_str_bold(1114, 9, "Mon Nov 30  19:", u32(COL_TEXT_LIGHT))
+    if mins < 10 {
+        fb_draw_char(1234, 9, u8(48), u32(COL_TEXT_LIGHT), u32(0), true)
+        fb_draw_dec(1242, 9, mins, u32(COL_TEXT_LIGHT))
+    } else {
+        fb_draw_dec(1234, 9, mins, u32(COL_TEXT_LIGHT))
     }
-    fb_fill_rect(1184, 4, 84, 24, pwr_col)
-    fb_draw_rect(1184, 4, 84, 24, u32(COL_RED))
-    fb_draw_str(1194, 12, "Poweroff", u32(COL_TEXT))
+    fb_draw_char(1250, 9, u8(58), u32(COL_TEXT_LIGHT), u32(0), true)
+    if rem_s < 10 {
+        fb_draw_char(1258, 9, u8(48), u32(COL_TEXT_LIGHT), u32(0), true)
+        fb_draw_dec(1266, 9, rem_s, u32(COL_TEXT_LIGHT))
+    } else {
+        fb_draw_dec(1258, 9, rem_s, u32(COL_TEXT_LIGHT))
+    }
 
-    // 3. Windows back-to-front
+    render_desktop_icons(mx, my)
+
     unsafe {
         st := gui_state()
         $oi := 0
         while oi < 3 {
             wid := (*st).win_order[oi]
-            active := oi == 2
-            if wid == 0 {
-                render_terminal_win(wid, active)
-            } else if wid == 1 {
-                render_sysmon_win(wid, active)
-            } else {
-                render_xufs_win(wid, active)
+            if (*st).win_vis[wid] == u8(1) {
+                active := wid == top_wid
+                if wid == 0 {
+                    render_terminal_win(wid, active, mx, my)
+                } else if wid == 1 {
+                    render_sysmon_win(wid, active, mx, my)
+                } else {
+                    render_finder_win(wid, active, mx, my)
+                }
             }
             oi += 1
         }
     }
 
-    // 4. Bottom Dock (8 centered pill buttons: start x=208, each w=100, gap=8)
-    fb_fill_rect(196, DOCK_Y, 888, DOCK_H, u32(COL_DOCK_BG))
-    fb_draw_rect(196, DOCK_Y, 888, DOCK_H, u32(COL_TOP_LINE))
+    render_r0_marquee()
+
+    dock_w := 562
+    dock_x := (FB_WIDTH - dock_w) / 2
+    fb_blend_round_rect(dock_x + 4, DOCK_Y + 6, dock_w, DOCK_H, 18, u32(COL_VOID), 135)
+    fb_blend_round_rect(dock_x, DOCK_Y, dock_w, DOCK_H, 18, u32(COL_DARK_WIN), 185)
+    fb_draw_round_rect(dock_x, DOCK_Y, dock_w, DOCK_H, 18, u32(0x4C4663))
+
+    sep_x := dock_x + 18 + 8 * 58 + 4
+    fb_blend_rect(sep_x, DOCK_Y + 12, 1, DOCK_H - 24, u32(COL_WHITE), 140)
+
+    $hovered_dock := -1
     $bi := 0
     while bi < NUM_DOCK_BTNS {
-        bx := 208 + bi * 108
-        by := DOCK_Y + 8
-        bw := 100
-        bh := 32
-        $bcol := u32(COL_BTN_BG)
-        $bbrd := u32(COL_BORDER)
-        if mx >= bx && mx < bx + bw && my >= by && my < by + bh {
-            bcol = u32(COL_BTN_HOV)
-            bbrd = u32(COL_BORDER_HI)
+        bx := dock_btn_x(dock_x, bi)
+        $by := DOCK_Y + 9
+        if m_open < 0 && mx >= bx && mx < bx + 46 && my >= DOCK_Y + 4 && my < DOCK_Y + 60 {
+            by -= 5
+            hovered_dock = bi
         }
-        fb_fill_rect(bx, by, bw, bh, bcol)
-        fb_draw_rect(bx, by, bw, bh, bbrd)
-        lbl := dock_btn_label(bi)
-        lx := bx + (bw - lbl.len * 8) / 2
-        fb_draw_str_ref(lx, by + 12, &lbl, u32(COL_TEXT))
+        draw_dock_squircle_icon(bi, bx, by)
+
+        unsafe {
+            $dot_wid := -1
+            if bi == 0 { dot_wid = 2 }
+            else if bi == 1 { dot_wid = 0 }
+            else if bi == 2 { dot_wid = 1 }
+            if dot_wid >= 0 {
+                vis := g_gui.win_vis[dot_wid]
+                if vis == u8(1) {
+                    fb_fill_circle(bx + 23, DOCK_Y + 61, 2, u32(COL_BRAND_GLOW))
+                } else if vis == u8(2) {
+                    fb_fill_circle(bx + 23, DOCK_Y + 61, 2, u32(COL_AMBER))
+                }
+            }
+        }
         bi += 1
     }
 
-    // 5. Mouse cursor
-    draw_cursor(mx, my)
+    if hovered_dock >= 0 {
+        lbl := dock_btn_label(hovered_dock)
+        tw := lbl.len * 8 + 20
+        bx := dock_btn_x(dock_x, hovered_dock)
+        $tx := bx + 23 - tw / 2
+        if tx < 8 { tx = 8 }
+        if tx + tw > FB_WIDTH - 8 { tx = FB_WIDTH - 8 - tw }
+        ty := DOCK_Y - 30
+        fb_blend_round_rect(tx, ty, tw, 22, 7, u32(COL_DARK_WIN), 232)
+        fb_draw_round_rect(tx, ty, tw, 22, 7, u32(COL_BRAND_GLOW))
+        fb_draw_str_ref(tx + 10, ty + 7, &lbl, u32(COL_WHITE))
+    }
+
+    if m_open >= 0 {
+        render_r0_dropdown(m_open, mx, my)
+    }
 
     fb_present()
+    fb_sync_hw_cursor(mx, my)
 }
 
 fn raise_window(st *raw GuiState, wid int) {
+    _ := st
     unsafe {
         if g_gui.win_order[2] == wid { << }
         if g_gui.win_order[1] == wid {
@@ -640,88 +1496,472 @@ fn raise_window(st *raw GuiState, wid int) {
     }
 }
 
-fn handle_click(cx int, cy int) {
-    // 1. Top bar Poweroff button
-    if cx >= 1184 && cx < 1268 && cy >= 4 && cy < 28 {
-        gui_queue_cmd("poweroff")
-        <<
+fn toggle_zoom_window(wid int) {
+    unsafe {
+        if g_gui.win_zoomed[wid] == u8(0) {
+            g_gui.saved_wins[wid] = g_gui.wins[wid]
+            g_gui.wins[wid] = GuiWindow{
+                x: 14,
+                y: TOPBAR_H + 8,
+                w: FB_WIDTH - 28,
+                h: DOCK_Y - TOPBAR_H - 16
+            }
+            g_gui.win_zoomed[wid] = u8(1)
+        } else {
+            g_gui.wins[wid] = g_gui.saved_wins[wid]
+            g_gui.win_zoomed[wid] = u8(0)
+        }
+    }
+}
+
+fn restore_and_focus_win(wid int) {
+    unsafe {
+        st := gui_state()
+        g_gui.win_vis[wid] = u8(1)
+        raise_window(st, wid)
+        (*st).dirty = 1
+        (*st).force_draw = 1
+    }
+}
+
+fn reset_r0_layout() {
+    unsafe {
+        st := gui_state()
+        g_gui.wins[0] = GuiWindow{x: 34, y: 248, w: 560, h: 446}
+        g_gui.wins[1] = GuiWindow{x: 616, y: 48, w: 536, h: 286}
+        g_gui.wins[2] = GuiWindow{x: 68, y: 54, w: 636, h: 356}
+        g_gui.win_order[0] = 1
+        g_gui.win_order[1] = 0
+        g_gui.win_order[2] = 2
+        $wi := 0
+        while wi < 3 {
+            g_gui.saved_wins[wi] = g_gui.wins[wi]
+            g_gui.win_vis[wi] = u8(1)
+            g_gui.win_zoomed[wi] = u8(0)
+            wi += 1
+        }
+        (*st).dirty = 1
+        (*st).force_draw = 1
+    }
+}
+
+fn exec_r0_menu(menu_id int, idx int) {
+    if menu_id == 0 {
+        if idx == 0 {
+            restore_and_focus_win(0)
+            gui_queue_cmd("sw_vers")
+        } else if idx == 1 {
+            gui_queue_cmd("ui")
+        } else if idx == 2 {
+            gui_queue_cmd("uimac")
+        } else if idx == 3 {
+            restore_and_focus_win(0)
+            gui_queue_cmd("selftest")
+        } else if idx == 4 {
+            reset_r0_layout()
+        } else if idx == 5 {
+            gui_queue_cmd("poweroff")
+        }
+    } else if menu_id == 1 {
+        if idx == 0 { restore_and_focus_win(0) }
+        else if idx == 1 { restore_and_focus_win(1) }
+        else if idx == 2 { restore_and_focus_win(2) }
+        else if idx == 3 { gui_term_clear() }
+        else if idx == 4 { gui_queue_cmd("ui") }
+    } else if menu_id == 2 {
+        restore_and_focus_win(0)
+        if idx == 0 { gui_queue_cmd("cat") }
+        else if idx == 1 { gui_queue_cmd("ls") }
+        else if idx == 2 { gui_queue_cmd("machtest") }
+        else if idx == 3 { gui_queue_cmd("linuxtest") }
+        else if idx == 4 { gui_queue_cmd("mactest") }
+    } else if menu_id == 3 {
+        if idx == 0 {
+            gui_term_clear()
+        } else {
+            restore_and_focus_win(0)
+            if idx == 1 { gui_queue_cmd("sw_vers") }
+            else if idx == 2 { gui_queue_cmd("vm_stat") }
+            else if idx == 3 { gui_queue_cmd("ioreg") }
+            else if idx == 4 { gui_queue_cmd("launchctl") }
+        }
+    } else if menu_id == 4 {
+        if idx == 0 {
+            unsafe {
+                g_gui.win_vis[0] = u8(1)
+                g_gui.win_vis[1] = u8(1)
+                g_gui.win_vis[2] = u8(1)
+                (*gui_state()).force_draw = 1
+            }
+        } else if idx == 1 {
+            tw := top_visible_win()
+            if tw >= 0 {
+                toggle_zoom_window(tw)
+                unsafe { (*gui_state()).force_draw = 1 }
+            }
+        } else {
+            restore_and_focus_win(0)
+            if idx == 2 { gui_queue_cmd("apfstest") }
+            else if idx == 3 { gui_queue_cmd("nvmetest") }
+            else if idx == 4 { gui_queue_cmd("v9ptest") }
+        }
+    } else if menu_id == 5 {
+        if idx == 0 { restore_and_focus_win(2) }
+        else if idx == 1 { restore_and_focus_win(0) }
+        else if idx == 2 { restore_and_focus_win(1) }
+        else if idx == 3 {
+            restore_and_focus_win(0)
+            gui_queue_cmd("nettest")
+        } else if idx == 4 {
+            restore_and_focus_win(0)
+            gui_queue_cmd("ahcitest")
+        }
+    } else if menu_id == 6 {
+        if idx == 0 {
+            unsafe {
+                st := gui_state()
+                half_w := (FB_WIDTH - 36) / 2
+                avail_h := DOCK_Y - TOPBAR_H - 20
+                g_gui.wins[2] = GuiWindow{x: 12, y: TOPBAR_H + 10, w: half_w, h: avail_h}
+                g_gui.wins[0] = GuiWindow{x: 24 + half_w, y: TOPBAR_H + 10, w: half_w, h: avail_h}
+                g_gui.win_vis[2] = u8(1)
+                g_gui.win_vis[0] = u8(1)
+                g_gui.win_zoomed[2] = u8(0)
+                g_gui.win_zoomed[0] = u8(0)
+                raise_window(st, 2)
+                raise_window(st, 0)
+                (*st).force_draw = 1
+            }
+        } else if idx == 1 {
+            reset_r0_layout()
+        } else if idx == 2 {
+            tw := top_visible_win()
+            if tw >= 0 {
+                unsafe {
+                    g_gui.win_vis[tw] = u8(2)
+                    (*gui_state()).force_draw = 1
+                }
+            }
+        } else if idx == 3 {
+            tw := top_visible_win()
+            if tw >= 0 {
+                toggle_zoom_window(tw)
+                unsafe { (*gui_state()).force_draw = 1 }
+            }
+        } else if idx == 4 {
+            unsafe {
+                g_gui.win_vis[0] = u8(1)
+                g_gui.win_vis[1] = u8(1)
+                g_gui.win_vis[2] = u8(1)
+                (*gui_state()).force_draw = 1
+            }
+        }
+    } else if menu_id == 7 {
+        restore_and_focus_win(0)
+        if idx == 0 { gui_queue_cmd("help") }
+        else if idx == 1 { gui_queue_cmd("codesigntest") }
+        else if idx == 2 { gui_queue_cmd("vmcomptest") }
+        else if idx == 3 { gui_queue_cmd("gcdtest") }
+        else if idx == 4 { gui_queue_cmd("selftest") }
+    }
+}
+
+fn gui_hover_sig(mx int, my int) int {
+    unsafe {
+        st := gui_state()
+        if (*st).menu_open >= 0 {
+            if my < TOPBAR_H {
+                << 250 + r0_hit_menubar(mx)
+            }
+            hit := r0_hit_dropdown_item((*st).menu_open, mx, my)
+            << 300 + (*st).menu_open * 16 + (hit + 1)
+        }
+    }
+    if my < TOPBAR_H {
+        hm := r0_hit_menubar(mx)
+        if hm >= 0 { << 200 + hm }
+        if mx >= 844 && mx <= 918 { << 220 }
+        if mx >= 1078 && mx <= 1106 { << 221 }
+        << 199
     }
 
-    // 2. Bottom dock buttons
-    if cy >= DOCK_Y + 8 && cy < DOCK_Y + 40 {
+    dock_w := 562
+    dock_x := (FB_WIDTH - dock_w) / 2
+    if my >= DOCK_Y + 4 && my < DOCK_Y + 60 {
         $bi := 0
         while bi < NUM_DOCK_BTNS {
-            bx := 208 + bi * 108
-            if cx >= bx && cx < bx + 100 {
-                if bi == 0 { gui_queue_cmd("selftest") }
-                else if bi == 1 { gui_queue_cmd("ui") }
-                else if bi == 2 { gui_queue_cmd("uimac") }
-                else if bi == 3 { gui_queue_cmd("linuxtest") }
-                else if bi == 4 { gui_queue_cmd("mactest") }
-                else if bi == 5 { gui_queue_cmd("elftest") }
-                else if bi == 6 { gui_queue_cmd("pftest") }
-                else { gui_term_clear() }
+            bx := dock_btn_x(dock_x, bi)
+            if mx >= bx && mx < bx + 46 {
+                << 100 + bi
+            }
+            bi += 1
+        }
+    }
+    unsafe {
+        st := gui_state()
+        $oi := 2
+        while oi >= 0 {
+            wid := (*st).win_order[oi]
+            if (*st).win_vis[wid] == u8(1) {
+                wx := (*st).wins[wid].x
+                wy := (*st).wins[wid].y
+                ww := (*st).wins[wid].w
+                wh := (*st).wins[wid].h
+                if mx >= wx && mx < wx + ww && my >= wy && my < wy + wh {
+                    $ty := wy
+                    if wid == 2 { ty += 4 }
+                    if mx >= wx + 10 && mx <= wx + 66 && my >= ty + 7 && my <= ty + 23 {
+                        << 10 + wid
+                    }
+                    << 0
+                }
+            }
+            oi -= 1
+        }
+    }
+    if mx >= 1174 && mx < 1262 && my >= 48 && my < 322 {
+        << 50 + (my - 48) / 96
+    }
+    << 0
+}
+
+fn handle_click(cx int, cy int) {
+    now_t := trap_ticks()
+    $prev_t := u64(0)
+    $prev_id := -1
+    unsafe {
+        st := gui_state()
+        prev_t = (*st).last_click_tick
+        prev_id = (*st).last_click_id
+        (*st).last_click_tick = now_t
+        (*st).last_click_id = -1
+        if (*st).menu_open >= 0 && cy >= TOPBAR_H {
+            open_m := (*st).menu_open
+            hit := r0_hit_dropdown_item(open_m, cx, cy)
+            (*st).menu_open = -1
+            (*st).menu_dragged = u8(0)
+            (*st).force_draw = 1
+            if hit >= 0 {
+                exec_r0_menu(open_m, hit)
+            }
+            <<
+        }
+        if cy < TOPBAR_H {
+            hm := r0_hit_menubar(cx)
+            if hm >= 0 {
+                if (*st).menu_open == hm {
+                    (*st).menu_open = -1
+                } else {
+                    (*st).menu_open = hm
+                }
+                (*st).menu_dragged = u8(0)
+                (*st).force_draw = 1
+                <<
+            }
+            if (*st).menu_open >= 0 {
+                (*st).menu_open = -1
+                (*st).menu_dragged = u8(0)
+                (*st).force_draw = 1
+            }
+            if cx >= 844 && cx <= 918 {
+                gui_queue_cmd("ui")
+                <<
+            }
+            if cx >= 926 && cx <= 976 {
+                restore_and_focus_win(0)
+                gui_queue_cmd("nettest")
+                <<
+            }
+            if cx >= 984 && cx <= 1072 {
+                restore_and_focus_win(1)
+                <<
+            }
+            if cx >= 1078 && cx <= 1106 {
+                gui_queue_cmd("uimac")
+                <<
+            }
+            <<
+        }
+    }
+
+    dock_w := 562
+    dock_x := (FB_WIDTH - dock_w) / 2
+    if cy >= DOCK_Y && cy <= DOCK_Y + DOCK_H {
+        $bi := 0
+        while bi < NUM_DOCK_BTNS {
+            bx := dock_btn_x(dock_x, bi)
+            if cx >= bx && cx < bx + 46 {
+                if bi == 0 { restore_and_focus_win(2) }
+                else if bi == 1 { restore_and_focus_win(0) }
+                else if bi == 2 { restore_and_focus_win(1) }
+                else if bi == 3 { gui_queue_cmd("uimac") }
+                else if bi == 4 { gui_queue_cmd("ui") }
+                else if bi == 5 {
+                    restore_and_focus_win(0)
+                    gui_queue_cmd("ioreg")
+                } else if bi == 6 {
+                    restore_and_focus_win(0)
+                    gui_queue_cmd("apfstest")
+                } else if bi == 7 {
+                    restore_and_focus_win(0)
+                    gui_queue_cmd("selftest")
+                } else {
+                    gui_queue_cmd("poweroff")
+                }
                 <<
             }
             bi += 1
         }
     }
 
-    // 3. Windows front-to-back
     unsafe {
         st := gui_state()
         $oi := 2
         while oi >= 0 {
             wid := (*st).win_order[oi]
-            wx := (*st).wins[wid].x
-            wy := (*st).wins[wid].y
-            ww := (*st).wins[wid].w
-            wh := (*st).wins[wid].h
-            if cx >= wx && cx < wx + ww && cy >= wy && cy < wy + wh {
-                raise_window(st, wid)
-                (*st).dirty = 1
-                if cy < wy + TITLE_H {
-                    (*st).drag_win = wid
-                    (*st).drag_off_x = cx - wx
-                    (*st).drag_off_y = cy - wy
-                } else if wid == 2 {
-                    // XuFS Explorer row click: dispatch command based on actual inode path
-                    if cy >= wy + TITLE_H + 42 {
-                        row := (cy - (wy + TITLE_H + 42)) / 24
-                        if row >= 0 && row < 9 {
-                            (*st).selected_file = row
-                            $sz := u32(0)
-                            $secs := u32(0)
-                            $fl := u32(0)
-                            $vis := 0
-                            $idx := 0
-                            nbuf := ($&xufs_name_buf[0]) as *raw u8
-                            while idx < 24 {
-                                if fs_inode_summary(idx, (&sz) as *raw u32, (&secs) as *raw u32, (&fl) as *raw u32, nbuf, 40) {
-                                    if vis == row {
-                                        $nlen := 0
-                                        while nlen < 39 && xufs_name_buf[nlen] != u8(0) { nlen += 1 }
-                                        if xufs_name_eq(nbuf, nlen, "/etc/motd") { gui_queue_cmd("cat") }
-                                        else if xufs_name_eq(nbuf, nlen, "/bin/hello.elf") { gui_queue_cmd("elftest") }
-                                        else if xufs_name_eq(nbuf, nlen, "/bin/fault.elf") { gui_queue_cmd("pftest") }
-                                        else if xufs_name_eq(nbuf, nlen, "/bin/linux_app") { gui_queue_cmd("linuxtest") }
-                                        else if xufs_name_eq(nbuf, nlen, "/bin/macos_app") { gui_queue_cmd("mactest") }
-                                        else if xufs_name_eq(nbuf, nlen, "/bin/desktop_linux") { gui_queue_cmd("ui") }
-                                        else if xufs_name_eq(nbuf, nlen, "/bin/desktop_macos") { gui_queue_cmd("uimac") }
-                                        else if xufs_name_eq(nbuf, nlen, "/etc/font.ttf") { gui_queue_cmd("info") }
-                                        else { gui_queue_cmd("fstest") }
-                                        <-
+            if (*st).win_vis[wid] == u8(1) {
+                wx := (*st).wins[wid].x
+                wy := (*st).wins[wid].y
+                ww := (*st).wins[wid].w
+                wh := (*st).wins[wid].h
+                if cx >= wx && cx < wx + ww && cy >= wy && cy < wy + wh {
+                    raise_window(st, wid)
+                    (*st).dirty = 1
+                    $hdr_h := TITLE_H
+                    if wid == 2 { hdr_h = 39 }
+                    if cy < wy + hdr_h {
+                        $tly := wy + 15
+                        if wid == 2 { tly = wy + 19 }
+                        if cy >= tly - 8 && cy <= tly + 8 {
+                            if cx >= wx + 12 && cx <= wx + 28 {
+                                g_gui.win_vis[wid] = u8(0)
+                                (*st).force_draw = 1
+                                <<
+                            }
+                            if cx >= wx + 32 && cx <= wx + 48 {
+                                g_gui.win_vis[wid] = u8(2)
+                                (*st).force_draw = 1
+                                <<
+                            }
+                            if cx >= wx + 52 && cx <= wx + 68 {
+                                toggle_zoom_window(wid)
+                                (*st).force_draw = 1
+                                <<
+                            }
+                        }
+                        if g_gui.win_zoomed[wid] == u8(0) {
+                            (*st).drag_win = wid
+                            (*st).drag_off_x = cx - wx
+                            (*st).drag_off_y = cy - wy
+                        }
+                    } else if wid == 2 {
+                        if cx < wx + 148 {
+                            if cy >= wy + 126 && cy <= wy + 148 {
+                                restore_and_focus_win(0)
+                                gui_queue_cmd("v9ptest")
+                            } else if cy >= wy + 178 && cy <= wy + 198 {
+                                restore_and_focus_win(0)
+                                gui_queue_cmd("apfstest")
+                            } else if cy >= wy + 200 && cy <= wy + 220 {
+                                restore_and_focus_win(0)
+                                gui_queue_cmd("nvmetest")
+                            } else if cy >= wy + 222 && cy <= wy + 242 {
+                                restore_and_focus_win(0)
+                                gui_queue_cmd("ahcitest")
+                            }
+                        } else if cy >= wy + 62 && cy < wy + wh - 22 {
+                            row := (cy - (wy + 62)) / 23
+                            if row >= 0 && row < 11 {
+                                (*st).selected_file = row
+                                (*st).last_click_id = 100 + row
+                                if prev_id == 100 + row && (now_t - prev_t) <= u64(450) {
+                                    $sz := u32(0)
+                                    $secs := u32(0)
+                                    $fl := u32(0)
+                                    $vis := 0
+                                    $idx := 0
+                                    nbuf := ($&xufs_name_buf[0]) as *raw u8
+                                    while idx < 24 {
+                                        if fs_inode_summary(idx, (&sz) as *raw u32, (&secs) as *raw u32, (&fl) as *raw u32, nbuf, 40) {
+                                            if vis == row {
+                                                $nlen := 0
+                                                while nlen < 39 && xufs_name_buf[nlen] != u8(0) { nlen += 1 }
+                                                if xufs_name_eq(nbuf, nlen, "/bin/desktop_linux") {
+                                                    gui_queue_cmd("ui")
+                                                } else if xufs_name_eq(nbuf, nlen, "/bin/desktop_macos") {
+                                                    gui_queue_cmd("uimac")
+                                                } else {
+                                                    restore_and_focus_win(0)
+                                                    if xufs_name_eq(nbuf, nlen, "/etc/motd") { gui_queue_cmd("cat") }
+                                                    else if xufs_name_eq(nbuf, nlen, "/bin/darwin_xnu.elf") { gui_queue_cmd("machtest") }
+                                                    else if xufs_name_eq(nbuf, nlen, "/bin/vfs_ipc.elf") { gui_queue_cmd("upipetest") }
+                                                    else if xufs_name_eq(nbuf, nlen, "/bin/hello.elf") { gui_queue_cmd("elftest") }
+                                                    else if xufs_name_eq(nbuf, nlen, "/bin/fault.elf") { gui_queue_cmd("pftest") }
+                                                    else if xufs_name_eq(nbuf, nlen, "/bin/linux_app") { gui_queue_cmd("linuxtest") }
+                                                    else if xufs_name_eq(nbuf, nlen, "/bin/macos_app") { gui_queue_cmd("mactest") }
+                                                    else if xufs_name_eq(nbuf, nlen, "/etc/font.ttf") { gui_queue_cmd("sw_vers") }
+                                                    else { gui_queue_cmd("fstest") }
+                                                }
+                                                <-
+                                            }
+                                            vis += 1
+                                        }
+                                        idx += 1
                                     }
-                                    vis += 1
                                 }
-                                idx += 1
                             }
                         }
                     }
+                    <<
                 }
-                <<
             }
             oi -= 1
+        }
+    }
+
+    unsafe {
+        st := gui_state()
+        $hit_vi := -1
+        if cx >= 1176 && cx <= 1266 {
+            if cy >= 48 && cy < 130 { hit_vi = 0 }
+            else if cy >= 144 && cy < 226 { hit_vi = 1 }
+            else if cy >= 240 && cy < 322 { hit_vi = 2 }
+        }
+        if hit_vi >= 0 {
+            now_d := (*st).last_click_tick
+            (*st).last_click_id = 200 + hit_vi
+            if prev_id == 200 + hit_vi && (now_d - prev_t) <= u64(450) {
+                (*st).desk_sel_mask = (*st).desk_sel_mask | (1 << hit_vi)
+                if hit_vi == 0 {
+                    restore_and_focus_win(2)
+                } else if hit_vi == 1 {
+                    restore_and_focus_win(0)
+                    gui_queue_cmd("ls")
+                } else {
+                    restore_and_focus_win(0)
+                    gui_queue_cmd("v9ptest")
+                }
+            } else {
+                mods := input_get_mods()
+                if (mods & (KMOD_SHIFT | KMOD_CTRL | KMOD_CMD)) != 0 {
+                    (*st).desk_sel_mask = (*st).desk_sel_mask ^ (1 << hit_vi)
+                } else {
+                    (*st).desk_sel_mask = 1 << hit_vi
+                }
+            }
+            <<
+        }
+        if cy >= TOPBAR_H && cy < DOCK_Y - 4 {
+            mods := input_get_mods()
+            if (mods & (KMOD_SHIFT | KMOD_CTRL | KMOD_CMD)) == 0 {
+                (*st).desk_sel_mask = 0
+            }
+            (*st).marquee_base_mask = (*st).desk_sel_mask
+            (*st).marquee_active = 1
+            (*st).marquee_ox = cx
+            (*st).marquee_oy = cy
+            (*st).marquee_cx = cx
+            (*st).marquee_cy = cy
         }
     }
 }
@@ -734,15 +1974,40 @@ pub fn gui_tick() {
         $cx := 0
         $cy := 0
         if mouse_consume_click((&cx) as *raw int, (&cy) as *raw int) {
+            (*st).splash_only = 0
             handle_click(cx, cy)
             (*st).dirty = 1
         }
 
+        mx := mouse_get_x()
+        my := mouse_get_y()
         btns := mouse_get_buttons()
+
+        if (*st).menu_open >= 0 {
+            if my < TOPBAR_H {
+                hm := r0_hit_menubar(mx)
+                if hm >= 0 && hm != (*st).menu_open {
+                    (*st).menu_open = hm
+                    (*st).dirty = 1
+                }
+            } else if (btns & 1) != 0 && my >= TOPBAR_H + 6 {
+                (*st).menu_dragged = u8(1)
+            }
+            if (btns & 1) == 0 && (*st).menu_dragged != u8(0) {
+                open_m := (*st).menu_open
+                hit := r0_hit_dropdown_item(open_m, mx, my)
+                (*st).menu_open = -1
+                (*st).menu_dragged = u8(0)
+                (*st).force_draw = 1
+                (*st).dirty = 1
+                if hit >= 0 {
+                    exec_r0_menu(open_m, hit)
+                }
+            }
+        }
+
         if (btns & 1) != 0 && (*st).drag_win >= 0 {
             wid := (*st).drag_win
-            mx := mouse_get_x()
-            my := mouse_get_y()
             $nx := mx - (*st).drag_off_x
             $ny := my - (*st).drag_off_y
             ww := (*st).wins[wid].w
@@ -760,13 +2025,68 @@ pub fn gui_tick() {
             (*st).drag_win = -1
         }
 
+        if (*st).marquee_active != 0 {
+            if (btns & 1) != 0 {
+                if mx != (*st).marquee_cx || my != (*st).marquee_cy {
+                    (*st).marquee_cx = mx
+                    (*st).marquee_cy = my
+                    $rx0 := (*st).marquee_ox
+                    $rx1 := mx
+                    if rx0 > rx1 {
+                        t := rx0
+                        rx0 = rx1
+                        rx1 = t
+                    }
+                    $ry0 := (*st).marquee_oy
+                    $ry1 := my
+                    if ry0 > ry1 {
+                        t := ry0
+                        ry0 = ry1
+                        ry1 = t
+                    }
+                    $hm := 0
+                    if rx1 - rx0 >= 2 || ry1 - ry0 >= 2 {
+                        $vi := 0
+                        while vi < 3 {
+                            iy0 := 48 + vi * 96
+                            iy1 := iy0 + 78
+                            if rx1 >= 1176 && rx0 <= 1264 && ry1 >= iy0 && ry0 <= iy1 {
+                                hm = hm | (1 << vi)
+                            }
+                            vi += 1
+                        }
+                    }
+                    (*st).desk_sel_mask = (*st).marquee_base_mask ^ hm
+                    (*st).dirty = 1
+                }
+            } else {
+                (*st).marquee_active = 0
+                (*st).dirty = 1
+            }
+        }
+
+        // Hardware cursor moves at 0.00 ms via IRQ12; redraw Ring 0 GUI ONLY on discrete hover change or 1 Hz tick!
         if mouse_take_dirty() {
-            (*st).dirty = 1
+            hsig := gui_hover_sig(mx, my)
+            if hsig != (*st).last_hov_sig {
+                (*st).last_hov_sig = hsig
+                (*st).dirty = 1
+            } else {
+                fb_sync_hw_cursor(mx, my)
+            }
         }
 
         now := trap_ticks()
+        sec_now := int(now / u64(1000))
+        if sec_now != (*st).last_sec {
+            (*st).last_sec = sec_now
+            if (*st).splash_only == 0 {
+                (*st).dirty = 1
+            }
+        }
+
         elapsed := now - (*st).last_draw_tick
-        need_draw := (*st).force_draw != 0 || ((*st).dirty != 0 && elapsed >= u64(2)) || elapsed >= u64(25)
+        need_draw := (*st).force_draw != 0 || ((*st).dirty != 0 && elapsed >= u64(16))
         if need_draw {
             (*st).dirty = 0
             (*st).force_draw = 0

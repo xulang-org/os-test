@@ -5,8 +5,8 @@ $freestanding
 #core/sync
 
 pub const PAGE_SIZE = 4096
-const PMM_BITMAP_BYTES = 4096
-const PMM_MAX_FRAMES = 32768
+const PMM_BITMAP_BYTES = 8192
+const PMM_MAX_FRAMES = 65536
 const PMM_RESERVED_FRAMES = 4096 // 0x0000_0000 .. 0x0100_0000 (16 MiB)
 
 @repr("C")

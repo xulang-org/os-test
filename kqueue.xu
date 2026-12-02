@@ -1,0 +1,461 @@
+@main
+$freestanding
+
+#core/arch
+#core/fmt
+#core/mem
+#core/sync
+
+// Darwin BSD kqueue / kevent64 filter & flag constants (<sys/event.h>)
+pub const EVFILT_READ = -1
+pub const EVFILT_WRITE = -2
+pub const EVFILT_TIMER = -7
+pub const EVFILT_USER = -10
+
+pub const EV_ADD = 0x0001
+pub const EV_DELETE = 0x0002
+pub const EV_ENABLE = 0x0004
+pub const EV_DISABLE = 0x0008
+pub const EV_ONESHOT = 0x0010
+pub const EV_CLEAR = 0x0020
+pub const EV_RECEIPT = 0x0040
+pub const EV_ERROR = 0x4000
+pub const EV_EOF = 0x8000
+
+pub const NOTE_FFNOP = 0x00000000
+pub const NOTE_FFAND = 0x40000000
+pub const NOTE_FFOR = 0x80000000
+pub const NOTE_FFCOPY = 0xC0000000
+pub const NOTE_FFCTRLMASK = 0xC0000000
+pub const NOTE_FFLAGSMASK = 0x00FFFFFF
+pub const NOTE_TRIGGER = 0x01000000
+
+const KQ_MAX_INSTANCES = 4
+const KQ_MAX_KNOTES = 16
+
+@repr("C")
+pub struct Kevent64 {
+    pub ident u64
+    pub filter i16
+    pub flags u16
+    pub fflags u32
+    pub data i64
+    pub udata u64
+    pub ext0 u64
+    pub ext1 u64
+}
+
+static_assert(sizeof(Kevent64) == 48, "Darwin kevent64_s ABI size mismatch")
+
+@repr("C")
+struct Knote {
+    used u8
+    enabled u8
+    oneshot u8
+    clear_on_read u8
+    triggered u8
+    pad0 u8
+    filter i16
+    fflags u32
+    pad1 u32
+    ident u64
+    data i64
+    udata u64
+    next_deadline_tsc u64
+    period_tsc u64
+}
+
+@repr("C")
+struct KqueueInstance {
+    used u8
+    pad0 u8
+    knote_count u16
+    pad1 u32
+    knotes [KQ_MAX_KNOTES]Knote
+}
+
+static $g_kq_ready int
+static $g_kq_lock sync.IrqSpinlock
+static $g_kq_table [KQ_MAX_INSTANCES]KqueueInstance
+static $g_kq_total_events u64
+
+fn kq_ensure_init() {
+    unsafe {
+        if g_kq_ready != 0 {
+            <<
+        }
+        mem.memset((($&g_kq_table[0]) as *raw KqueueInstance) as *raw u8, u8(0), sizeof([KQ_MAX_INSTANCES]KqueueInstance))
+        g_kq_lock = sync.irq_spinlock_new()
+        g_kq_ready = 1
+    }
+}
+
+pub fn kqueue_total_events() u64 {
+    unsafe {
+        << g_kq_total_events
+    }
+}
+
+pub fn kqueue_alloc_slot() int {
+    kq_ensure_init()
+    unsafe {
+        _g := g_kq_lock.acquire()
+        $i := 0
+        while i < KQ_MAX_INSTANCES {
+            if g_kq_table[i].used == u8(0) {
+                mem.memset((($&g_kq_table[i]) as *raw KqueueInstance) as *raw u8, u8(0), sizeof(KqueueInstance))
+                g_kq_table[i].used = u8(1)
+                << i
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+pub fn kqueue_close_slot(slot int) {
+    if slot < 0 || slot >= KQ_MAX_INSTANCES {
+        <<
+    }
+    kq_ensure_init()
+    unsafe {
+        _g := g_kq_lock.acquire()
+        mem.memset((($&g_kq_table[slot]) as *raw KqueueInstance) as *raw u8, u8(0), sizeof(KqueueInstance))
+    }
+}
+
+fn kq_find_knote_locked(slot int, ident u64, filter i16) int {
+    unsafe {
+        $k := 0
+        while k < KQ_MAX_KNOTES {
+            if g_kq_table[slot].knotes[k].used != u8(0) &&
+               g_kq_table[slot].knotes[k].ident == ident &&
+               g_kq_table[slot].knotes[k].filter == filter {
+                << k
+            }
+            k += 1
+        }
+    }
+    << -1
+}
+
+fn kq_alloc_knote_locked(slot int) int {
+    unsafe {
+        $k := 0
+        while k < KQ_MAX_KNOTES {
+            if g_kq_table[slot].knotes[k].used == u8(0) {
+                << k
+            }
+            k += 1
+        }
+    }
+    << -1
+}
+
+pub fn kqueue_apply_change_kernel(slot int, ev *raw Kevent64) int {
+    if slot < 0 || slot >= KQ_MAX_INSTANCES || (ev as usize) == usize(0) {
+        << -22 // -EINVAL
+    }
+    kq_ensure_init()
+    unsafe {
+        _g := g_kq_lock.acquire()
+        if g_kq_table[slot].used == u8(0) {
+            << -9 // -EBADF
+        }
+        ident := (*ev).ident
+        flt := (*ev).filter
+        flags := (*ev).flags
+        fflags := (*ev).fflags
+
+        if flt != i16(EVFILT_READ) && flt != i16(EVFILT_WRITE) &&
+           flt != i16(EVFILT_TIMER) && flt != i16(EVFILT_USER) {
+            << -22
+        }
+
+        $kidx := kq_find_knote_locked(slot, ident, flt)
+
+        if (flags & u16(EV_DELETE)) != u16(0) {
+            if kidx < 0 {
+                << -2 // -ENOENT
+            }
+            mem.memset((($&g_kq_table[slot].knotes[kidx]) as *raw Knote) as *raw u8, u8(0), sizeof(Knote))
+            if g_kq_table[slot].knote_count > u16(0) {
+                g_kq_table[slot].knote_count -= u16(1)
+            }
+            << 0
+        }
+
+        if (flags & u16(EV_ADD)) != u16(0) && kidx < 0 {
+            kidx = kq_alloc_knote_locked(slot)
+            if kidx < 0 {
+                << -12 // -ENOMEM
+            }
+            kn_new := ($&g_kq_table[slot].knotes[kidx]) as *raw Knote
+            mem.memset(kn_new as *raw u8, u8(0), sizeof(Knote))
+            (*kn_new).used = u8(1)
+            (*kn_new).enabled = u8(1)
+            (*kn_new).ident = ident
+            (*kn_new).filter = flt
+            g_kq_table[slot].knote_count += u16(1)
+        }
+
+        if kidx < 0 {
+            << -2 // -ENOENT
+        }
+
+        kn := ($&g_kq_table[slot].knotes[kidx]) as *raw Knote
+        if (flags & u16(EV_ADD)) != u16(0) {
+            (*kn).udata = (*ev).udata
+            (*kn).data = (*ev).data
+            if (flags & u16(EV_ONESHOT)) != u16(0) {
+                (*kn).oneshot = u8(1)
+            } else {
+                (*kn).oneshot = u8(0)
+            }
+            if (flags & u16(EV_CLEAR)) != u16(0) {
+                (*kn).clear_on_read = u8(1)
+                (*kn).triggered = u8(0)
+            }
+            if flt == i16(EVFILT_TIMER) {
+                $ms := (*ev).data
+                if ms < i64(0) { ms = i64(0) }
+                khz := commpage_tsc_khz()
+                period := u64(ms) * khz
+                (*kn).period_tsc = period
+                (*kn).next_deadline_tsc = arch.rdtsc() + period
+            }
+        }
+        if (flags & u16(EV_ENABLE)) != u16(0) {
+            (*kn).enabled = u8(1)
+        }
+        if (flags & u16(EV_DISABLE)) != u16(0) {
+            (*kn).enabled = u8(0)
+        }
+        if (flags & u16(EV_CLEAR)) != u16(0) {
+            (*kn).triggered = u8(0)
+        }
+
+        if flt == i16(EVFILT_USER) {
+            ffctrl := fflags & u32(NOTE_FFCTRLMASK)
+            user_bits := fflags & u32(NOTE_FFLAGSMASK)
+            cur_bits := (*kn).fflags & u32(NOTE_FFLAGSMASK)
+            if ffctrl == u32(NOTE_FFAND) {
+                (*kn).fflags = cur_bits & user_bits
+            } else if ffctrl == u32(NOTE_FFOR) {
+                (*kn).fflags = cur_bits | user_bits
+            } else if ffctrl == u32(NOTE_FFCOPY) {
+                (*kn).fflags = user_bits
+            }
+            if (fflags & u32(NOTE_TRIGGER)) != u32(0) {
+                (*kn).triggered = u8(1)
+            }
+        }
+    }
+    << 0
+}
+
+pub fn kqueue_poll_events_kernel(slot int, out_evs *raw Kevent64, max_evs int, use_user_fds bool) int {
+    if slot < 0 || slot >= KQ_MAX_INSTANCES || max_evs <= 0 || (out_evs as usize) == usize(0) {
+        << 0
+    }
+    kq_ensure_init()
+    $emitted := 0
+    $now_tsc := u64(0)
+    unsafe {
+        now_tsc = arch.rdtsc()
+    }
+
+    unsafe {
+        _g := g_kq_lock.acquire()
+        if g_kq_table[slot].used == u8(0) {
+            << 0
+        }
+        $k := 0
+        while k < KQ_MAX_KNOTES && emitted < max_evs {
+            kn := ($&g_kq_table[slot].knotes[k]) as *raw Knote
+            if (*kn).used != u8(0) && (*kn).enabled != u8(0) {
+                $ready := false
+                $ev_data := i64(0)
+                $ev_flags := u16(0)
+                $ev_fflags := u32(0)
+                flt := (*kn).filter
+
+                if flt == i16(EVFILT_USER) {
+                    if (*kn).triggered != u8(0) {
+                        ready = true
+                        ev_fflags = (*kn).fflags & u32(NOTE_FFLAGSMASK)
+                        if (*kn).clear_on_read != u8(0) {
+                            (*kn).triggered = u8(0)
+                            (*kn).fflags = u32(0)
+                        }
+                    }
+                } else if flt == i16(EVFILT_TIMER) {
+                    if now_tsc >= (*kn).next_deadline_tsc {
+                        ready = true
+                        ev_data = i64(1)
+                        if (*kn).period_tsc > u64(0) {
+                            (*kn).next_deadline_tsc = now_tsc + (*kn).period_tsc
+                        }
+                    }
+                } else if flt == i16(EVFILT_READ) {
+                    if use_user_fds {
+                        $eof := false
+                        avail := user_fd_readable_bytes(int((*kn).ident), ($&eof) as *raw bool)
+                        if avail > 0 || eof {
+                            ready = true
+                            ev_data = i64(avail)
+                            if eof {
+                                ev_flags = ev_flags | u16(EV_EOF)
+                            }
+                        }
+                    } else if (*kn).data > i64(0) {
+                        ready = true
+                        ev_data = (*kn).data
+                    }
+                } else if flt == i16(EVFILT_WRITE) {
+                    if use_user_fds {
+                        space := user_fd_writable_bytes(int((*kn).ident))
+                        if space > 0 {
+                            ready = true
+                            ev_data = i64(space)
+                        }
+                    } else if (*kn).data > i64(0) {
+                        ready = true
+                        ev_data = (*kn).data
+                    }
+                }
+
+                if ready {
+                    dst := ((out_evs as usize) + usize(emitted * sizeof(Kevent64))) as *raw Kevent64
+                    *dst = Kevent64{
+                        ident: (*kn).ident,
+                        filter: flt,
+                        flags: ev_flags,
+                        fflags: ev_fflags,
+                        data: ev_data,
+                        udata: (*kn).udata,
+                        ext0: u64(0),
+                        ext1: u64(0)
+                    }
+                    emitted += 1
+                    g_kq_total_events += u64(1)
+
+                    if (*kn).oneshot != u8(0) {
+                        mem.memset(kn as *raw u8, u8(0), sizeof(Knote))
+                        if g_kq_table[slot].knote_count > u16(0) {
+                            g_kq_table[slot].knote_count -= u16(1)
+                        }
+                    }
+                }
+            }
+            k += 1
+        }
+    }
+    << emitted
+}
+
+pub fn kqueue_self_test() bool {
+    kq_ensure_init()
+    free_before := pmm_free_frames()
+
+    slot := kqueue_alloc_slot()
+    if slot < 0 {
+        << false
+    }
+
+    $ok := true
+    unsafe {
+        // 1. Register EVFILT_USER (EV_ADD | EV_CLEAR) and EVFILT_TIMER (1 ms, EV_ADD | EV_ONESHOT)
+        $chg := Kevent64{
+            ident: u64(0x101),
+            filter: i16(EVFILT_USER),
+            flags: u16(EV_ADD | EV_CLEAR),
+            fflags: u32(0),
+            data: i64(0),
+            udata: 0xABCD111122223333u64,
+            ext0: u64(0),
+            ext1: u64(0)
+        }
+        if kqueue_apply_change_kernel(slot, ($&chg) as *raw Kevent64) != 0 {
+            ok = false
+        }
+
+        $tchg := Kevent64{
+            ident: u64(0x202),
+            filter: i16(EVFILT_TIMER),
+            flags: u16(EV_ADD | EV_ONESHOT),
+            fflags: u32(0),
+            data: i64(1), // 1 ms
+            udata: 0x7777888899990000u64,
+            ext0: u64(0),
+            ext1: u64(0)
+        }
+        if kqueue_apply_change_kernel(slot, ($&tchg) as *raw Kevent64) != 0 {
+            ok = false
+        }
+
+        // Trigger EVFILT_USER with NOTE_FFCOPY | 0x5A | NOTE_TRIGGER
+        $trig := Kevent64{
+            ident: u64(0x101),
+            filter: i16(EVFILT_USER),
+            flags: u16(0),
+            fflags: u32(NOTE_FFCOPY | NOTE_TRIGGER | 0x5A),
+            data: i64(0),
+            udata: u64(0),
+            ext0: u64(0),
+            ext1: u64(0)
+        }
+        if kqueue_apply_change_kernel(slot, ($&trig) as *raw Kevent64) != 0 {
+            ok = false
+        }
+
+        // Spin ~1.2 ms in TSC ticks so EVFILT_TIMER expires deterministically
+        target := arch.rdtsc() + commpage_tsc_khz() + (commpage_tsc_khz() >> u64(2))
+        $spins := 0
+        while arch.rdtsc() < target && spins < 20000000 {
+            arch.pause()
+            spins += 1
+        }
+
+        $evs := [4]Kevent64{}
+        n := kqueue_poll_events_kernel(slot, ($&evs[0]) as *raw Kevent64, 4, false)
+        if n != 2 {
+            ok = false
+        } else {
+            if evs[0].ident != u64(0x101) || evs[0].udata != 0xABCD111122223333u64 || evs[0].fflags != u32(0x5A) {
+                ok = false
+            }
+            if evs[1].ident != u64(0x202) || evs[1].udata != 0x7777888899990000u64 || evs[1].data < i64(1) {
+                ok = false
+            }
+        }
+
+        // Subsequent poll must return 0 (EV_CLEAR reset EVFILT_USER, EV_ONESHOT removed EVFILT_TIMER)
+        if kqueue_poll_events_kernel(slot, ($&evs[0]) as *raw Kevent64, 4, false) != 0 {
+            ok = false
+        }
+    }
+
+    kqueue_close_slot(slot)
+
+    // 2. Also verify Ring 3 Darwin MAC_KQUEUE (362) + MAC_KEVENT64 (369) on real user pipe FDs!
+    if !user_darwin_xnu_self_test() {
+        ok = false
+    }
+
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+
+    if ok {
+        unsafe {
+            $buf := [128]u8{}
+            $fb := fmt.fmt_buf_new(($&buf[0]) as *raw u8, usize(128))
+            fb.write_str("[KQUEUE] filters=READ/WRITE/TIMER/USER kevent64=OK oneshot=OK evts=")
+            fb.write_u64(g_kq_total_events)
+            fb.write_str(" OK\n")
+            serial_put_buf(fb.buf, int(fb.len))
+        }
+    }
+    << ok
+}

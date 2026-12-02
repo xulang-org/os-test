@@ -1,0 +1,791 @@
+@main
+$freestanding
+
+#core/fmt
+#core/mem
+
+// Apple File System (APFS) on-disk container & volume constants
+pub const APFS_NX_MAGIC = 0x4253584E   // 'NXSB' little-endian
+pub const APFS_VOL_MAGIC = 0x42535041  // 'APSB' little-endian
+pub const APFS_BLOCK_SIZE = 4096
+pub const APFS_ARENA_BLOCKS = 64
+
+const APFS_OBJ_NX_SUPERBLOCK = 1
+const APFS_OBJ_BTREE = 2
+const APFS_OBJ_OMAP = 11
+const APFS_OBJ_FS_SUPERBLOCK = 13
+const APFS_OBJ_DATA_EXTENT = 32
+
+const APFS_OID_NX = 1u64
+const APFS_OID_OMAP = 2u64
+const APFS_OID_APSB = 0x402u64
+const APFS_OID_CAT_ROOT = 0x403u64
+
+const APFS_MAX_OMAP_ENTRIES = 32
+const APFS_MAX_CAT_RECORDS = 16
+const APFS_MAX_SNAPS = 4
+
+@repr("C")
+struct ApfsObjPhys {
+    o_cksum u64
+    o_oid u64
+    o_xid u64
+    o_type u32
+    o_subtype u32
+}
+
+@repr("C")
+struct ApfsSnapMeta {
+    used u8
+    name_len u8
+    pad0 u16
+    apsb_blk u32
+    omap_blk u32
+    cat_blk u32
+    snap_xid u64
+    pinned_mask u64
+    name [32]u8
+}
+
+@repr("C")
+struct ApfsNxSuper {
+    hdr ApfsObjPhys
+    nx_magic u32
+    nx_block_size u32
+    nx_block_count u64
+    nx_next_oid u64
+    nx_next_xid u64
+    nx_apsb_blk u32
+    nx_omap_blk u32
+    nx_alloc_bitmap u64
+    nx_pinned_bitmap u64
+    snaps [APFS_MAX_SNAPS]ApfsSnapMeta
+}
+
+@repr("C")
+struct ApfsVolSuper {
+    hdr ApfsObjPhys
+    apfs_magic u32
+    apfs_fs_index u32
+    apfs_omap_oid u64
+    apfs_root_tree_oid u64
+    apfs_num_files u64
+    apfs_num_snaps u64
+    vol_name [32]u8
+}
+
+@repr("C")
+struct ApfsOmapEntry {
+    oid u64
+    xid u64
+    paddr_blk u32
+    flags u32
+}
+
+@repr("C")
+struct ApfsOmapBlock {
+    hdr ApfsObjPhys
+    entry_count u32
+    pad0 u32
+    entries [APFS_MAX_OMAP_ENTRIES]ApfsOmapEntry
+}
+
+@repr("C")
+struct ApfsCatRecord {
+    used u8
+    name_len u8
+    pad0 u16
+    size u32
+    ino u64
+    data_oid u64
+    xid u64
+    name [48]u8
+}
+
+@repr("C")
+struct ApfsCatBtreeBlock {
+    hdr ApfsObjPhys
+    bt_flags u16
+    bt_level u16
+    bt_key_count u32
+    records [APFS_MAX_CAT_RECORDS]ApfsCatRecord
+}
+
+static_assert(sizeof(ApfsObjPhys) == 32, "APFS obj_phys_t header must be 32 bytes")
+static_assert(sizeof(ApfsSnapMeta) == 64, "APFS ApfsSnapMeta size mismatch")
+static_assert(sizeof(ApfsNxSuper) == 344, "APFS ApfsNxSuper size mismatch")
+static_assert(sizeof(ApfsVolSuper) == 104, "APFS ApfsVolSuper size mismatch")
+static_assert(sizeof(ApfsOmapEntry) == 24, "APFS ApfsOmapEntry size mismatch")
+static_assert(sizeof(ApfsOmapBlock) == 808, "APFS ApfsOmapBlock size mismatch")
+static_assert(sizeof(ApfsCatRecord) == 80, "APFS ApfsCatRecord size mismatch")
+static_assert(sizeof(ApfsCatBtreeBlock) == 1320, "APFS ApfsCatBtreeBlock size mismatch")
+
+static $g_apfs_last_xid u64
+static $g_apfs_snap_total u64
+
+fn apfs_nx_snap_ptr(nx *raw ApfsNxSuper, idx int) *raw ApfsSnapMeta {
+    << ((nx as usize) + usize(88 + idx * sizeof(ApfsSnapMeta))) as *raw ApfsSnapMeta
+}
+
+fn apfs_snap_name_ptr(sm *raw ApfsSnapMeta) *raw u8 {
+    << ((sm as usize) + usize(32)) as *raw u8
+}
+
+fn apfs_vol_name_ptr(vs *raw ApfsVolSuper) *raw u8 {
+    << ((vs as usize) + usize(72)) as *raw u8
+}
+
+fn apfs_omap_entry_ptr(om *raw ApfsOmapBlock, idx int) *raw ApfsOmapEntry {
+    << ((om as usize) + usize(40 + idx * sizeof(ApfsOmapEntry))) as *raw ApfsOmapEntry
+}
+
+fn apfs_cat_rec_ptr(cat *raw ApfsCatBtreeBlock, idx int) *raw ApfsCatRecord {
+    << ((cat as usize) + usize(40 + idx * sizeof(ApfsCatRecord))) as *raw ApfsCatRecord
+}
+
+fn apfs_cat_rec_name_ptr(rec *raw ApfsCatRecord) *raw u8 {
+    << ((rec as usize) + usize(32)) as *raw u8
+}
+
+pub fn apfs_snapshot_count() u64 {
+    unsafe {
+        << g_apfs_snap_total
+    }
+}
+
+fn apfs_mod_u32max(v u64) u64 {
+    // Fast exact reduction modulo 0xFFFFFFFF (2^32 - 1)
+    $x := (v & u64(0xFFFFFFFF)) + (v >> u64(32))
+    while x >= u64(0xFFFFFFFF) {
+        x = (x & u64(0xFFFFFFFF)) + (x >> u64(32))
+        if x == u64(0xFFFFFFFF) {
+            x = u64(0)
+        }
+    }
+    << x
+}
+
+/// Computes authentic APFS Fletcher-64 block checksum over bytes [8..4096) of a 4 KiB block.
+fn apfs_fletcher64(blk_ptr *raw u8) u64 {
+    $sum1 := u64(0)
+    $sum2 := u64(0)
+    unsafe {
+        $w := 2
+        while w < 1024 {
+            word := *(((blk_ptr as usize) + usize(w * 4)) as *raw u32)
+            sum1 = apfs_mod_u32max(sum1 + u64(word))
+            sum2 = apfs_mod_u32max(sum2 + sum1)
+            w += 1
+        }
+    }
+    ck1 := u64(0xFFFFFFFF) - apfs_mod_u32max(sum1 + sum2)
+    ck2 := u64(0xFFFFFFFF) - apfs_mod_u32max(sum1 + ck1)
+    << (ck2 << u64(32)) | ck1
+}
+
+fn apfs_seal_block(blk_ptr *raw u8, oid u64, xid u64, otype u32, subtype u32) {
+    unsafe {
+        hdr := blk_ptr as *raw ApfsObjPhys
+        (*hdr).o_oid = oid
+        (*hdr).o_xid = xid
+        (*hdr).o_type = otype
+        (*hdr).o_subtype = subtype
+        (*hdr).o_cksum = u64(0)
+        (*hdr).o_cksum = apfs_fletcher64(blk_ptr)
+    }
+}
+
+fn apfs_verify_block(blk_ptr *raw u8, expected_type u32) bool {
+    unsafe {
+        hdr := blk_ptr as *raw ApfsObjPhys
+        if expected_type != u32(0) && (*hdr).o_type != expected_type {
+            << false
+        }
+        << (*hdr).o_cksum == apfs_fletcher64(blk_ptr)
+    }
+}
+
+fn apfs_blk_ptr(arena u64, blk u32) *raw u8 {
+    << (arena + u64(blk) * u64(APFS_BLOCK_SIZE)) as *raw u8
+}
+
+fn apfs_alloc_cow_block(nx *raw ApfsNxSuper) int {
+    unsafe {
+        used_or_pinned := (*nx).nx_alloc_bitmap | (*nx).nx_pinned_bitmap
+        // Block 0 is NXSB; blocks 1..63 are CoW pool
+        $b := 1
+        while b < APFS_ARENA_BLOCKS {
+            bit := u64(1) << u64(b)
+            if (used_or_pinned & bit) == u64(0) {
+                (*nx).nx_alloc_bitmap = (*nx).nx_alloc_bitmap | bit
+                << b
+            }
+            b += 1
+        }
+    }
+    << -1
+}
+
+fn apfs_release_unpinned(nx *raw ApfsNxSuper, blk u32) {
+    if blk == u32(0) || blk >= u32(APFS_ARENA_BLOCKS) {
+        <<
+    }
+    unsafe {
+        bit := u64(1) << u64(blk)
+        if ((*nx).nx_pinned_bitmap & bit) == u64(0) {
+            (*nx).nx_alloc_bitmap = (*nx).nx_alloc_bitmap & (bit ^ 0xFFFFFFFFFFFFFFFFu64)
+        }
+    }
+}
+
+fn apfs_omap_lookup(om *raw ApfsOmapBlock, oid u64) int {
+    unsafe {
+        $i := 0
+        cnt := int((*om).entry_count)
+        while i < cnt && i < APFS_MAX_OMAP_ENTRIES {
+            ent := apfs_omap_entry_ptr(om, i)
+            if (*ent).oid == oid {
+                << int((*ent).paddr_blk)
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+fn apfs_omap_upsert(om *raw ApfsOmapBlock, oid u64, xid u64, paddr_blk u32) bool {
+    unsafe {
+        $i := 0
+        cnt := int((*om).entry_count)
+        while i < cnt && i < APFS_MAX_OMAP_ENTRIES {
+            ent := apfs_omap_entry_ptr(om, i)
+            if (*ent).oid == oid {
+                (*ent).xid = xid
+                (*ent).paddr_blk = paddr_blk
+                << true
+            }
+            i += 1
+        }
+        if cnt >= APFS_MAX_OMAP_ENTRIES {
+            << false
+        }
+        dst := apfs_omap_entry_ptr(om, cnt)
+        *dst = ApfsOmapEntry{oid: oid, xid: xid, paddr_blk: paddr_blk, flags: u32(0)}
+        (*om).entry_count = u32(cnt + 1)
+        << true
+    }
+}
+
+fn apfs_name_eq(rec *raw ApfsCatRecord, name &string) bool {
+    unsafe {
+        if int((*rec).name_len) != name.len {
+            << false
+        }
+        np := apfs_cat_rec_name_ptr(rec)
+        $i := 0
+        while i < name.len {
+            c := *(((np as usize) + usize(i)) as *raw u8)
+            if int(c) != (name[i] & 255) {
+                << false
+            }
+            i += 1
+        }
+    }
+    << true
+}
+
+fn apfs_format(arena u64) bool {
+    unsafe {
+        mem.memset(arena as *raw u8, u8(0), APFS_ARENA_BLOCKS * APFS_BLOCK_SIZE)
+        nx := apfs_blk_ptr(arena, u32(0)) as *raw ApfsNxSuper
+        (*nx).nx_magic = u32(APFS_NX_MAGIC)
+        (*nx).nx_block_size = u32(APFS_BLOCK_SIZE)
+        (*nx).nx_block_count = u64(APFS_ARENA_BLOCKS)
+        (*nx).nx_next_oid = u64(0x500)
+        (*nx).nx_next_xid = u64(2)
+        // Reserve block 0 (NXSB), block 1 (OMAP), block 2 (APSB), block 3 (Catalog B-Tree)
+        (*nx).nx_alloc_bitmap = u64(0xF)
+        (*nx).nx_pinned_bitmap = u64(0)
+        (*nx).nx_omap_blk = u32(1)
+        (*nx).nx_apsb_blk = u32(2)
+
+        xid := u64(1)
+        om := apfs_blk_ptr(arena, u32(1)) as *raw ApfsOmapBlock
+        _ := apfs_omap_upsert(om, APFS_OID_APSB, xid, u32(2))
+        _ := apfs_omap_upsert(om, APFS_OID_CAT_ROOT, xid, u32(3))
+        apfs_seal_block(om as *raw u8, APFS_OID_OMAP, xid, u32(APFS_OBJ_OMAP), u32(0))
+
+        vs := apfs_blk_ptr(arena, u32(2)) as *raw ApfsVolSuper
+        (*vs).apfs_magic = u32(APFS_VOL_MAGIC)
+        (*vs).apfs_fs_index = u32(0)
+        (*vs).apfs_omap_oid = APFS_OID_OMAP
+        (*vs).apfs_root_tree_oid = APFS_OID_CAT_ROOT
+        vname := "Macintosh HD"
+        vnp := apfs_vol_name_ptr(vs)
+        for vi in 0:vname.len {
+            *(((vnp as usize) + usize(vi)) as *raw u8) = u8(vname[vi] & 255)
+        }
+        apfs_seal_block(vs as *raw u8, APFS_OID_APSB, xid, u32(APFS_OBJ_FS_SUPERBLOCK), u32(0))
+
+        cat := apfs_blk_ptr(arena, u32(3)) as *raw ApfsCatBtreeBlock
+        (*cat).bt_flags = u16(0x0005) // BTNODE_ROOT | BTNODE_LEAF
+        (*cat).bt_level = u16(0)
+        (*cat).bt_key_count = u32(0)
+        apfs_seal_block(cat as *raw u8, APFS_OID_CAT_ROOT, xid, u32(APFS_OBJ_BTREE), u32(14))
+
+        apfs_seal_block(nx as *raw u8, APFS_OID_NX, xid, u32(APFS_OBJ_NX_SUPERBLOCK), u32(0))
+        << true
+    }
+}
+
+fn apfs_write_file_cow(arena u64, path &string, data &string, out_data_blk *raw u32) bool {
+    if path.len <= 0 || path.len >= 48 || data.len > (APFS_BLOCK_SIZE - 32) {
+        << false
+    }
+    unsafe {
+        nx := apfs_blk_ptr(arena, u32(0)) as *raw ApfsNxSuper
+        if !apfs_verify_block(nx as *raw u8, u32(APFS_OBJ_NX_SUPERBLOCK)) || (*nx).nx_magic != u32(APFS_NX_MAGIC) {
+            << false
+        }
+        old_om_blk := (*nx).nx_omap_blk
+        old_vs_blk := (*nx).nx_apsb_blk
+        old_om := apfs_blk_ptr(arena, old_om_blk) as *raw ApfsOmapBlock
+        old_vs := apfs_blk_ptr(arena, old_vs_blk) as *raw ApfsVolSuper
+        if !apfs_verify_block(old_om as *raw u8, u32(APFS_OBJ_OMAP)) || !apfs_verify_block(old_vs as *raw u8, u32(APFS_OBJ_FS_SUPERBLOCK)) {
+            << false
+        }
+        old_cat_i := apfs_omap_lookup(old_om, APFS_OID_CAT_ROOT)
+        if old_cat_i <= 0 {
+            << false
+        }
+        old_cat := apfs_blk_ptr(arena, u32(old_cat_i)) as *raw ApfsCatBtreeBlock
+        if !apfs_verify_block(old_cat as *raw u8, u32(APFS_OBJ_BTREE)) {
+            << false
+        }
+
+        // Allocate fresh Copy-on-Write blocks for data extent, catalog B-Tree, OMAP, and APSB
+        new_data_b := apfs_alloc_cow_block(nx)
+        new_cat_b := apfs_alloc_cow_block(nx)
+        new_om_b := apfs_alloc_cow_block(nx)
+        new_vs_b := apfs_alloc_cow_block(nx)
+        if new_data_b < 0 || new_cat_b < 0 || new_om_b < 0 || new_vs_b < 0 {
+            << false
+        }
+
+        xid := (*nx).nx_next_xid
+        (*nx).nx_next_xid = xid + u64(1)
+
+        // Clone OMAP, APSB, and Catalog B-Tree into new CoW blocks
+        new_om := apfs_blk_ptr(arena, u32(new_om_b)) as *raw ApfsOmapBlock
+        new_vs := apfs_blk_ptr(arena, u32(new_vs_b)) as *raw ApfsVolSuper
+        new_cat := apfs_blk_ptr(arena, u32(new_cat_b)) as *raw ApfsCatBtreeBlock
+        mem.memcpy(new_om as *raw u8, old_om as *raw u8, APFS_BLOCK_SIZE)
+        mem.memcpy(new_vs as *raw u8, old_vs as *raw u8, APFS_BLOCK_SIZE)
+        mem.memcpy(new_cat as *raw u8, old_cat as *raw u8, APFS_BLOCK_SIZE)
+
+        // Check if file already exists in catalog
+        $slot := -1
+        $free_slot := -1
+        $ri := 0
+        while ri < APFS_MAX_CAT_RECORDS {
+            rec := apfs_cat_rec_ptr(new_cat, ri)
+            if (*rec).used != u8(0) {
+                if apfs_name_eq(rec, path) {
+                    slot = ri
+                    <-
+                }
+            } else if free_slot < 0 {
+                free_slot = ri
+            }
+            ri += 1
+        }
+
+        $data_oid := u64(0)
+        $old_data_blk := -1
+        if slot >= 0 {
+            srec := apfs_cat_rec_ptr(new_cat, slot)
+            data_oid = (*srec).data_oid
+            old_data_blk = apfs_omap_lookup(old_om, data_oid)
+        } else {
+            if free_slot < 0 {
+                << false
+            }
+            slot = free_slot
+            data_oid = (*nx).nx_next_oid
+            (*nx).nx_next_oid = data_oid + u64(1)
+            (*new_cat).bt_key_count += u32(1)
+            (*new_vs).apfs_num_files += u64(1)
+        }
+
+        // Write file payload into new CoW data block (after 32-byte obj_phys_t header)
+        dptr := apfs_blk_ptr(arena, u32(new_data_b))
+        mem.memset(dptr, u8(0), APFS_BLOCK_SIZE)
+        $di := 0
+        while di < data.len {
+            *(((dptr as usize) + usize(32 + di)) as *raw u8) = u8(data[di] & 255)
+            di += 1
+        }
+        apfs_seal_block(dptr, data_oid, xid, u32(APFS_OBJ_DATA_EXTENT), u32(0))
+
+        // Update catalog record
+        trec := apfs_cat_rec_ptr(new_cat, slot)
+        mem.memset(trec as *raw u8, u8(0), sizeof(ApfsCatRecord))
+        (*trec).used = u8(1)
+        (*trec).name_len = u8(path.len)
+        (*trec).size = u32(data.len)
+        (*trec).ino = u64(100 + slot)
+        (*trec).data_oid = data_oid
+        (*trec).xid = xid
+        tnp := apfs_cat_rec_name_ptr(trec)
+        for pi in 0:path.len {
+            *(((tnp as usize) + usize(pi)) as *raw u8) = u8(path[pi] & 255)
+        }
+        apfs_seal_block(new_cat as *raw u8, APFS_OID_CAT_ROOT, xid, u32(APFS_OBJ_BTREE), u32(14))
+
+        // Update OMAP mappings to point to new CoW physical blocks
+        _ := apfs_omap_upsert(new_om, data_oid, xid, u32(new_data_b))
+        _ := apfs_omap_upsert(new_om, APFS_OID_CAT_ROOT, xid, u32(new_cat_b))
+        _ := apfs_omap_upsert(new_om, APFS_OID_APSB, xid, u32(new_vs_b))
+        apfs_seal_block(new_om as *raw u8, APFS_OID_OMAP, xid, u32(APFS_OBJ_OMAP), u32(0))
+        apfs_seal_block(new_vs as *raw u8, APFS_OID_APSB, xid, u32(APFS_OBJ_FS_SUPERBLOCK), u32(0))
+
+        // Reclaim superseded blocks ONLY if not pinned by any snapshot!
+        if old_data_blk > 0 {
+            apfs_release_unpinned(nx, u32(old_data_blk))
+        }
+        apfs_release_unpinned(nx, u32(old_cat_i))
+        apfs_release_unpinned(nx, old_om_blk)
+        apfs_release_unpinned(nx, old_vs_blk)
+
+        (*nx).nx_omap_blk = u32(new_om_b)
+        (*nx).nx_apsb_blk = u32(new_vs_b)
+        apfs_seal_block(nx as *raw u8, APFS_OID_NX, xid, u32(APFS_OBJ_NX_SUPERBLOCK), u32(0))
+
+        if (out_data_blk as usize) != usize(0) {
+            *out_data_blk = u32(new_data_b)
+        }
+        g_apfs_last_xid = xid
+        << true
+    }
+}
+
+fn apfs_unlink_cow(arena u64, path &string) bool {
+    unsafe {
+        nx := apfs_blk_ptr(arena, u32(0)) as *raw ApfsNxSuper
+        old_om_blk := (*nx).nx_omap_blk
+        old_vs_blk := (*nx).nx_apsb_blk
+        old_om := apfs_blk_ptr(arena, old_om_blk) as *raw ApfsOmapBlock
+        old_vs := apfs_blk_ptr(arena, old_vs_blk) as *raw ApfsVolSuper
+        old_cat_i := apfs_omap_lookup(old_om, APFS_OID_CAT_ROOT)
+        if old_cat_i <= 0 {
+            << false
+        }
+        old_cat := apfs_blk_ptr(arena, u32(old_cat_i)) as *raw ApfsCatBtreeBlock
+
+        new_cat_b := apfs_alloc_cow_block(nx)
+        new_om_b := apfs_alloc_cow_block(nx)
+        new_vs_b := apfs_alloc_cow_block(nx)
+        if new_cat_b < 0 || new_om_b < 0 || new_om_b < 0 {
+            << false
+        }
+
+        xid := (*nx).nx_next_xid
+        (*nx).nx_next_xid = xid + u64(1)
+
+        new_om := apfs_blk_ptr(arena, u32(new_om_b)) as *raw ApfsOmapBlock
+        new_vs := apfs_blk_ptr(arena, u32(new_vs_b)) as *raw ApfsVolSuper
+        new_cat := apfs_blk_ptr(arena, u32(new_cat_b)) as *raw ApfsCatBtreeBlock
+        mem.memcpy(new_om as *raw u8, old_om as *raw u8, APFS_BLOCK_SIZE)
+        mem.memcpy(new_vs as *raw u8, old_vs as *raw u8, APFS_BLOCK_SIZE)
+        mem.memcpy(new_cat as *raw u8, old_cat as *raw u8, APFS_BLOCK_SIZE)
+
+        $found := false
+        $old_data_blk := -1
+        $ri := 0
+        while ri < APFS_MAX_CAT_RECORDS {
+            rec := apfs_cat_rec_ptr(new_cat, ri)
+            if (*rec).used != u8(0) && apfs_name_eq(rec, path) {
+                old_data_blk = apfs_omap_lookup(old_om, (*rec).data_oid)
+                mem.memset(rec as *raw u8, u8(0), sizeof(ApfsCatRecord))
+                if (*new_cat).bt_key_count > u32(0) { (*new_cat).bt_key_count -= u32(1) }
+                if (*new_vs).apfs_num_files > u64(0) { (*new_vs).apfs_num_files -= u64(1) }
+                found = true
+                <-
+            }
+            ri += 1
+        }
+        if !found {
+            << false
+        }
+
+        apfs_seal_block(new_cat as *raw u8, APFS_OID_CAT_ROOT, xid, u32(APFS_OBJ_BTREE), u32(14))
+        _ := apfs_omap_upsert(new_om, APFS_OID_CAT_ROOT, xid, u32(new_cat_b))
+        _ := apfs_omap_upsert(new_om, APFS_OID_APSB, xid, u32(new_vs_b))
+        apfs_seal_block(new_om as *raw u8, APFS_OID_OMAP, xid, u32(APFS_OBJ_OMAP), u32(0))
+        apfs_seal_block(new_vs as *raw u8, APFS_OID_APSB, xid, u32(APFS_OBJ_FS_SUPERBLOCK), u32(0))
+
+        if old_data_blk > 0 {
+            apfs_release_unpinned(nx, u32(old_data_blk))
+        }
+        apfs_release_unpinned(nx, u32(old_cat_i))
+        apfs_release_unpinned(nx, old_om_blk)
+        apfs_release_unpinned(nx, old_vs_blk)
+
+        (*nx).nx_omap_blk = u32(new_om_b)
+        (*nx).nx_apsb_blk = u32(new_vs_b)
+        apfs_seal_block(nx as *raw u8, APFS_OID_NX, xid, u32(APFS_OBJ_NX_SUPERBLOCK), u32(0))
+        g_apfs_last_xid = xid
+        << true
+    }
+}
+
+/// Creates an O(1) Copy-on-Write APFS snapshot pinning current volume B-Tree, OMAP & extents.
+fn apfs_create_snapshot(arena u64, snap_name &string, out_snap_idx *raw int) bool {
+    if snap_name.len <= 0 || snap_name.len >= 32 {
+        << false
+    }
+    unsafe {
+        nx := apfs_blk_ptr(arena, u32(0)) as *raw ApfsNxSuper
+        if !apfs_verify_block(nx as *raw u8, u32(APFS_OBJ_NX_SUPERBLOCK)) {
+            << false
+        }
+        om := apfs_blk_ptr(arena, (*nx).nx_omap_blk) as *raw ApfsOmapBlock
+        vs := apfs_blk_ptr(arena, (*nx).nx_apsb_blk) as *raw ApfsVolSuper
+        cat_b := apfs_omap_lookup(om, APFS_OID_CAT_ROOT)
+        if cat_b <= 0 {
+            << false
+        }
+
+        $sidx := -1
+        $si := 0
+        while si < APFS_MAX_SNAPS {
+            sm_chk := apfs_nx_snap_ptr(nx, si)
+            if (*sm_chk).used == u8(0) {
+                sidx = si
+                <-
+            }
+            si += 1
+        }
+        if sidx < 0 {
+            << false
+        }
+
+        xid := (*nx).nx_next_xid
+        (*nx).nx_next_xid = xid + u64(1)
+
+        // Pin all currently allocated blocks in O(1) so future CoW mutations never overwrite them
+        pinned := (*nx).nx_alloc_bitmap
+        (*nx).nx_pinned_bitmap = (*nx).nx_pinned_bitmap | pinned
+
+        sm := apfs_nx_snap_ptr(nx, sidx)
+        mem.memset(sm as *raw u8, u8(0), sizeof(ApfsSnapMeta))
+        (*sm).used = u8(1)
+        (*sm).name_len = u8(snap_name.len)
+        (*sm).apsb_blk = (*nx).nx_apsb_blk
+        (*sm).omap_blk = (*nx).nx_omap_blk
+        (*sm).cat_blk = u32(cat_b)
+        (*sm).snap_xid = (*vs).hdr.o_xid
+        (*sm).pinned_mask = pinned
+        snp := apfs_snap_name_ptr(sm)
+        for ni in 0:snap_name.len {
+            *(((snp as usize) + usize(ni)) as *raw u8) = u8(snap_name[ni] & 255)
+        }
+
+        apfs_seal_block(nx as *raw u8, APFS_OID_NX, xid, u32(APFS_OBJ_NX_SUPERBLOCK), u32(0))
+        if (out_snap_idx as usize) != usize(0) {
+            *out_snap_idx = sidx
+        }
+        g_apfs_last_xid = xid
+        g_apfs_snap_total += u64(1)
+        << true
+    }
+}
+
+/// Reads a file from either the live volume (`snap_idx < 0`) or a historical O(1) snapshot (`snap_idx >= 0`),
+/// verifying Fletcher-64 block checksums along every step of the traversal!
+fn apfs_read_checked(arena u64, snap_idx int, path &string, out_buf *raw u8, cap int) int {
+    unsafe {
+        nx := apfs_blk_ptr(arena, u32(0)) as *raw ApfsNxSuper
+        if !apfs_verify_block(nx as *raw u8, u32(APFS_OBJ_NX_SUPERBLOCK)) || (*nx).nx_magic != u32(APFS_NX_MAGIC) {
+            << -1
+        }
+        $om_blk := (*nx).nx_omap_blk
+        $vs_blk := (*nx).nx_apsb_blk
+        if snap_idx >= 0 {
+            if snap_idx >= APFS_MAX_SNAPS {
+                << -1
+            }
+            sm_rd := apfs_nx_snap_ptr(nx, snap_idx)
+            if (*sm_rd).used == u8(0) {
+                << -1
+            }
+            om_blk = (*sm_rd).omap_blk
+            vs_blk = (*sm_rd).apsb_blk
+        }
+
+        vs := apfs_blk_ptr(arena, vs_blk) as *raw ApfsVolSuper
+        om := apfs_blk_ptr(arena, om_blk) as *raw ApfsOmapBlock
+        if !apfs_verify_block(vs as *raw u8, u32(APFS_OBJ_FS_SUPERBLOCK)) || (*vs).apfs_magic != u32(APFS_VOL_MAGIC) {
+            << -1
+        }
+        if !apfs_verify_block(om as *raw u8, u32(APFS_OBJ_OMAP)) {
+            << -1
+        }
+
+        cat_i := apfs_omap_lookup(om, (*vs).apfs_root_tree_oid)
+        if cat_i <= 0 {
+            << -1
+        }
+        cat := apfs_blk_ptr(arena, u32(cat_i)) as *raw ApfsCatBtreeBlock
+        if !apfs_verify_block(cat as *raw u8, u32(APFS_OBJ_BTREE)) {
+            << -1
+        }
+
+        $ri := 0
+        while ri < APFS_MAX_CAT_RECORDS {
+            rec := apfs_cat_rec_ptr(cat, ri)
+            if (*rec).used != u8(0) && apfs_name_eq(rec, path) {
+                dblk := apfs_omap_lookup(om, (*rec).data_oid)
+                if dblk <= 0 {
+                    << -1
+                }
+                dptr := apfs_blk_ptr(arena, u32(dblk))
+                if !apfs_verify_block(dptr, u32(APFS_OBJ_DATA_EXTENT)) {
+                    << -2 // Checksum corruption detected!
+                }
+                $to_copy := int((*rec).size)
+                if to_copy > cap {
+                    to_copy = cap
+                }
+                if to_copy > 0 {
+                    mem.memcpy(out_buf, ((dptr as usize) + usize(32)) as *raw u8, to_copy)
+                }
+                << to_copy
+            }
+            ri += 1
+        }
+    }
+    << -404
+}
+
+fn apfs_buf_eq(buf *raw u8, n int, s &string) bool {
+    if n != s.len {
+        << false
+    }
+    unsafe {
+        $i := 0
+        while i < n {
+            if int(*(((buf as usize) + usize(i)) as *raw u8)) != (s[i] & 255) {
+                << false
+            }
+            i += 1
+        }
+    }
+    << true
+}
+
+pub fn apfs_self_test() bool {
+    free_before := pmm_free_frames()
+    arena := pmm_alloc_contiguous(APFS_ARENA_BLOCKS)
+    if arena == u64(0) {
+        serial_puts("[APFS] FAIL: out of contiguous PMM frames\n")
+        << false
+    }
+
+    $ok := true
+    $snap_idx := -1
+    $blk_v1 := u32(0)
+    $blk_v2 := u32(0)
+
+    if !apfs_format(arena) {
+        pmm_free_contiguous(arena, APFS_ARENA_BLOCKS)
+        << false
+    }
+
+    f_plist := "/System/SystemVersion.plist"
+    d_plist := "ProductName=macOS;ProductVersion=15.1;Build=24B83"
+    f_note := "/Users/dmy/notes.txt"
+    d_v1 := "APFS-SNAP-V1-IMMUTABLE!"
+    d_v2 := "APFS-LIVE-V2-COW-MUTATED!!"
+    s_name := "com.apple.os.snap1"
+
+    $rbuf := [128]u8{}
+    unsafe {
+        rp := ($&rbuf[0]) as *raw u8
+        if !apfs_write_file_cow(arena, &f_plist, &d_plist, 0 as *raw u32) {
+            ok = false
+        }
+        if !apfs_write_file_cow(arena, &f_note, &d_v1, ($&blk_v1) as *raw u32) {
+            ok = false
+        }
+
+        // Take O(1) Copy-on-Write snapshot before mutating & unlinking
+        if !apfs_create_snapshot(arena, &s_name, ($&snap_idx) as *raw int) || snap_idx != 0 {
+            ok = false
+        }
+
+        // Mutate /Users/dmy/notes.txt and unlink /System/SystemVersion.plist in live volume
+        if !apfs_write_file_cow(arena, &f_note, &d_v2, ($&blk_v2) as *raw u32) {
+            ok = false
+        }
+        // CoW invariant: pinned snapshot extent blk_v1 MUST NOT be overwritten by blk_v2!
+        if blk_v1 == u32(0) || blk_v2 == u32(0) || blk_v1 == blk_v2 {
+            ok = false
+        }
+        if !apfs_unlink_cow(arena, &f_plist) {
+            ok = false
+        }
+
+        // 1. Verify live volume state (snap_idx = -1): sees d_v2 and unlinked plist (-404)
+        n_live := apfs_read_checked(arena, -1, &f_note, rp, 128)
+        if !apfs_buf_eq(rp, n_live, &d_v2) {
+            ok = false
+        }
+        if apfs_read_checked(arena, -1, &f_plist, rp, 128) != -404 {
+            ok = false
+        }
+
+        // 2. Mount O(1) snapshot @snap1 (snap_idx = 0): recovers BOTH original d_v1 and d_plist intact!
+        n_snap_note := apfs_read_checked(arena, snap_idx, &f_note, rp, 128)
+        if !apfs_buf_eq(rp, n_snap_note, &d_v1) {
+            ok = false
+        }
+        n_snap_plist := apfs_read_checked(arena, snap_idx, &f_plist, rp, 128)
+        if !apfs_buf_eq(rp, n_snap_plist, &d_plist) {
+            ok = false
+        }
+
+        // 3. Verify Fletcher-64 single-bit corruption detection on live data block
+        live_dptr := apfs_blk_ptr(arena, blk_v2)
+        bad_byte_ptr := ((live_dptr as usize) + usize(40)) as *raw u8
+        *bad_byte_ptr = *bad_byte_ptr ^ u8(0x01)
+        if apfs_read_checked(arena, -1, &f_note, rp, 128) != -2 {
+            ok = false
+        }
+        // Restore flipped bit and confirm checksum passes again
+        *bad_byte_ptr = *bad_byte_ptr ^ u8(0x01)
+        if apfs_read_checked(arena, -1, &f_note, rp, 128) != d_v2.len {
+            ok = false
+        }
+    }
+
+    pmm_free_contiguous(arena, APFS_ARENA_BLOCKS)
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+
+    if ok {
+        unsafe {
+            $fb := fmt.fmt_buf_new(($&rbuf[0]) as *raw u8, usize(128))
+            fb.write_str("[APFS] magic=NXSB/APSB fletcher64=OK xid=")
+            fb.write_u64(g_apfs_last_xid)
+            fb.write_str(" cow_ext=")
+            fb.write_u64(u64(blk_v1))
+            fb.write_str("->")
+            fb.write_u64(u64(blk_v2))
+            fb.write_str(" snap_mount=OK\n")
+            serial_put_buf(fb.buf, int(fb.len))
+        }
+    }
+    << ok
+}

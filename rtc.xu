@@ -212,10 +212,10 @@ pub fn rtc_unix_clock(out_sec *raw u64, out_subticks *raw u64) {
             elapsed = ticks - g_boot_ticks
         }
         if (out_sec as usize) != usize(0) {
-            *out_sec = g_boot_epoch + (elapsed / u64(100))
+            *out_sec = g_boot_epoch + (elapsed / u64(PIT_HZ))
         }
         if (out_subticks as usize) != usize(0) {
-            *out_subticks = elapsed % u64(100)
+            *out_subticks = elapsed % u64(PIT_HZ)
         }
     }
 }

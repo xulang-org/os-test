@@ -1,0 +1,557 @@
+@main
+$freestanding
+
+#core/acpi
+#core/arch
+#core/fmt
+#core/mem
+
+pub const COMMPAGE_VA = 0x00007FFFFFE00000u64
+pub const COMMPAGE_SIZE = 4096
+
+// CommPage field offsets (modeled after Apple XNU x86_64 64-bit CommPage)
+pub const CP_OFF_SIGNATURE = 0x000
+pub const CP_OFF_BUILD_TAG = 0x010
+pub const CP_OFF_VERSION = 0x01E
+pub const CP_OFF_CPU_CAPS64 = 0x020
+pub const CP_OFF_NCPUS = 0x028
+pub const CP_OFF_PHYS_CPUS = 0x029
+pub const CP_OFF_LOGICAL_CPUS = 0x02A
+pub const CP_OFF_CACHELINE = 0x02C
+pub const CP_OFF_MEMSIZE = 0x038
+pub const CP_OFF_NT_GEN = 0x050
+pub const CP_OFF_NT_TSC_BASE = 0x058
+pub const CP_OFF_NT_NUMER = 0x060
+pub const CP_OFF_NT_DENOM = 0x064
+pub const CP_OFF_NT_NS_BASE = 0x068
+pub const CP_OFF_BOOT_SEC = 0x070
+
+// CPU capability bits published in CommPage +0x020
+const KCAP_SSE2 = 0x0001u64
+const KCAP_SSE42 = 0x0002u64
+const KCAP_AVX = 0x0004u64
+const KCAP_AVX2 = 0x0008u64
+const KCAP_XSAVE = 0x0010u64
+const KCAP_FSGSBASE = 0x0020u64
+const KCAP_SMEP = 0x0040u64
+const KCAP_SMAP = 0x0080u64
+const KCAP_UMIP = 0x0100u64
+const KCAP_PKU = 0x0200u64
+const KCAP_POPCNT = 0x0400u64
+
+// Darwin sysctl CTL classes and selectors
+pub const DARWIN_CTL_KERN = 1
+pub const DARWIN_CTL_HW = 6
+
+pub const DARWIN_KERN_OSTYPE = 1
+pub const DARWIN_KERN_OSRELEASE = 2
+pub const DARWIN_KERN_OSREV = 3
+pub const DARWIN_KERN_VERSION = 4
+pub const DARWIN_KERN_HOSTNAME = 10
+pub const DARWIN_KERN_OSPRODUCTVERSION = 65
+
+pub const DARWIN_HW_MACHINE = 1
+pub const DARWIN_HW_MODEL = 2
+pub const DARWIN_HW_NCPU = 3
+pub const DARWIN_HW_PAGESIZE = 7
+pub const DARWIN_HW_TB_FREQ = 15
+pub const DARWIN_HW_MEMSIZE = 24
+pub const DARWIN_HW_AVAILCPU = 25
+
+@align(4096)
+static $g_commpage [4096]u8
+
+static $g_commpage_ready int
+static $g_commpage_tsc_khz u64
+static $g_commpage_boot_tsc u64
+static $g_commpage_sysctl_calls u64
+
+// Ring 3 machine-code probe attempting to write to Read-Only CommPage (triggers #PF vec 14):
+// mov rax, 0x00007FFFFFE00000; mov byte ptr [rax], 0x58; mov eax, 60; mov edi, 99; syscall
+static commpage_ro_fault_stub [26]u8 = [
+    0x48, 0xB8, 0x00, 0x00, 0xE0, 0xFF, 0xFF, 0x7F, 0x00, 0x00,
+    0xC6, 0x00, 0x58,
+    0xB8, 0x3C, 0x00, 0x00, 0x00,
+    0xBF, 0x63, 0x00, 0x00, 0x00,
+    0x0F, 0x05, 0xC3
+]
+
+fn cp_udiv64(num u64, den u64) u64 {
+    if den == u64(0) {
+        << u64(0)
+    }
+    $q := u64(0)
+    $r := u64(0)
+    $i := 63
+    while i >= 0 {
+        carry := (r >> u64(63)) & u64(1)
+        r = (r << u64(1)) | ((num >> u64(i)) & u64(1))
+        if carry != u64(0) || r >= den {
+            r = r - den
+            q = q | (u64(1) << u64(i))
+        }
+        i -= 1
+    }
+    << q
+}
+
+fn cp_probe_caps64() u64 {
+    $caps := u64(0)
+    unsafe {
+        $cp1 := arch.CpuidResult{eax: u32(0), ebx: u32(0), ecx: u32(0), edx: u32(0)}
+        arch.cpuid(u32(1), u32(0), (&cp1) as *raw arch.CpuidResult)
+        if (cp1.edx & u32(1 << 26)) != u32(0) { caps = caps | KCAP_SSE2 }
+        if (cp1.ecx & u32(1 << 20)) != u32(0) { caps = caps | KCAP_SSE42 }
+        if (cp1.ecx & u32(1 << 23)) != u32(0) { caps = caps | KCAP_POPCNT }
+        if (cp1.ecx & u32(1 << 26)) != u32(0) { caps = caps | KCAP_XSAVE }
+        if (cp1.ecx & u32(1 << 28)) != u32(0) { caps = caps | KCAP_AVX }
+
+        $cp0 := arch.CpuidResult{eax: u32(0), ebx: u32(0), ecx: u32(0), edx: u32(0)}
+        arch.cpuid(u32(0), u32(0), (&cp0) as *raw arch.CpuidResult)
+        if cp0.eax >= u32(7) {
+            $cp7 := arch.CpuidResult{eax: u32(0), ebx: u32(0), ecx: u32(0), edx: u32(0)}
+            arch.cpuid(u32(7), u32(0), (&cp7) as *raw arch.CpuidResult)
+            if (cp7.ebx & u32(1)) != u32(0) { caps = caps | KCAP_FSGSBASE }
+            if (cp7.ebx & u32(1 << 5)) != u32(0) { caps = caps | KCAP_AVX2 }
+            if (cp7.ebx & u32(1 << 7)) != u32(0) { caps = caps | KCAP_SMEP }
+            if (cp7.ebx & u32(1 << 20)) != u32(0) { caps = caps | KCAP_SMAP }
+            if (cp7.ecx & u32(1 << 2)) != u32(0) { caps = caps | KCAP_UMIP }
+            if (cp7.ecx & u32(1 << 3)) != u32(0) { caps = caps | KCAP_PKU }
+        }
+    }
+    << caps
+}
+
+fn cp_calibrate_tsc_khz() u64 {
+    $khz := u64(2000000)
+    unsafe {
+        rsdp := acpi.find_rsdp()
+        if rsdp != u64(0) {
+            hpet_addr := acpi.find_hpet(rsdp)
+            if hpet_addr != u64(0) {
+                $hpet := acpi.HpetInfo{
+                    base_addr: u64(0), min_tick: u16(0), comparator_count: u8(0),
+                    counter_64bit: false, vendor_id: u16(0)
+                }
+                if acpi.parse_hpet(hpet_addr, ($&hpet) as *raw acpi.HpetInfo) && hpet.base_addr != u64(0) {
+                    mmio_flags := u64(VMM_PAGE_WRITABLE | VMM_PAGE_PCD | VMM_PAGE_PWT) | vmm_nx_bit()
+                    if vmm_map_page(vmm_kernel_pml4(), hpet.base_addr, hpet.base_addr, mmio_flags) {
+                        period_fs := arch.hpet_period_fs(hpet.base_addr)
+                        if period_fs > u64(0) && period_fs <= u64(100000000) {
+                            arch.hpet_enable(hpet.base_addr)
+                            t0 := arch.rdtsc()
+                            c0 := arch.hpet_counter(hpet.base_addr)
+                            $dns := u64(0)
+                            $spins := 0
+                            while dns < u64(500000) && spins < 5000000 {
+                                arch.pause()
+                                c1 := arch.hpet_counter(hpet.base_addr)
+                                if c1 > c0 {
+                                    dns = arch.hpet_ticks_to_ns(c1 - c0, period_fs)
+                                }
+                                spins += 1
+                            }
+                            t1 := arch.rdtsc()
+                            if dns >= u64(250000) && t1 > t0 {
+                                us := cp_udiv64(dns, u64(1000))
+                                if us > u64(0) {
+                                    est := cp_udiv64((t1 - t0) * u64(1000), us)
+                                    if est >= u64(100000) && est <= u64(10000000) {
+                                        khz = est
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    << khz
+}
+
+pub fn commpage_phys_addr() u64 {
+    unsafe {
+        << (($&g_commpage[0]) as *raw u8) as u64
+    }
+}
+
+pub fn commpage_tsc_khz() u64 {
+    unsafe {
+        if g_commpage_ready == 0 {
+            commpage_init()
+        }
+        << g_commpage_tsc_khz
+    }
+}
+
+pub fn commpage_sysctl_calls() u64 {
+    unsafe {
+        << g_commpage_sysctl_calls
+    }
+}
+
+pub fn commpage_refresh_timebase() {
+    unsafe {
+        if g_commpage_ready == 0 {
+            <<
+        }
+        base := commpage_phys_addr()
+        gen_ptr := (base + u64(CP_OFF_NT_GEN)) as *raw u32
+        old_gen := volatile_read(gen_ptr)
+        $odd_gen := old_gen + u32(1)
+        if (odd_gen & u32(1)) == u32(0) {
+            odd_gen += u32(1)
+        }
+        volatile_write(gen_ptr, odd_gen)
+        arch.wmb()
+
+        now_tsc := arch.rdtsc()
+        $elapsed_ns := u64(0)
+        if now_tsc > g_commpage_boot_tsc && g_commpage_tsc_khz > u64(0) {
+            delta_tsc := now_tsc - g_commpage_boot_tsc
+            // Convert ticks -> ns without overflow: q * 1_000_000 + (r * 1_000_000) / khz
+            q := cp_udiv64(delta_tsc, g_commpage_tsc_khz)
+            r := delta_tsc - q * g_commpage_tsc_khz
+            elapsed_ns = q * u64(1000000) + cp_udiv64(r * u64(1000000), g_commpage_tsc_khz)
+        }
+
+        volatile_write((base + u64(CP_OFF_NT_TSC_BASE)) as *raw u64, now_tsc)
+        volatile_write((base + u64(CP_OFF_NT_NUMER)) as *raw u32, u32(1000000))
+        volatile_write((base + u64(CP_OFF_NT_DENOM)) as *raw u32, u32(g_commpage_tsc_khz))
+        volatile_write((base + u64(CP_OFF_NT_NS_BASE)) as *raw u64, elapsed_ns)
+        arch.wmb()
+
+        $even_gen := odd_gen + u32(1)
+        if even_gen == u32(0) {
+            even_gen = u32(2)
+        }
+        volatile_write(gen_ptr, even_gen)
+    }
+}
+
+pub fn commpage_init() {
+    unsafe {
+        if g_commpage_ready != 0 {
+            <<
+        }
+        base := commpage_phys_addr()
+        mem.memset(base as *raw u8, u8(0), COMMPAGE_SIZE)
+
+        sig := "commpage 64-bit"
+        $i := 0
+        while i < sig.len {
+            *((base + u64(CP_OFF_SIGNATURE + i)) as *raw u8) = u8(sig[i] & 255)
+            i += 1
+        }
+        *((base + u64(CP_OFF_BUILD_TAG)) as *raw u64) = 0x584E553234303030u64 // "XNU24000"
+        *((base + u64(CP_OFF_VERSION)) as *raw u16) = u16(14)
+        *((base + u64(CP_OFF_CPU_CAPS64)) as *raw u64) = cp_probe_caps64()
+        *((base + u64(CP_OFF_NCPUS)) as *raw u8) = u8(2)
+        *((base + u64(CP_OFF_PHYS_CPUS)) as *raw u8) = u8(2)
+        *((base + u64(CP_OFF_LOGICAL_CPUS)) as *raw u8) = u8(2)
+        *((base + u64(CP_OFF_CACHELINE)) as *raw u32) = u32(64)
+
+        ps := pmm_state()
+        total_bytes := u64((*ps).total_frames) * u64(4096)
+        $mem_bytes := total_bytes
+        if mem_bytes == u64(0) {
+            mem_bytes = u64(134217728)
+        }
+        *((base + u64(CP_OFF_MEMSIZE)) as *raw u64) = mem_bytes
+
+        $sec := u64(0)
+        $sub := u64(0)
+        rtc_unix_clock(($&sec) as *raw u64, ($&sub) as *raw u64)
+        *((base + u64(CP_OFF_BOOT_SEC)) as *raw u64) = sec
+
+        g_commpage_tsc_khz = cp_calibrate_tsc_khz()
+        g_commpage_boot_tsc = arch.rdtsc()
+        *((base + u64(CP_OFF_NT_GEN)) as *raw u32) = u32(2)
+        g_commpage_ready = 1
+        commpage_refresh_timebase()
+    }
+}
+
+pub fn commpage_map_user(user_pml4 u64) bool {
+    if user_pml4 == u64(0) {
+        << false
+    }
+    unsafe {
+        if g_commpage_ready == 0 {
+            commpage_init()
+        }
+    }
+    ro_user_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) | vmm_nx_bit()
+    << vmm_map_page(user_pml4, COMMPAGE_VA, commpage_phys_addr(), ro_user_flags)
+}
+
+/// Evaluates a 2-level Darwin sysctl MIB into `out_buf` (up to `cap` bytes).
+/// Returns >0 byte length on match, -46 (-ENOTSUP) for unsupported MIBs (such as HW_NCPU=3
+/// so Xu's macOS single-thread runtime fallback stays intact).
+pub fn commpage_sysctl_query(c0 i32, c1 i32, out_buf *raw u8, cap int) int {
+    if (out_buf as usize) == usize(0) || cap < 8 {
+        << -22
+    }
+    unsafe {
+        if g_commpage_ready == 0 {
+            commpage_init()
+        }
+        g_commpage_sysctl_calls += u64(1)
+        mem.memset(out_buf, u8(0), cap)
+
+        if c0 == i32(DARWIN_CTL_KERN) {
+            if c1 == i32(DARWIN_KERN_OSTYPE) {
+                s := "Darwin"
+                for i in 0:s.len { *(((out_buf as usize) + usize(i)) as *raw u8) = u8(s[i] & 255) }
+                << s.len + 1
+            }
+            if c1 == i32(DARWIN_KERN_OSRELEASE) {
+                s := "24.0.0"
+                for i in 0:s.len { *(((out_buf as usize) + usize(i)) as *raw u8) = u8(s[i] & 255) }
+                << s.len + 1
+            }
+            if c1 == i32(DARWIN_KERN_OSREV) {
+                *(out_buf as *raw u32) = u32(202400)
+                << 4
+            }
+            if c1 == i32(DARWIN_KERN_VERSION) {
+                s := "Darwin Kernel Version 24.0.0: XuOS Hybrid XNU/x86_64"
+                $n := s.len
+                if n >= cap { n = cap - 1 }
+                for i in 0:n { *(((out_buf as usize) + usize(i)) as *raw u8) = u8(s[i] & 255) }
+                << n + 1
+            }
+            if c1 == i32(DARWIN_KERN_HOSTNAME) {
+                s := "XuMac.local"
+                for i in 0:s.len { *(((out_buf as usize) + usize(i)) as *raw u8) = u8(s[i] & 255) }
+                << s.len + 1
+            }
+            if c1 == i32(DARWIN_KERN_OSPRODUCTVERSION) {
+                s := "15.1"
+                for i in 0:s.len { *(((out_buf as usize) + usize(i)) as *raw u8) = u8(s[i] & 255) }
+                << s.len + 1
+            }
+        } else if c0 == i32(DARWIN_CTL_HW) {
+            // Preserve -ENOTSUP on HW_NCPU (3) so unmodified macOS Mach-O stdlib uses clean single-core path
+            if c1 == i32(DARWIN_HW_NCPU) {
+                << -46
+            }
+            if c1 == i32(DARWIN_HW_MACHINE) {
+                s := "x86_64"
+                for i in 0:s.len { *(((out_buf as usize) + usize(i)) as *raw u8) = u8(s[i] & 255) }
+                << s.len + 1
+            }
+            if c1 == i32(DARWIN_HW_MODEL) {
+                s := "MacPro7,1"
+                for i in 0:s.len { *(((out_buf as usize) + usize(i)) as *raw u8) = u8(s[i] & 255) }
+                << s.len + 1
+            }
+            if c1 == i32(DARWIN_HW_PAGESIZE) {
+                *(out_buf as *raw u32) = u32(4096)
+                << 4
+            }
+            if c1 == i32(DARWIN_HW_TB_FREQ) {
+                *(out_buf as *raw u64) = u64(1000000000)
+                << 8
+            }
+            if c1 == i32(DARWIN_HW_MEMSIZE) {
+                base := commpage_phys_addr()
+                *(out_buf as *raw u64) = *((base + u64(CP_OFF_MEMSIZE)) as *raw u64)
+                << 8
+            }
+            if c1 == i32(DARWIN_HW_AVAILCPU) {
+                *(out_buf as *raw u32) = u32(2)
+                << 4
+            }
+        }
+    }
+    << -46
+}
+
+pub fn commpage_print_sw_vers() {
+    serial_puts("ProductName:\t\tXuOS (Darwin/XNU Hybrid Profile)\n")
+    serial_puts("ProductVersion:\t\t15.1\n")
+    serial_puts("BuildVersion:\t\t24B83-x86_64\n")
+    serial_puts("KernelVersion:\t\tDarwin Kernel Version 24.0.0 (Mach + BSD + IOKit)\n")
+}
+
+pub fn commpage_print_vm_stat() {
+    unsafe {
+        ps := pmm_state()
+        vs := vmm_state()
+        total := (*ps).total_frames
+        free_f := (*ps).free_frames
+        active := total - free_f
+        serial_puts("Mach Virtual Memory Statistics: (page size of 4096 bytes)\n")
+        serial_puts("Pages free:                               ")
+        serial_put_dec(free_f)
+        serial_puts(".\nPages active:                             ")
+        serial_put_dec(active)
+        serial_puts(".\nPages wired down (PT + kernel):           ")
+        serial_put_dec((*vs).pt_frames_allocated)
+        serial_puts(".\nTranslation faults (demand):              ")
+        serial_put_dec(int((*vs).demand_faults))
+        serial_puts(".\nPages copy-on-write:                      ")
+        serial_put_dec(int((*vs).cow_faults))
+        serial_puts(".\nPages stored in compressor (WKdm):        ")
+        serial_put_dec(int(vm_compressor_pages()))
+        serial_puts(".\nBytes saved by WKdm compressor:           ")
+        serial_put_dec(int(vm_compressor_saved_bytes()))
+        serial_puts(".\nCommPage shared RO VA:                    ")
+        serial_put_hex(COMMPAGE_VA)
+        serial_puts("\n")
+    }
+}
+
+pub fn commpage_print_sysctl_all() {
+    unsafe {
+        if g_commpage_ready == 0 {
+            commpage_init()
+        }
+        base := commpage_phys_addr()
+        caps := *((base + u64(CP_OFF_CPU_CAPS64)) as *raw u64)
+        mem_b := *((base + u64(CP_OFF_MEMSIZE)) as *raw u64)
+        serial_puts("kern.ostype: Darwin\n")
+        serial_puts("kern.osrelease: 24.0.0\n")
+        serial_puts("kern.osproductversion: 15.1\n")
+        serial_puts("kern.hostname: XuMac.local\n")
+        serial_puts("kern.version: Darwin Kernel Version 24.0.0: XuOS Hybrid XNU/x86_64\n")
+        serial_puts("hw.machine: x86_64\n")
+        serial_puts("hw.model: MacPro7,1\n")
+        serial_puts("hw.availcpu: 2\n")
+        serial_puts("hw.pagesize: 4096\n")
+        serial_puts("hw.memsize: ")
+        serial_put_dec(int(mem_b))
+        serial_puts("\nhw.tbfrequency: 1000000000\n")
+        serial_puts("machdep.tsc.frequency_khz: ")
+        serial_put_dec(int(g_commpage_tsc_khz))
+        serial_puts("\nmachdep.cpu.commpage_caps64: ")
+        serial_put_hex(caps)
+        serial_puts("\n")
+    }
+}
+
+pub fn commpage_self_test() bool {
+    commpage_init()
+    commpage_refresh_timebase()
+
+    free_before := pmm_free_frames()
+    $pt_before := 0
+    unsafe {
+        vs := vmm_state()
+        pt_before = (*vs).pt_frames_allocated
+    }
+
+    // 1. Verify kernel MIB queries directly
+    $sbuf := [128]u8{}
+    $ok := true
+    unsafe {
+        sp := ($&sbuf[0]) as *raw u8
+        n_os := commpage_sysctl_query(i32(DARWIN_CTL_KERN), i32(DARWIN_KERN_OSTYPE), sp, 128)
+        if n_os != 7 || sbuf[0] != u8(68) || sbuf[1] != u8(97) || sbuf[5] != u8(110) {
+            ok = false
+        }
+        n_mod := commpage_sysctl_query(i32(DARWIN_CTL_HW), i32(DARWIN_HW_MODEL), sp, 128)
+        if n_mod != 10 || sbuf[0] != u8(77) || sbuf[6] != u8(55) {
+            ok = false
+        }
+        n_pg := commpage_sysctl_query(i32(DARWIN_CTL_HW), i32(DARWIN_HW_PAGESIZE), sp, 128)
+        if n_pg != 4 || *(sp as *raw u32) != u32(4096) {
+            ok = false
+        }
+        // Verify HW_NCPU returns -46 (-ENOTSUP) compatibility sentinel
+        if commpage_sysctl_query(i32(DARWIN_CTL_HW), i32(DARWIN_HW_NCPU), sp, 128) != -46 {
+            ok = false
+        }
+    }
+
+    // 2. Verify Ring 3 Darwin XNU binary (0-syscall CommPage read + monotonic TSC timebase + MAC_SYSCTL)
+    if !user_darwin_xnu_self_test() {
+        ok = false
+    }
+
+    // 3. Verify Ring 3 write attempt to Read-Only CommPage (0x00007FFFFFE00000) triggers contained #PF
+    user_pml4 := vmm_create_user_pml4()
+    if user_pml4 == u64(0) {
+        << false
+    }
+    pte_cp := vmm_get_pte(user_pml4, COMMPAGE_VA)
+    nx_bit := vmm_nx_bit()
+    if (pte_cp & u64(VMM_PAGE_PRESENT | VMM_PAGE_USER)) != u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) ||
+       (pte_cp & u64(VMM_PAGE_WRITABLE)) != u64(0) ||
+       (pte_cp & nx_bit) != nx_bit {
+        vmm_destroy_user_pml4(user_pml4)
+        << false
+    }
+
+    code_pa := pmm_alloc_frame()
+    stk_pa := pmm_alloc_frame()
+    if code_pa == u64(0) || stk_pa == u64(0) {
+        if code_pa != u64(0) { pmm_free_frame(code_pa) }
+        if stk_pa != u64(0) { pmm_free_frame(stk_pa) }
+        vmm_destroy_user_pml4(user_pml4)
+        << false
+    }
+
+    code_va := u64(0x0000008000000000)
+    stk_va := u64(0x0000008000001000)
+    if !vmm_map_page(user_pml4, code_va, code_pa, u64(VMM_PAGE_PRESENT | VMM_PAGE_USER)) {
+        pmm_free_frame(code_pa)
+        pmm_free_frame(stk_pa)
+        vmm_destroy_user_pml4(user_pml4)
+        << false
+    }
+    if !vmm_map_page(user_pml4, stk_va, stk_pa, u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_USER) | nx_bit) {
+        pmm_free_frame(stk_pa)
+        vmm_destroy_user_pml4(user_pml4)
+        << false
+    }
+
+    unsafe {
+        mem.memset(code_pa as *raw u8, u8(0), 4096)
+        mem.memset(stk_pa as *raw u8, u8(0), 4096)
+        for bi in 0:sizeof([26]u8) {
+            *((code_pa + u64(bi)) as *raw u8) = commpage_ro_fault_stub[bi]
+        }
+        cl := cpu_local()
+        (*cl).fault_vec = u64(0)
+        (*cl).fault_cr2 = u64(0)
+        (*cl).fault_err = u64(0)
+        (*cl).active_user_pml4 = user_pml4
+        (*cl).mmap_cursor = u64(0)
+        (*cl).guest_abi = u64(2)
+        rc := user_enter_ring3_raw(code_va, stk_va + u64(4096), cl as u64, user_pml4)
+        (*cl).active_user_pml4 = u64(0)
+        if rc != u64(0x100 + 14) || (*cl).fault_vec != u64(14) || (*cl).fault_cr2 != COMMPAGE_VA {
+            ok = false
+        }
+        // Verify CommPage signature byte 0 remained 'c' (99), untouched by Ring 3 write attempt
+        if g_commpage[0] != u8(99) {
+            ok = false
+        }
+    }
+
+    vmm_destroy_user_pml4(user_pml4)
+
+    unsafe {
+        vs := vmm_state()
+        if (*vs).pt_frames_allocated != pt_before {
+            ok = false
+        }
+    }
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+
+    if ok {
+        unsafe {
+            $fb := fmt.fmt_buf_new(($&sbuf[0]) as *raw u8, usize(128))
+            fb.write_str("[COMMPAGE] va=0x7fffffe00000 ver=14 tsc_khz=")
+            fb.write_u64(g_commpage_tsc_khz)
+            fb.write_str(" rdtsc_0syscall=OK ro_pf=OK sysctl=Darwin OK\n")
+            serial_put_buf(fb.buf, int(fb.len))
+        }
+    }
+    << ok
+}

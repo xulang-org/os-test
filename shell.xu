@@ -7,7 +7,7 @@ $freestanding
 
 const SHELL_BUF_CAP = 120
 const SHELL_RING_CAP = 256
-const NUM_SHELL_CMDS = 51
+const NUM_SHELL_CMDS = 75
 
 @repr("C")
 pub struct ShellState {
@@ -18,7 +18,7 @@ pub struct ShellState {
 
 @repr("C")
 struct ShellCmd {
-    pub name    [12]u8
+    pub name    [16]u8
     pub desc    *raw u8
     pub handler *raw u8
 }
@@ -38,7 +38,7 @@ fn serial_put_cstr(s *raw u8) {
 
 fn cmd_name_eq(buf *raw u8, len int, name_arr *raw u8) bool {
     $i := 0
-    while i < 12 {
+    while i < 16 {
         unsafe {
             c := *(((name_arr as int) + i) as *raw u8)
             if c == u8(0) {
@@ -54,7 +54,7 @@ fn cmd_name_eq(buf *raw u8, len int, name_arr *raw u8) bool {
         }
         i += 1
     }
-    << len == 12
+    << len == 16
 }
 
 fn shell_state() *raw ShellState {
@@ -97,7 +97,7 @@ fn cmd_info() {
         serial_put_hex(cr3)
         serial_puts("\n  PIT Ticks      : ")
         serial_put_dec(int((*ts).timer_ticks))
-        serial_puts(" (100 Hz)\n  Serial IRQs    : ")
+        serial_puts(" (1000 Hz)\n  Serial IRQs    : ")
         serial_put_dec(int((*ts).serial_irqs))
         serial_puts("  Total IRQs: ")
         serial_put_dec(int((*ts).total_irqs))
@@ -205,7 +205,7 @@ fn cmd_uptime() {
     serial_puts("Uptime: Ticks=")
     serial_put_dec(t)
     serial_puts(" (")
-    serial_put_dec(t * 10)
+    serial_put_dec(t)
     serial_puts(" ms)\n")
 }
 
@@ -214,58 +214,58 @@ fn cmd_selftest(coop_ok bool) {
 
     // 1. PIT Timer IRQ advancing
     t0 := trap_ticks()
-    sched_sleep(6)
+    sched_sleep(10)
     t1 := trap_ticks()
     if t1 > t0 {
-        serial_puts("[PASS] 1/30 PIT Timer IRQ 100Hz (ticks ")
+        serial_puts("[PASS] 1/60 PIT Timer IRQ 1000Hz (ticks ")
         serial_put_dec(int(t0))
         serial_puts(" -> ")
         serial_put_dec(int(t1))
         serial_puts(")\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 1/30 PIT Timer IRQ did not advance\n")
+        serial_puts("[FAIL] 1/60 PIT Timer IRQ did not advance\n")
     }
 
     // 2. PMM
     if pmm_self_test() {
-        serial_puts("[PASS] 2/30 PMM Bitmap Allocator\n")
+        serial_puts("[PASS] 2/60 PMM Bitmap Allocator\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 2/30 PMM Bitmap Allocator\n")
+        serial_puts("[FAIL] 2/60 PMM Bitmap Allocator\n")
     }
 
     // 3. VMM
     if vmm_self_test() {
-        serial_puts("[PASS] 3/30 VMM 4-Level Paging (CR3/INVLPG)\n")
+        serial_puts("[PASS] 3/60 VMM 4-Level Paging (CR3/INVLPG)\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 3/30 VMM 4-Level Paging\n")
+        serial_puts("[FAIL] 3/60 VMM 4-Level Paging\n")
     }
 
     // 4. Heap
     if heap_self_test() {
-        serial_puts("[PASS] 4/30 Kernel Heap Split/Coalesce\n")
+        serial_puts("[PASS] 4/60 Kernel Heap Split/Coalesce\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 4/30 Kernel Heap Split/Coalesce\n")
+        serial_puts("[FAIL] 4/60 Kernel Heap Split/Coalesce\n")
     }
 
     // 5. Cooperative Context Switch
     if coop_ok {
-        serial_puts("[PASS] 5/30 Cooperative Context Switch (#core/task.switch_context)\n")
+        serial_puts("[PASS] 5/60 Cooperative Context Switch (#core/task.switch_context)\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 5/30 Cooperative Context Switch\n")
+        serial_puts("[FAIL] 5/60 Cooperative Context Switch\n")
     }
 
     // 6. Preemptive Multitasking
-    sched_sleep(8)
+    sched_sleep(40)
     unsafe {
         ss := sched_state()
         ds := demo_state()
         if (*ds).worker_a_iters > u64(0) && (*ds).worker_b_iters > u64(0) && (*ss).total_switches > u64(0) {
-            serial_puts("[PASS] 6/30 Preemptive Multitasking (switches=")
+            serial_puts("[PASS] 6/60 Preemptive Multitasking (switches=")
             serial_put_dec(int((*ss).total_switches))
             serial_puts(" A=")
             serial_put_dec(int((*ds).worker_a_iters))
@@ -274,307 +274,451 @@ fn cmd_selftest(coop_ok bool) {
             serial_puts(")\n")
             passed += 1
         } else {
-            serial_puts("[FAIL] 6/30 Preemptive Multitasking\n")
+            serial_puts("[FAIL] 6/60 Preemptive Multitasking\n")
         }
 
         // 7. IrqSpinlock RAII & Shared Counter + Worker Heap Ops
         if (*ds).shared_counter > u64(0) && (*ds).worker_b_heap_ops > u64(0) {
-            serial_puts("[PASS] 7/30 IrqSpinlock RAII & Concurrent Heap (shared=")
+            serial_puts("[PASS] 7/60 IrqSpinlock RAII & Concurrent Heap (shared=")
             serial_put_dec(int((*ds).shared_counter))
             serial_puts(" heap_ops=")
             serial_put_dec(int((*ds).worker_b_heap_ops))
             serial_puts(")\n")
             passed += 1
         } else {
-            serial_puts("[FAIL] 7/30 IrqSpinlock RAII\n")
+            serial_puts("[FAIL] 7/60 IrqSpinlock RAII\n")
         }
     }
 
     // 8. Ring 3 User Mode & SYSCALL/SYSRET
     if user_self_test() {
-        serial_puts("[PASS] 8/30 Ring 3 User Mode & SYSCALL/SYSRET\n")
+        serial_puts("[PASS] 8/60 Ring 3 User Mode & SYSCALL/SYSRET\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 8/30 Ring 3 User Mode & SYSCALL/SYSRET\n")
+        serial_puts("[FAIL] 8/60 Ring 3 User Mode & SYSCALL/SYSRET\n")
     }
 
     // 9. VirtIO-Blk PCI DMA Read/Write
     if blk_self_test() {
-        serial_puts("[PASS] 9/30 VirtIO-Blk PCI DMA Read/Write\n")
+        serial_puts("[PASS] 9/60 VirtIO-Blk PCI DMA Read/Write\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 9/30 VirtIO-Blk PCI DMA Read/Write\n")
+        serial_puts("[FAIL] 9/60 VirtIO-Blk PCI DMA Read/Write\n")
     }
 
     // 10. Persistent XuFS on VirtIO-Blk
     if fs_self_test() {
-        serial_puts("[PASS] 10/30 Persistent XuFS Read/Write/Remount\n")
+        serial_puts("[PASS] 10/60 Persistent XuFS Read/Write/Remount\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 10/30 Persistent XuFS Read/Write/Remount\n")
+        serial_puts("[FAIL] 10/60 Persistent XuFS Read/Write/Remount\n")
     }
 
     // 11. Pure-Xu Ring 3 ELF64 Loader + Per-Process PML4 + W^X/NX
     if elf_self_test() {
-        serial_puts("[PASS] 11/30 Pure-Xu Ring3 ELF64 Loader (W^X + NX + Per-Process CR3)\n")
+        serial_puts("[PASS] 11/60 Pure-Xu Ring3 ELF64 Loader (W^X + NX + Per-Process CR3)\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 11/30 Pure-Xu Ring3 ELF64 Loader\n")
+        serial_puts("[FAIL] 11/60 Pure-Xu Ring3 ELF64 Loader\n")
     }
 
     // 12. Demand Paging #PF + Ring 3 Fault Containment
     if pf_self_test() {
-        serial_puts("[PASS] 12/30 Demand Paging #PF + Ring3 Fault Containment\n")
+        serial_puts("[PASS] 12/60 Demand Paging #PF + Ring3 Fault Containment\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 12/30 Demand Paging #PF + Ring3 Fault Containment\n")
+        serial_puts("[FAIL] 12/60 Demand Paging #PF + Ring3 Fault Containment\n")
     }
 
     // 13. Unmodified Linux x86_64 ELF64 App
     if linux_app_self_test() {
-        serial_puts("[PASS] 13/30 Unmodified Linux x86_64 ELF64 App\n")
+        serial_puts("[PASS] 13/60 Unmodified Linux x86_64 ELF64 App\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 13/30 Unmodified Linux x86_64 ELF64 App\n")
+        serial_puts("[FAIL] 13/60 Unmodified Linux x86_64 ELF64 App\n")
     }
 
     // 14. Unmodified macOS x86_64 Mach-O App
     if macos_app_self_test() {
-        serial_puts("[PASS] 14/30 Unmodified macOS x86_64 Mach-O App\n")
+        serial_puts("[PASS] 14/60 Unmodified macOS x86_64 Mach-O App\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 14/30 Unmodified macOS x86_64 Mach-O App\n")
+        serial_puts("[FAIL] 14/60 Unmodified macOS x86_64 Mach-O App\n")
     }
 
     // 15. Ring 3 #ui/widgets Desktop (Linux ELF64 + macOS Mach-O)
     if ui_desktop_self_test() {
-        serial_puts("[PASS] 15/30 Ring 3 #ui/widgets Desktop (Linux ELF64 + macOS Mach-O)\n")
+        serial_puts("[PASS] 15/60 Ring 3 #ui/widgets Desktop (Linux ELF64 + macOS Mach-O)\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 15/30 Ring 3 #ui/widgets Desktop (Linux ELF64 + macOS Mach-O)\n")
+        serial_puts("[FAIL] 15/60 Ring 3 #ui/widgets Desktop (Linux ELF64 + macOS Mach-O)\n")
     }
 
     // 16. Low-Level OS Substrate (@weak, @naked, @interrupt, asm_ops, extern static, atomics, LAPIC)
     if substrate_self_test() {
-        serial_puts("[PASS] 16/30 OS Low-Level Substrate (@weak/@naked/@interrupt/asm_ops/LAPIC)\n")
+        serial_puts("[PASS] 16/60 OS Low-Level Substrate (@weak/@naked/@interrupt/asm_ops/LAPIC)\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 16/30 OS Low-Level Substrate\n")
+        serial_puts("[FAIL] 16/60 OS Low-Level Substrate\n")
     }
 
     // 17. Real Dual-Core SMP (ACPI MADT + IOAPIC + AP Boot + PerCpu GS + TicketLock + LAPIC IPI/Timer)
     if smp_self_test() {
-        serial_puts("[PASS] 17/30 Real Dual-Core SMP (ACPI MADT + IOAPIC + PerCpu GS + LAPIC IPI/Timer)\n")
+        serial_puts("[PASS] 17/60 Real Dual-Core SMP (ACPI MADT + IOAPIC + PerCpu GS + LAPIC IPI/Timer)\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 17/30 Real Dual-Core SMP\n")
+        serial_puts("[FAIL] 17/60 Real Dual-Core SMP\n")
     }
 
     // 18. PCI Bus Enumeration & VirtIO-Blk Discovery (#core/pci)
     if pci_self_test() {
-        serial_puts("[PASS] 18/30 PCI Bus Enumeration & VirtIO-Blk Discovery (#core/pci)\n")
+        serial_puts("[PASS] 18/60 PCI Bus Enumeration & VirtIO-Blk Discovery (#core/pci)\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 18/30 PCI Bus Enumeration\n")
+        serial_puts("[FAIL] 18/60 PCI Bus Enumeration\n")
     }
 
     // 19. Dual-Core TLB Shootdown IPI + AP Periodic Timer + ACPI FADT/HPET
     if smp_tlb_and_acpi_self_test() {
-        serial_puts("[PASS] 19/30 Dual-Core TLB Shootdown IPI + AP Periodic Timer + ACPI FADT/HPET\n")
+        serial_puts("[PASS] 19/60 Dual-Core TLB Shootdown IPI + AP Periodic Timer + ACPI FADT/HPET\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 19/30 Dual-Core TLB Shootdown IPI + ACPI FADT/HPET\n")
+        serial_puts("[FAIL] 19/60 Dual-Core TLB Shootdown IPI + ACPI FADT/HPET\n")
     }
 
     // 20. ACPI HPET Clock + FXSAVE/FXRSTOR FPU State + AP Job Queue
     if smp_hpet_and_fpu_self_test() {
-        serial_puts("[PASS] 20/30 ACPI HPET Clock + FXSAVE/FXRSTOR FPU State + AP Job Queue\n")
+        serial_puts("[PASS] 20/60 ACPI HPET Clock + FXSAVE/FXRSTOR FPU State + AP Job Queue\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 20/30 ACPI HPET Clock + FXSAVE/FXRSTOR FPU State + AP Job Queue\n")
+        serial_puts("[FAIL] 20/60 ACPI HPET Clock + FXSAVE/FXRSTOR FPU State + AP Job Queue\n")
     }
 
-    // 21. Xu v0.14.4 Static-PIE W^X+RELRO, Mach-O __DATA_CONST & User TLS
+    // 21. Xu Static-PIE W^X+RELRO, Mach-O __DATA_CONST & User TLS
     if pie_hardening_self_test() {
-        serial_puts("[PASS] 21/30 Xu v0.14.4 Static-PIE W^X+RELRO, Mach-O __DATA_CONST & User TLS\n")
+        serial_puts("[PASS] 21/60 Static-PIE W^X+RELRO, Mach-O __DATA_CONST & User TLS\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 21/30 Xu v0.14.4 Static-PIE W^X+RELRO, Mach-O __DATA_CONST & User TLS\n")
+        serial_puts("[FAIL] 21/60 Static-PIE W^X+RELRO, Mach-O __DATA_CONST & User TLS\n")
     }
 
     // 22. Dual-Core SMP Barrier (1000 rounds) + HPET-Calibrated TSC
     if smp_barrier_and_tsc_self_test() {
-        serial_puts("[PASS] 22/30 Dual-Core SMP Barrier (1000 rounds) + HPET-Calibrated TSC\n")
+        serial_puts("[PASS] 22/60 Dual-Core SMP Barrier (1000 rounds) + HPET-Calibrated TSC\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 22/30 Dual-Core SMP Barrier (1000 rounds) + HPET-Calibrated TSC\n")
+        serial_puts("[FAIL] 22/60 Dual-Core SMP Barrier (1000 rounds) + HPET-Calibrated TSC\n")
     }
 
     // 23. Kernel W^X (4KB text/rodata/data) + CR0.WP + CR4.SMEP + FP Backtrace
     if vmm_hardening_self_test() {
-        serial_puts("[PASS] 23/30 Kernel W^X + CR0.WP + CR4.SMEP + Frame-Pointer Backtrace\n")
+        serial_puts("[PASS] 23/60 Kernel W^X + CR0.WP + CR4.SMEP + Frame-Pointer Backtrace\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 23/30 Kernel W^X + CR0.WP + CR4.SMEP + Backtrace\n")
+        serial_puts("[FAIL] 23/60 Kernel W^X + CR0.WP + CR4.SMEP + Backtrace\n")
     }
 
     // 24. Real Dual-Core SMP Multi-Task Cooperative Scheduler (BSP + AP)
     if smp_sched_self_test() {
-        serial_puts("[PASS] 24/30 Dual-Core SMP Cooperative Scheduler (BSP+AP Migration)\n")
+        serial_puts("[PASS] 24/60 Dual-Core SMP Cooperative Scheduler (BSP+AP Migration)\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 24/30 Dual-Core SMP Cooperative Scheduler\n")
+        serial_puts("[FAIL] 24/60 Dual-Core SMP Cooperative Scheduler\n")
     }
 
     // 25. Real PCI MSI-X Interrupt Programming & Hardware IRQ Delivery
     if pci_msix_self_test() {
-        serial_puts("[PASS] 25/30 Real VirtIO-Blk PCI MSI-X Interrupt Delivery (vec=0x50)\n")
+        serial_puts("[PASS] 25/60 Real VirtIO-Blk PCI MSI-X Interrupt Delivery (vec=0x50)\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 25/30 Real VirtIO-Blk PCI MSI-X Interrupt Delivery\n")
+        serial_puts("[FAIL] 25/60 Real VirtIO-Blk PCI MSI-X Interrupt Delivery\n")
     }
 
     // 26. VirtIO-Net PCI Modern 1.0 + Zero-Heap ARP & ICMP Echo Ping (10.0.2.2)
     if net_self_test() {
-        serial_puts("[PASS] 26/30 VirtIO-Net PCI Modern 1.0 + ARP + ICMP Echo Ping\n")
+        serial_puts("[PASS] 26/60 VirtIO-Net PCI Modern 1.0 + ARP + ICMP Echo Ping\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 26/30 VirtIO-Net PCI Modern 1.0 + ARP + ICMP Echo Ping\n")
+        serial_puts("[FAIL] 26/60 VirtIO-Net PCI Modern 1.0 + ARP + ICMP Echo Ping\n")
     }
 
     // 27. CR4.SMAP + FMASK.AC + Safe copy_from_user / copy_to_user
     if user_smap_self_test() {
-        serial_puts("[PASS] 27/30 CR4.SMAP + FMASK.AC + Safe User-Space Copy\n")
+        serial_puts("[PASS] 27/60 CR4.SMAP + FMASK.AC + Safe User-Space Copy\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 27/30 CR4.SMAP + Safe User-Space Copy\n")
+        serial_puts("[FAIL] 27/60 CR4.SMAP + Safe User-Space Copy\n")
     }
 
     // 28. Live DHCPv4 Lease (Discover -> Offer -> Request -> Ack) via VirtIO-Net
     if net_dhcp_self_test() {
-        serial_puts("[PASS] 28/30 Live DHCPv4 Lease (QEMU SLIRP)\n")
+        serial_puts("[PASS] 28/60 Live DHCPv4 Lease (QEMU SLIRP)\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 28/30 Live DHCPv4 Lease\n")
+        serial_puts("[FAIL] 28/60 Live DHCPv4 Lease\n")
     }
 
     // 29. XuFS Castagnoli CRC32C Integrity + Truncate + Unlink/Reclaim
     if fs_integrity_self_test() {
-        serial_puts("[PASS] 29/30 XuFS CRC32C + Truncate + Unlink Sector Reclaim\n")
+        serial_puts("[PASS] 29/60 XuFS CRC32C + Truncate + Unlink Sector Reclaim\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 29/30 XuFS CRC32C + Truncate + Unlink\n")
+        serial_puts("[FAIL] 29/60 XuFS CRC32C + Truncate + Unlink\n")
     }
 
     // 30. Dual-Core Kernel Pipe + Counting Semaphore IPC (AP -> BSP)
     if ipc_pipe_self_test() {
-        serial_puts("[PASS] 30/34 Dual-Core Kernel Pipe + Counting Semaphore IPC\n")
+        serial_puts("[PASS] 30/60 Dual-Core Kernel Pipe + Counting Semaphore IPC\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 30/34 Dual-Core Kernel Pipe + Counting Semaphore IPC\n")
+        serial_puts("[FAIL] 30/60 Dual-Core Kernel Pipe + Counting Semaphore IPC\n")
     }
 
     // 31. Copy-on-Write #PF Page Refcount & Split
     if vmm_cow_self_test() {
-        serial_puts("[PASS] 31/34 Copy-on-Write #PF Page Refcount & Split\n")
+        serial_puts("[PASS] 31/60 Copy-on-Write #PF Page Refcount & Split\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 31/34 Copy-on-Write #PF Page Refcount & Split\n")
+        serial_puts("[FAIL] 31/60 Copy-on-Write #PF Page Refcount & Split\n")
     }
 
     // 32. Live TCPv4 3-Way Handshake, Echo & Teardown (QEMU SLIRP)
     if net_tcp_self_test() {
-        serial_puts("[PASS] 32/34 Live TCPv4 Handshake, Echo & Teardown\n")
+        serial_puts("[PASS] 32/60 Live TCPv4 Handshake, Echo & Teardown\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 32/34 Live TCPv4 Handshake, Echo & Teardown\n")
+        serial_puts("[FAIL] 32/60 Live TCPv4 Handshake, Echo & Teardown\n")
     }
 
     // 33. PCIe NVMe Controller + GPT CRC32 + FAT32 Multi-Cluster Reader
     if nvme_fat32_self_test() {
-        serial_puts("[PASS] 33/34 PCIe NVMe + GPT CRC32 + FAT32 Multi-Cluster\n")
+        serial_puts("[PASS] 33/60 PCIe NVMe + GPT CRC32 + FAT32 Multi-Cluster\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 33/34 PCIe NVMe + GPT CRC32 + FAT32 Multi-Cluster\n")
+        serial_puts("[FAIL] 33/60 PCIe NVMe + GPT CRC32 + FAT32 Multi-Cluster\n")
     }
 
     // 34. TSS IST1 Dedicated #DF/#NMI Stack & Kernel Guard Page
     if vmm_ist_guard_self_test() {
-        serial_puts("[PASS] 34/38 TSS IST1 #DF/#NMI Stack & Kernel Guard Page\n")
+        serial_puts("[PASS] 34/60 TSS IST1 #DF/#NMI Stack & Kernel Guard Page\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 34/38 TSS IST1 #DF/#NMI Stack & Kernel Guard Page\n")
+        serial_puts("[FAIL] 34/60 TSS IST1 #DF/#NMI Stack & Kernel Guard Page\n")
     }
 
     // 35. User mprotect + Cross-PML4 Ring 3 Copy-on-Write Clone & Split
     if user_cow_mprotect_self_test() {
-        serial_puts("[PASS] 35/38 User mprotect + Cross-PML4 CoW Clone & Split\n")
+        serial_puts("[PASS] 35/60 User mprotect + Cross-PML4 CoW Clone & Split\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 35/38 User mprotect + Cross-PML4 CoW Clone & Split\n")
+        serial_puts("[FAIL] 35/60 User mprotect + Cross-PML4 CoW Clone & Split\n")
     }
 
     // 36. PCIe SATA AHCI Controller + ext2 Filesystem Reader
     if ahci_ext2_self_test() {
-        serial_puts("[PASS] 36/38 PCIe SATA AHCI Controller + ext2 Reader\n")
+        serial_puts("[PASS] 36/60 PCIe SATA AHCI Controller + ext2 Reader\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 36/38 PCIe SATA AHCI Controller + ext2 Reader\n")
+        serial_puts("[FAIL] 36/60 PCIe SATA AHCI Controller + ext2 Reader\n")
     }
 
     // 37. VirtIO-PCI Hardware RNG + Kernel CSPRNG Entropy Seed
     if rng_self_test() {
-        serial_puts("[PASS] 37/38 VirtIO-PCI Hardware RNG + Kernel Entropy Seed\n")
+        serial_puts("[PASS] 37/60 VirtIO-PCI Hardware RNG + Kernel Entropy Seed\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 37/38 VirtIO-PCI Hardware RNG + Kernel Entropy Seed\n")
+        serial_puts("[FAIL] 37/60 VirtIO-PCI Hardware RNG + Kernel Entropy Seed\n")
     }
 
     // 38. CMOS RTC UTC Wall-Clock + CLOCK_REALTIME Calibration
     if rtc_self_test() {
-        serial_puts("[PASS] 38/42 CMOS RTC UTC Wall-Clock & CLOCK_REALTIME\n")
+        serial_puts("[PASS] 38/60 CMOS RTC UTC Wall-Clock & CLOCK_REALTIME\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 38/42 CMOS RTC UTC Wall-Clock & CLOCK_REALTIME\n")
+        serial_puts("[FAIL] 38/60 CMOS RTC UTC Wall-Clock & CLOCK_REALTIME\n")
     }
 
     // 39. Ring 3 POSIX Signal Delivery (rt_sigaction + sigframe + rt_sigreturn)
     if user_sig_self_test() {
-        serial_puts("[PASS] 39/42 Ring 3 POSIX Signals (rt_sigaction + rt_sigreturn)\n")
+        serial_puts("[PASS] 39/60 Ring 3 POSIX Signals (rt_sigaction + rt_sigreturn)\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 39/42 Ring 3 POSIX Signals (rt_sigaction + rt_sigreturn)\n")
+        serial_puts("[FAIL] 39/60 Ring 3 POSIX Signals (rt_sigaction + rt_sigreturn)\n")
     }
 
     // 40. PIE (ET_DYN) ASLR Randomization & R_X86_64_RELATIVE Relocations
     if user_pie_aslr_self_test() {
-        serial_puts("[PASS] 40/42 PIE (ET_DYN) ASLR + R_X86_64_RELATIVE Relocs\n")
+        serial_puts("[PASS] 40/60 PIE (ET_DYN) ASLR + R_X86_64_RELATIVE Relocs\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 40/42 PIE (ET_DYN) ASLR + R_X86_64_RELATIVE Relocs\n")
+        serial_puts("[FAIL] 40/60 PIE (ET_DYN) ASLR + R_X86_64_RELATIVE Relocs\n")
     }
 
     // 41. PCIe VirtIO-GPU 2D Controlq & Scanout Flush
     if vgpu_self_test() {
-        serial_puts("[PASS] 41/42 PCIe VirtIO-GPU 2D Display & Scanout Flush\n")
+        serial_puts("[PASS] 41/60 PCIe VirtIO-GPU 2D Display & Scanout Flush\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 41/42 PCIe VirtIO-GPU 2D Display & Scanout Flush\n")
+        serial_puts("[FAIL] 41/60 PCIe VirtIO-GPU 2D Display & Scanout Flush\n")
     }
 
     // 42. PCIe USB xHCI Controller + Command/Event Ring + Root Port Scan
     if xhci_self_test() {
-        serial_puts("[PASS] 42/42 PCIe USB xHCI Controller & Root Port Scan\n")
+        serial_puts("[PASS] 42/60 PCIe USB xHCI Controller & Root Port Scan\n")
         passed += 1
     } else {
-        serial_puts("[FAIL] 42/42 PCIe USB xHCI Controller & Root Port Scan\n")
+        serial_puts("[FAIL] 42/60 PCIe USB xHCI Controller & Root Port Scan\n")
     }
 
-    if passed == 42 {
-        serial_puts("[SELFTEST] ALL 42 CHECKS PASSED\n")
+    // 43. Hardware CR4.OSXSAVE + XCR0 + 256-bit AVX/AVX2 YMM XSAVE64/XRSTOR64 (BSP + AP)
+    if xsave_self_test() {
+        serial_puts("[PASS] 43/60 XSAVE/XRSTOR 256-bit AVX/AVX2 State (BSP+AP)\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 43/60 XSAVE/XRSTOR 256-bit AVX/AVX2 State (BSP+AP)\n")
+    }
+
+    // 44. Hardware CR4.UMIP (#GP) + CR4.FSGSBASE + CR4.PKE (PKRU #PF Key Violation)
+    if harden_umip_pku_self_test() {
+        serial_puts("[PASS] 44/60 Hardware CR4.UMIP + FSGSBASE + PKU (PKRU #PF)\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 44/60 Hardware CR4.UMIP + FSGSBASE + PKU (PKRU #PF)\n")
+    }
+
+    // 45. Buddy Allocator (Orders 0..6) + 8-Class Slab Allocator + SMP SeqLock & WaitQueue
+    if slab_self_test() {
+        serial_puts("[PASS] 45/60 Buddy (Order 0..6) + 8-Class Slab + SMP SeqLock/WaitQueue\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 45/60 Buddy (Order 0..6) + 8-Class Slab + SMP SeqLock/WaitQueue\n")
+    }
+
+    // 46. PCIe VirtIO-9P Modern 1.0 + 9P2000.L Host Filesystem Read/Write
+    if v9p_self_test() {
+        serial_puts("[PASS] 46/60 PCIe VirtIO-9P Modern 1.0 & 9P2000.L Host Share\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 46/60 PCIe VirtIO-9P Modern 1.0 & 9P2000.L Host Share\n")
+    }
+
+    // 47. USB 3.0 xHCI Port Reset, Address Device & Boot HID Keyboard Descriptors
+    if xhci_usb_hid_self_test() {
+        serial_puts("[PASS] 47/60 USB 3.0 xHCI Address Device & HID Boot Keyboard\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 47/60 USB 3.0 xHCI Address Device & HID Boot Keyboard\n")
+    }
+
+    // 48. Ring 3 POSIX Pipe/dup2, uname & Seekable/Writable XuFS VFS
+    if user_vfs_pipe_self_test() {
+        serial_puts("[PASS] 48/60 Ring 3 POSIX Pipe/dup2, uname & Writable XuFS VFS\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 48/60 Ring 3 POSIX Pipe/dup2, uname & Writable XuFS VFS\n")
+    }
+
+    // 49. XNU Mach IPC Ports, Rights (RECEIVE/SEND/SEND_ONCE) & 4 KiB Zero-Copy OOL CoW
+    if mach_self_test() {
+        serial_puts("[PASS] 49/60 XNU Mach IPC Ports, Rights & 4K OOL CoW Descriptor\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 49/60 XNU Mach IPC Ports, Rights & 4K OOL CoW Descriptor\n")
+    }
+
+    // 50. Darwin BSD kqueue / kevent64 Event Notification Multiplexer
+    if kqueue_self_test() {
+        serial_puts("[PASS] 50/60 Darwin BSD kqueue / kevent64 Event Multiplexer\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 50/60 Darwin BSD kqueue / kevent64 Event Multiplexer\n")
+    }
+
+    // 51. Apple Grand Central Dispatch (GCD) QoS Bands, Dual-Core Serial & dispatch_apply
+    if gcd_self_test() {
+        serial_puts("[PASS] 51/60 Apple GCD QoS Bands, Dual-Core Serial & dispatch_apply\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 51/60 Apple GCD QoS Bands, Dual-Core Serial & dispatch_apply\n")
+    }
+
+    // 52. XNU 64-bit CommPage (0-Syscall RDTSC Timebase + RO #PF) & Darwin sysctl
+    if commpage_self_test() {
+        serial_puts("[PASS] 52/60 XNU 64-bit CommPage (0-Syscall RDTSC) & Darwin sysctl\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 52/60 XNU 64-bit CommPage (0-Syscall RDTSC) & Darwin sysctl\n")
+    }
+
+    // 53. Apple IOKit IORegistry Score Matching & Lock-Free IOSharedDataQueue
+    if iokit_self_test() {
+        serial_puts("[PASS] 53/60 Apple IOKit IORegistry Matching & IOSharedDataQueue\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 53/60 Apple IOKit IORegistry Matching & IOSharedDataQueue\n")
+    }
+
+    // 54. Apple File System (APFS) Container/Volume Fletcher-64 & CoW Snapshots
+    if apfs_self_test() {
+        serial_puts("[PASS] 54/60 Apple File System (APFS) Fletcher-64 & CoW Snapshots\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 54/60 Apple File System (APFS) Fletcher-64 & CoW Snapshots\n")
+    }
+
+    // 55. Apple Code Signing (SuperBlob 0xFADE0CC0, SHA-256 Page Hashes & CS_HARD|CS_KILL)
+    if codesign_self_test() {
+        serial_puts("[PASS] 55/60 Apple Code Signing SHA-256 & Hardened Runtime\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 55/60 Apple Code Signing SHA-256 & Hardened Runtime\n")
+    }
+
+    // 56. Apple Seatbelt / TrustedBSD MAC Policy Enforcement (SYS___mac_syscall)
+    if sandbox_self_test() {
+        serial_puts("[PASS] 56/60 Apple Seatbelt MAC Sandbox Policy Enforcement\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 56/60 Apple Seatbelt MAC Sandbox Policy Enforcement\n")
+    }
+
+    // 57. Apple XNU WKdm In-Memory VM Page Compressor (4x4K Bit-Exact Pool)
+    if vm_compress_self_test() {
+        serial_puts("[PASS] 57/60 Apple XNU WKdm In-Memory VM Page Compressor\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 57/60 Apple XNU WKdm In-Memory VM Page Compressor\n")
+    }
+
+    // 58. Apple launchd PID-1 Bootstrap Namespace & On-Demand XPC Activation
+    if launchd_self_test() {
+        serial_puts("[PASS] 58/60 Apple launchd Mach Bootstrap & On-Demand Daemons\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 58/60 Apple launchd Mach Bootstrap & On-Demand Daemons\n")
+    }
+
+    // 59. Darwin libnotify Shared-Memory 0-Syscall Notification Center + kqueue Push
+    if darwin_notify_self_test() {
+        serial_puts("[PASS] 59/60 Darwin libnotify 0-Syscall CommPage & kqueue Push\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 59/60 Darwin libnotify 0-Syscall CommPage & kqueue Push\n")
+    }
+
+    // 60. Apple os_unfair_lock QoS Priority Inheritance & Unified Logging (os_log)
+    if oslog_unfair_lock_self_test() {
+        serial_puts("[PASS] 60/60 Apple os_unfair_lock QoS Boost & Unified Logging\n")
+        passed += 1
+    } else {
+        serial_puts("[FAIL] 60/60 Apple os_unfair_lock QoS Boost & Unified Logging\n")
+    }
+
+    if passed == 60 {
+        serial_puts("[SELFTEST] ALL 60 CHECKS PASSED\n")
     } else {
         serial_puts("[SELFTEST] FAILED: ")
-        serial_put_dec(42 - passed)
+        serial_put_dec(60 - passed)
         serial_puts(" checks failed\n")
     }
     gui_force_redraw()
@@ -587,7 +731,7 @@ fn cmd_help_h(coop_ok bool) {
         $len := 0
         unsafe {
             np := (&shell_cmds[idx].name[0]) as *raw u8
-            while len < 12 {
+            while len < 16 {
                 c := *(((np as int) + len) as *raw u8)
                 if c == u8(0) {
                     <-
@@ -595,7 +739,7 @@ fn cmd_help_h(coop_ok bool) {
                 serial_putc(c)
                 len += 1
             }
-            while len < 10 {
+            while len < 15 {
                 serial_putc(u8(32))
                 len += 1
             }
@@ -963,6 +1107,192 @@ fn cmd_xhcitest_h(coop_ok bool) {
     }
 }
 
+fn cmd_xsavetest_h(coop_ok bool) {
+    if xsave_self_test() {
+        serial_puts("[XSAVE-AVX] PASS\n")
+    } else {
+        serial_puts("[XSAVE-AVX] FAIL\n")
+    }
+}
+
+fn cmd_umippkutest_h(coop_ok bool) {
+    if harden_umip_pku_self_test() {
+        serial_puts("[UMIP-PKU] PASS\n")
+    } else {
+        serial_puts("[UMIP-PKU] FAIL\n")
+    }
+}
+
+fn cmd_slabtest_h(coop_ok bool) {
+    if slab_self_test() {
+        serial_puts("[SLAB-BUDDY] PASS\n")
+    } else {
+        serial_puts("[SLAB-BUDDY] FAIL\n")
+    }
+}
+
+fn cmd_v9ptest_h(coop_ok bool) {
+    if v9p_self_test() {
+        serial_puts("[V9P] PASS\n")
+    } else {
+        serial_puts("[V9P] FAIL\n")
+    }
+}
+
+fn cmd_usbhidtest_h(coop_ok bool) {
+    if xhci_usb_hid_self_test() {
+        serial_puts("[USB-HID] PASS\n")
+    } else {
+        serial_puts("[USB-HID] FAIL\n")
+    }
+}
+
+fn cmd_upipetest_h(coop_ok bool) {
+    if user_vfs_pipe_self_test() {
+        serial_puts("[UVFS-PIPE] PASS\n")
+    } else {
+        serial_puts("[UVFS-PIPE] FAIL\n")
+    }
+}
+
+fn cmd_sw_vers_h(coop_ok bool) {
+    _ := coop_ok
+    commpage_print_sw_vers()
+}
+
+fn cmd_vm_stat_h(coop_ok bool) {
+    _ := coop_ok
+    commpage_print_vm_stat()
+}
+
+fn cmd_ioreg_h(coop_ok bool) {
+    _ := coop_ok
+    iokit_print_ioreg()
+}
+
+fn cmd_sysctl_h(coop_ok bool) {
+    _ := coop_ok
+    commpage_print_sysctl_all()
+}
+
+fn cmd_machtest_h(coop_ok bool) {
+    _ := coop_ok
+    if mach_self_test() {
+        serial_puts("[MACH] PASS\n")
+    } else {
+        serial_puts("[MACH] FAIL\n")
+    }
+}
+
+fn cmd_kqueuetest_h(coop_ok bool) {
+    _ := coop_ok
+    if kqueue_self_test() {
+        serial_puts("[KQUEUE] PASS\n")
+    } else {
+        serial_puts("[KQUEUE] FAIL\n")
+    }
+}
+
+fn cmd_gcdtest_h(coop_ok bool) {
+    _ := coop_ok
+    if gcd_self_test() {
+        serial_puts("[GCD-QOS] PASS\n")
+    } else {
+        serial_puts("[GCD-QOS] FAIL\n")
+    }
+}
+
+fn cmd_commpagetest_h(coop_ok bool) {
+    _ := coop_ok
+    if commpage_self_test() {
+        serial_puts("[COMMPAGE] PASS\n")
+    } else {
+        serial_puts("[COMMPAGE] FAIL\n")
+    }
+}
+
+fn cmd_iokittest_h(coop_ok bool) {
+    _ := coop_ok
+    if iokit_self_test() {
+        serial_puts("[IOKIT] PASS\n")
+    } else {
+        serial_puts("[IOKIT] FAIL\n")
+    }
+}
+
+fn cmd_apfstest_h(coop_ok bool) {
+    _ := coop_ok
+    if apfs_self_test() {
+        serial_puts("[APFS] PASS\n")
+    } else {
+        serial_puts("[APFS] FAIL\n")
+    }
+}
+
+fn cmd_codesigntest_h(coop_ok bool) {
+    _ := coop_ok
+    if codesign_self_test() {
+        serial_puts("[CODESIGN] PASS\n")
+    } else {
+        serial_puts("[CODESIGN] FAIL\n")
+    }
+}
+
+fn cmd_sandboxtest_h(coop_ok bool) {
+    _ := coop_ok
+    if sandbox_self_test() {
+        serial_puts("[SANDBOX] PASS\n")
+    } else {
+        serial_puts("[SANDBOX] FAIL\n")
+    }
+}
+
+fn cmd_vmcomptest_h(coop_ok bool) {
+    _ := coop_ok
+    if vm_compress_self_test() {
+        serial_puts("[VM-COMPRESS] PASS\n")
+    } else {
+        serial_puts("[VM-COMPRESS] FAIL\n")
+    }
+}
+
+fn cmd_launchdtest_h(coop_ok bool) {
+    _ := coop_ok
+    if launchd_self_test() {
+        serial_puts("[LAUNCHD] PASS\n")
+    } else {
+        serial_puts("[LAUNCHD] FAIL\n")
+    }
+}
+
+fn cmd_notifytest_h(coop_ok bool) {
+    _ := coop_ok
+    if darwin_notify_self_test() {
+        serial_puts("[NOTIFY] PASS\n")
+    } else {
+        serial_puts("[NOTIFY] FAIL\n")
+    }
+}
+
+fn cmd_oslogtest_h(coop_ok bool) {
+    _ := coop_ok
+    if oslog_unfair_lock_self_test() {
+        serial_puts("[OSLOG-ULOCK] PASS\n")
+    } else {
+        serial_puts("[OSLOG-ULOCK] FAIL\n")
+    }
+}
+
+fn cmd_launchctl_h(coop_ok bool) {
+    _ := coop_ok
+    launchd_print_list()
+}
+
+fn cmd_log_h(coop_ok bool) {
+    _ := coop_ok
+    oslog_print_all()
+}
+
 fn cmd_poweroff_h(coop_ok bool) {
     serial_puts("[KERNEL] Powering off QEMU...\n")
     unsafe {
@@ -974,57 +1304,81 @@ fn cmd_poweroff_h(coop_ok bool) {
 }
 
 static shell_cmds [NUM_SHELL_CMDS]ShellCmd = [
-    ShellCmd{name: "help",      desc: "Show this command list",                            handler: (cmd_help_h) as *raw u8},
-    ShellCmd{name: "info",      desc: "Show CPU, BootInfo, CR3, and IRQ stats",            handler: (cmd_info_h) as *raw u8},
-    ShellCmd{name: "mem",       desc: "Show PMM, VMM, and Heap allocator stats",           handler: (cmd_mem_h) as *raw u8},
-    ShellCmd{name: "ps",        desc: "Show preemptive task table and worker counters",    handler: (cmd_ps_h) as *raw u8},
-    ShellCmd{name: "uptime",    desc: "Show PIT timer ticks (100 Hz)",                     handler: (cmd_uptime_h) as *raw u8},
-    ShellCmd{name: "vmtest",    desc: "Run 4-level VMM map/RW/translate/unmap test",       handler: (cmd_vmtest_h) as *raw u8},
-    ShellCmd{name: "heaptest",  desc: "Run kmalloc/kfree split & coalesce test",           handler: (cmd_heaptest_h) as *raw u8},
-    ShellCmd{name: "usertest",  desc: "Run Ring 3 user mode & SYSCALL/SYSRET test",        handler: (cmd_usertest_h) as *raw u8},
-    ShellCmd{name: "blktest",   desc: "Run VirtIO-Blk PCI DMA read/write test",            handler: (cmd_blktest_h) as *raw u8},
-    ShellCmd{name: "ls",        desc: "List files in persistent XuFS filesystem",          handler: (cmd_ls_h) as *raw u8},
-    ShellCmd{name: "cat",       desc: "Print /etc/motd from XuFS",                         handler: (cmd_cat_h) as *raw u8},
-    ShellCmd{name: "fstest",    desc: "Run persistent XuFS read/write/remount test",       handler: (cmd_fstest_h) as *raw u8},
-    ShellCmd{name: "elftest",   desc: "Load & run pure-Xu Ring 3 ELF64 (/bin/hello.elf)",  handler: (cmd_elftest_h) as *raw u8},
-    ShellCmd{name: "pftest",    desc: "Run demand paging & Ring 3 #PF containment test",   handler: (cmd_pftest_h) as *raw u8},
-    ShellCmd{name: "linuxtest", desc: "Run unmodified Linux x86_64 ELF64 guest app",       handler: (cmd_linuxtest_h) as *raw u8},
-    ShellCmd{name: "mactest",   desc: "Run unmodified macOS x86_64 Mach-O guest app",      handler: (cmd_mactest_h) as *raw u8},
-    ShellCmd{name: "uitest",    desc: "Run #ui/widgets Ring 3 smoke test (Linux+macOS)",   handler: (cmd_uitest_h) as *raw u8},
-    ShellCmd{name: "subtest",   desc: "Run OS substrate test (@weak/@naked/SMP/LAPIC)",    handler: (cmd_subtest_h) as *raw u8},
-    ShellCmd{name: "smptest",   desc: "Run dual-core SMP test (ACPI/IOAPIC/GS/LAPIC)",     handler: (cmd_smptest_h) as *raw u8},
-    ShellCmd{name: "lspci",     desc: "Enumerate PCI Bus 0 devices (#core/pci)",           handler: (cmd_lspci_h) as *raw u8},
-    ShellCmd{name: "pcitest",   desc: "Run #core/pci enumeration & VirtIO-Blk test",       handler: (cmd_pcitest_h) as *raw u8},
-    ShellCmd{name: "tlbtest",   desc: "Run dual-core TLB shootdown & ACPI FADT/HPET test", handler: (cmd_tlbtest_h) as *raw u8},
-    ShellCmd{name: "hpettest",  desc: "Run ACPI HPET, FXSAVE/FXRSTOR & AP Job Queue test", handler: (cmd_hpettest_h) as *raw u8},
+    ShellCmd{name: "help",        desc: "Show this command list",                            handler: (cmd_help_h) as *raw u8},
+    ShellCmd{name: "info",        desc: "Show CPU, BootInfo, CR3, and IRQ stats",            handler: (cmd_info_h) as *raw u8},
+    ShellCmd{name: "mem",         desc: "Show PMM, VMM, and Heap allocator stats",           handler: (cmd_mem_h) as *raw u8},
+    ShellCmd{name: "ps",          desc: "Show preemptive task table and worker counters",    handler: (cmd_ps_h) as *raw u8},
+    ShellCmd{name: "uptime",      desc: "Show PIT timer ticks (1000 Hz)",                    handler: (cmd_uptime_h) as *raw u8},
+    ShellCmd{name: "vmtest",      desc: "Run 4-level VMM map/RW/translate/unmap test",       handler: (cmd_vmtest_h) as *raw u8},
+    ShellCmd{name: "heaptest",    desc: "Run kmalloc/kfree split & coalesce test",           handler: (cmd_heaptest_h) as *raw u8},
+    ShellCmd{name: "usertest",    desc: "Run Ring 3 user mode & SYSCALL/SYSRET test",        handler: (cmd_usertest_h) as *raw u8},
+    ShellCmd{name: "blktest",     desc: "Run VirtIO-Blk PCI DMA read/write test",            handler: (cmd_blktest_h) as *raw u8},
+    ShellCmd{name: "ls",          desc: "List files in persistent XuFS filesystem",          handler: (cmd_ls_h) as *raw u8},
+    ShellCmd{name: "cat",         desc: "Print /etc/motd from XuFS",                         handler: (cmd_cat_h) as *raw u8},
+    ShellCmd{name: "fstest",      desc: "Run persistent XuFS read/write/remount test",       handler: (cmd_fstest_h) as *raw u8},
+    ShellCmd{name: "elftest",     desc: "Load & run pure-Xu Ring 3 ELF64 (/bin/hello.elf)",  handler: (cmd_elftest_h) as *raw u8},
+    ShellCmd{name: "pftest",      desc: "Run demand paging & Ring 3 #PF containment test",   handler: (cmd_pftest_h) as *raw u8},
+    ShellCmd{name: "linuxtest",   desc: "Run unmodified Linux x86_64 ELF64 guest app",       handler: (cmd_linuxtest_h) as *raw u8},
+    ShellCmd{name: "mactest",     desc: "Run unmodified macOS x86_64 Mach-O guest app",      handler: (cmd_mactest_h) as *raw u8},
+    ShellCmd{name: "uitest",      desc: "Run #ui/widgets Ring 3 smoke test (Linux+macOS)",   handler: (cmd_uitest_h) as *raw u8},
+    ShellCmd{name: "subtest",     desc: "Run OS substrate test (@weak/@naked/SMP/LAPIC)",    handler: (cmd_subtest_h) as *raw u8},
+    ShellCmd{name: "smptest",     desc: "Run dual-core SMP test (ACPI/IOAPIC/GS/LAPIC)",     handler: (cmd_smptest_h) as *raw u8},
+    ShellCmd{name: "lspci",       desc: "Enumerate PCI Bus 0 devices (#core/pci)",           handler: (cmd_lspci_h) as *raw u8},
+    ShellCmd{name: "pcitest",     desc: "Run #core/pci enumeration & VirtIO-Blk test",       handler: (cmd_pcitest_h) as *raw u8},
+    ShellCmd{name: "tlbtest",     desc: "Run dual-core TLB shootdown & ACPI FADT/HPET test", handler: (cmd_tlbtest_h) as *raw u8},
+    ShellCmd{name: "hpettest",    desc: "Run ACPI HPET, FXSAVE/FXRSTOR & AP Job Queue test", handler: (cmd_hpettest_h) as *raw u8},
     ShellCmd{name: "pietest",     desc: "Verify Static-PIE RELRO, Mach-O GOT & User TLS",    handler: (cmd_pietest_h) as *raw u8},
     ShellCmd{name: "barriertest", desc: "Run 1000-round dual-core SMP barrier & TSC calib",  handler: (cmd_barriertest_h) as *raw u8},
-    ShellCmd{name: "kwxtest",     desc: "Verify kernel W^X, CR0.WP, CR4.SMEP & backtrace", handler: (cmd_kwxtest_h) as *raw u8},
+    ShellCmd{name: "kwxtest",     desc: "Verify kernel W^X, CR0.WP, CR4.SMEP & backtrace",   handler: (cmd_kwxtest_h) as *raw u8},
     ShellCmd{name: "smpschedtest",desc: "Run dual-core SMP 4-task cooperative scheduler",    handler: (cmd_smpschedtest_h) as *raw u8},
-    ShellCmd{name: "msixtest",    desc: "Verify real PCI MSI-X IRQ delivery (vec=0x50)",    handler: (cmd_msixtest_h) as *raw u8},
-    ShellCmd{name: "nettest",     desc: "Run VirtIO-Net PCI ARP + ICMP ping (10.0.2.2)",   handler: (cmd_nettest_h) as *raw u8},
+    ShellCmd{name: "msixtest",    desc: "Verify real PCI MSI-X IRQ delivery (vec=0x50)",     handler: (cmd_msixtest_h) as *raw u8},
+    ShellCmd{name: "nettest",     desc: "Run VirtIO-Net PCI ARP + ICMP ping (10.0.2.2)",     handler: (cmd_nettest_h) as *raw u8},
     ShellCmd{name: "smaptest",    desc: "Verify CR4.SMAP, FMASK.AC & safe user-space copy",  handler: (cmd_smaptest_h) as *raw u8},
     ShellCmd{name: "dhcptest",    desc: "Run live DHCPv4 client against QEMU SLIRP server",  handler: (cmd_dhcptest_h) as *raw u8},
-    ShellCmd{name: "fscrctest",   desc: "Run XuFS CRC32C, truncate & unlink reclaim test", handler: (cmd_fscrctest_h) as *raw u8},
-    ShellCmd{name: "ipctest",     desc: "Run dual-core Kernel Pipe + Semaphore IPC test",  handler: (cmd_ipctest_h) as *raw u8},
-    ShellCmd{name: "cowtest",     desc: "Run Copy-on-Write #PF page refcount & split test", handler: (cmd_cowtest_h) as *raw u8},
-    ShellCmd{name: "tcptest",     desc: "Run live TCPv4 handshake, echo & teardown test",  handler: (cmd_tcptest_h) as *raw u8},
-    ShellCmd{name: "nvmetest",    desc: "Run PCIe NVMe + GPT CRC32 + FAT32 read/write",   handler: (cmd_nvmetest_h) as *raw u8},
-    ShellCmd{name: "isttest",     desc: "Verify TSS IST1 #DF/#NMI stack & Guard Page",    handler: (cmd_isttest_h) as *raw u8},
-    ShellCmd{name: "ucowtest",    desc: "Verify sys_mprotect & cross-PML4 CoW clone/split",handler: (cmd_ucowtest_h) as *raw u8},
-    ShellCmd{name: "ahcitest",    desc: "Run PCIe SATA AHCI DMA + ext2 filesystem reader", handler: (cmd_ahcitest_h) as *raw u8},
-    ShellCmd{name: "rngtest",     desc: "Run virtio-rng-pci hardware entropy & CSPRNG seed",handler: (cmd_rngtest_h) as *raw u8},
-    ShellCmd{name: "rtctest",     desc: "Read CMOS RTC UTC wall-clock & CLOCK_REALTIME",   handler: (cmd_rtctest_h) as *raw u8},
-    ShellCmd{name: "sigtest",     desc: "Verify Ring 3 rt_sigaction, sigframe & sigreturn",handler: (cmd_sigtest_h) as *raw u8},
-    ShellCmd{name: "aslrtest",    desc: "Verify PIE (ET_DYN) ASLR & R_X86_64_RELATIVE",   handler: (cmd_aslrtest_h) as *raw u8},
-    ShellCmd{name: "vgputest",    desc: "Run PCIe VirtIO-GPU 2D display & scanout flush",  handler: (cmd_vgputest_h) as *raw u8},
-    ShellCmd{name: "xhcitest",    desc: "Run PCIe USB xHCI Command/Event Ring & USB port", handler: (cmd_xhcitest_h) as *raw u8},
+    ShellCmd{name: "fscrctest",   desc: "Run XuFS CRC32C, truncate & unlink reclaim test",   handler: (cmd_fscrctest_h) as *raw u8},
+    ShellCmd{name: "ipctest",     desc: "Run dual-core Kernel Pipe + Semaphore IPC test",    handler: (cmd_ipctest_h) as *raw u8},
+    ShellCmd{name: "cowtest",     desc: "Run Copy-on-Write #PF page refcount & split test",  handler: (cmd_cowtest_h) as *raw u8},
+    ShellCmd{name: "tcptest",     desc: "Run live TCPv4 handshake, echo & teardown test",    handler: (cmd_tcptest_h) as *raw u8},
+    ShellCmd{name: "nvmetest",    desc: "Run PCIe NVMe + GPT CRC32 + FAT32 read/write",      handler: (cmd_nvmetest_h) as *raw u8},
+    ShellCmd{name: "isttest",     desc: "Verify TSS IST1 #DF/#NMI stack & Guard Page",       handler: (cmd_isttest_h) as *raw u8},
+    ShellCmd{name: "ucowtest",    desc: "Verify sys_mprotect & cross-PML4 CoW clone/split",  handler: (cmd_ucowtest_h) as *raw u8},
+    ShellCmd{name: "ahcitest",    desc: "Run PCIe SATA AHCI DMA + ext2 filesystem reader",   handler: (cmd_ahcitest_h) as *raw u8},
+    ShellCmd{name: "rngtest",     desc: "Run virtio-rng-pci hardware entropy & CSPRNG seed", handler: (cmd_rngtest_h) as *raw u8},
+    ShellCmd{name: "rtctest",     desc: "Read CMOS RTC UTC wall-clock & CLOCK_REALTIME",     handler: (cmd_rtctest_h) as *raw u8},
+    ShellCmd{name: "sigtest",     desc: "Verify Ring 3 rt_sigaction, sigframe & sigreturn",  handler: (cmd_sigtest_h) as *raw u8},
+    ShellCmd{name: "aslrtest",    desc: "Verify PIE (ET_DYN) ASLR & R_X86_64_RELATIVE",      handler: (cmd_aslrtest_h) as *raw u8},
+    ShellCmd{name: "vgputest",    desc: "Run PCIe VirtIO-GPU 2D display & scanout flush",    handler: (cmd_vgputest_h) as *raw u8},
+    ShellCmd{name: "xhcitest",    desc: "Run PCIe USB xHCI Command/Event Ring & USB port",   handler: (cmd_xhcitest_h) as *raw u8},
+    ShellCmd{name: "xsavetest",   desc: "Verify XSAVE/XRSTOR 256-bit AVX/AVX2 (BSP+AP)",     handler: (cmd_xsavetest_h) as *raw u8},
+    ShellCmd{name: "umippkutest", desc: "Verify CR4.UMIP #GP, FSGSBASE & PKU (PKRU #PF)",    handler: (cmd_umippkutest_h) as *raw u8},
+    ShellCmd{name: "slabtest",    desc: "Run Buddy (0..6), 8-class Slab & SMP SeqLock/WQ",   handler: (cmd_slabtest_h) as *raw u8},
+    ShellCmd{name: "v9ptest",     desc: "Run PCIe VirtIO-9P 9P2000.L host share R/W test",   handler: (cmd_v9ptest_h) as *raw u8},
+    ShellCmd{name: "usbhidtest",  desc: "Enumerate USB 3.0 xHCI HID Boot Keyboard EP0",      handler: (cmd_usbhidtest_h) as *raw u8},
+    ShellCmd{name: "upipetest",   desc: "Verify Ring 3 pipe2/dup2, uname & XuFS VFS R/W",    handler: (cmd_upipetest_h) as *raw u8},
+    ShellCmd{name: "sw_vers",     desc: "Print macOS/Darwin product & XNU kernel version",   handler: (cmd_sw_vers_h) as *raw u8},
+    ShellCmd{name: "vm_stat",     desc: "Show Mach virtual memory & CommPage statistics",    handler: (cmd_vm_stat_h) as *raw u8},
+    ShellCmd{name: "ioreg",       desc: "Show Apple IOKit IORegistry IOService plane",       handler: (cmd_ioreg_h) as *raw u8},
+    ShellCmd{name: "sysctl",      desc: "Dump Darwin CTL_KERN & CTL_HW sysctl MIB tree",     handler: (cmd_sysctl_h) as *raw u8},
+    ShellCmd{name: "machtest",    desc: "Verify XNU Mach IPC ports, rights & 4K OOL CoW",    handler: (cmd_machtest_h) as *raw u8},
+    ShellCmd{name: "kqueuetest",  desc: "Verify Darwin kqueue / kevent64 multiplexer",       handler: (cmd_kqueuetest_h) as *raw u8},
+    ShellCmd{name: "gcdtest",     desc: "Verify Apple GCD 4-band QoS & dual-core queues",    handler: (cmd_gcdtest_h) as *raw u8},
+    ShellCmd{name: "commpagetest",desc: "Verify XNU 64-bit CommPage RDTSC & Darwin sysctl",  handler: (cmd_commpagetest_h) as *raw u8},
+    ShellCmd{name: "iokittest",   desc: "Verify IOKit IORegistry matching & DataQueue",      handler: (cmd_iokittest_h) as *raw u8},
+    ShellCmd{name: "apfstest",    desc: "Verify APFS Fletcher-64, CoW B-Tree & snapshots",   handler: (cmd_apfstest_h) as *raw u8},
+    ShellCmd{name: "codesigntest",desc: "Verify Apple Code Signing SHA-256 & CS_KILL",       handler: (cmd_codesigntest_h) as *raw u8},
+    ShellCmd{name: "sandboxtest", desc: "Verify Apple Seatbelt MAC sandbox profiles",        handler: (cmd_sandboxtest_h) as *raw u8},
+    ShellCmd{name: "vmcomptest",  desc: "Verify XNU WKdm 4K in-memory page compressor",      handler: (cmd_vmcomptest_h) as *raw u8},
+    ShellCmd{name: "launchdtest", desc: "Verify launchd Mach bootstrap & XPC activation",    handler: (cmd_launchdtest_h) as *raw u8},
+    ShellCmd{name: "notifytest",  desc: "Verify Darwin libnotify 0-syscall CommPage+kq",     handler: (cmd_notifytest_h) as *raw u8},
+    ShellCmd{name: "oslogtest",   desc: "Verify os_unfair_lock QoS boost & Unified Log",     handler: (cmd_oslogtest_h) as *raw u8},
+    ShellCmd{name: "launchctl",   desc: "List launchd PID-1 Mach bootstrap services",        handler: (cmd_launchctl_h) as *raw u8},
+    ShellCmd{name: "log",         desc: "Show Apple Unified Logging (os_log) ringbuffer",    handler: (cmd_log_h) as *raw u8},
     ShellCmd{name: "ui",          desc: "Launch #ui/widgets Ring 3 desktop (Linux ELF64)",   handler: (cmd_ui_h) as *raw u8},
     ShellCmd{name: "uimac",       desc: "Launch #ui/widgets Ring 3 desktop (macOS Mach-O)",  handler: (cmd_uimac_h) as *raw u8},
     ShellCmd{name: "clear",       desc: "Clear GUI terminal screen",                         handler: (cmd_clear_h) as *raw u8},
     ShellCmd{name: "spawn",       desc: "Spawn dynamic kernel worker task",                  handler: (cmd_spawn_h) as *raw u8},
-    ShellCmd{name: "selftest",    desc: "Run full 42-part OS verification suite",            handler: (cmd_selftest_h) as *raw u8},
-    ShellCmd{name: "poweroff",  desc: "Cleanly shut down QEMU",                            handler: (cmd_poweroff_h) as *raw u8}
+    ShellCmd{name: "selftest",    desc: "Run full 60-part OS verification suite",            handler: (cmd_selftest_h) as *raw u8},
+    ShellCmd{name: "poweroff",    desc: "Cleanly shut down QEMU",                            handler: (cmd_poweroff_h) as *raw u8}
 ]
 
 fn shell_dispatch(buf *raw u8, len int, coop_ok bool) {
@@ -1044,6 +1398,9 @@ fn shell_dispatch(buf *raw u8, len int, coop_ok bool) {
             h(coop_ok)
             <<
         }
+    }
+    if user_try_shell_exec(buf, len) {
+        <<
     }
     serial_puts("Unknown command: ")
     serial_put_buf(buf, len)

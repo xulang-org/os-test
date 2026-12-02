@@ -1,0 +1,348 @@
+@main
+$freestanding
+
+#core/fmt
+#core/mem
+#core/sync
+
+const WKDM_WORDS = 1024
+const WKDM_DICT_SIZE = 16
+const WKDM_MAGIC = 0x574B444D // "WKDM"
+
+const WK_TAG_ZERO = 0
+const WK_TAG_EXACT = 1
+const WK_TAG_PARTIAL = 2
+const WK_TAG_MISS = 3
+
+@repr("C")
+struct WkdmHeader {
+    magic u32
+    num_idx u16
+    num_low u16
+    num_full u16
+    reserved u16
+}
+
+static $g_wkdm_lock sync.IrqSpinlock
+static $g_wkdm_tags [256]u8
+static $g_wkdm_idxs [1024]u8
+static $g_wkdm_lows [1024]u16
+static $g_wkdm_fulls [1024]u32
+
+static $g_vmc_pages_compressed u64
+static $g_vmc_pages_decompressed u64
+static $g_vmc_bytes_stored u64
+static $g_vmc_bytes_saved u64
+
+fn wkdm_hash(high22 u32) int {
+    << int(((high22 * u32(2654435761)) >> u32(28)) & u32(15))
+}
+
+pub fn wkdm_compress_4k(src4k *raw u8, dst *raw u8, dst_cap int) int {
+    if dst_cap < 4368 {
+        << -1
+    }
+    $dict := [16]u32{}
+    $i := 0
+    while i < WKDM_DICT_SIZE {
+        dict[i] = u32(1)
+        i += 1
+    }
+
+    unsafe {
+        _guard := g_wkdm_lock.acquire()
+        mem.memset(($&g_wkdm_tags[0]) as *raw u8, u8(0), 256)
+
+        $n_idx := 0
+        $n_low := 0
+        $n_full := 0
+
+        $wi := 0
+        while wi < WKDM_WORDS {
+            w := *(((src4k as usize) + usize(wi * 4)) as *raw u32)
+            $tag := u32(WK_TAG_ZERO)
+            if w != u32(0) {
+                high22 := w >> u32(10)
+                slot := wkdm_hash(high22)
+                dw := dict[slot]
+                if dw == w {
+                    tag = u32(WK_TAG_EXACT)
+                    g_wkdm_idxs[n_idx] = u8(slot)
+                    n_idx += 1
+                } else if (dw >> u32(10)) == high22 {
+                    tag = u32(WK_TAG_PARTIAL)
+                    g_wkdm_idxs[n_idx] = u8(slot)
+                    n_idx += 1
+                    g_wkdm_lows[n_low] = u16(w & u32(0x3FF))
+                    n_low += 1
+                    dict[slot] = w
+                } else {
+                    tag = u32(WK_TAG_MISS)
+                    g_wkdm_fulls[n_full] = w
+                    n_full += 1
+                    dict[slot] = w
+                }
+            }
+            byte_pos := wi >> 2
+            bit_shift := u32((wi & 3) * 2)
+            g_wkdm_tags[byte_pos] = u8(u32(g_wkdm_tags[byte_pos]) | (tag << bit_shift))
+            wi += 1
+        }
+
+        hdr := dst as *raw WkdmHeader
+        (*hdr).magic = u32(WKDM_MAGIC)
+        (*hdr).num_idx = u16(n_idx)
+        (*hdr).num_low = u16(n_low)
+        (*hdr).num_full = u16(n_full)
+        (*hdr).reserved = u16(0)
+
+        $pos := 12
+        for ti in 0:256 {
+            *(((dst as usize) + usize(pos + ti)) as *raw u8) = g_wkdm_tags[ti]
+        }
+        pos += 256
+
+        idx_bytes := (n_idx + 1) / 2
+        $ii := 0
+        while ii < idx_bytes {
+            lo_nib := g_wkdm_idxs[ii * 2] & u8(0x0F)
+            $hi_nib := u8(0)
+            if ii * 2 + 1 < n_idx {
+                hi_nib = (g_wkdm_idxs[ii * 2 + 1] & u8(0x0F)) << u8(4)
+            }
+            *(((dst as usize) + usize(pos + ii)) as *raw u8) = lo_nib | hi_nib
+            ii += 1
+        }
+        pos += idx_bytes
+        if (pos & 1) != 0 {
+            *(((dst as usize) + usize(pos)) as *raw u8) = u8(0)
+            pos += 1
+        }
+
+        $li := 0
+        while li < n_low {
+            *(((dst as usize) + usize(pos + li * 2)) as *raw u16) = g_wkdm_lows[li]
+            li += 1
+        }
+        pos += n_low * 2
+        $pad_c := 0
+        while (pos & 3) != 0 && pad_c < 4 {
+            *(((dst as usize) + usize(pos)) as *raw u8) = u8(0)
+            pos += 1
+            pad_c += 1
+        }
+
+        $fi := 0
+        while fi < n_full {
+            *(((dst as usize) + usize(pos + fi * 4)) as *raw u32) = g_wkdm_fulls[fi]
+            fi += 1
+        }
+        pos += n_full * 4
+
+        g_vmc_pages_compressed += u64(1)
+        g_vmc_bytes_stored += u64(pos)
+        if pos < 4096 {
+            g_vmc_bytes_saved += u64(4096 - pos)
+        }
+        << pos
+    }
+}
+
+pub fn wkdm_decompress_4k(src *raw u8, src_len int, dst4k *raw u8) bool {
+    if src_len < 268 {
+        << false
+    }
+    $dict := [16]u32{}
+    $i := 0
+    while i < WKDM_DICT_SIZE {
+        dict[i] = u32(1)
+        i += 1
+    }
+
+    unsafe {
+        hdr := src as *raw WkdmHeader
+        if (*hdr).magic != u32(WKDM_MAGIC) {
+            << false
+        }
+        n_idx := int((*hdr).num_idx)
+        n_low := int((*hdr).num_low)
+        n_full := int((*hdr).num_full)
+
+        tags_off := 12
+        idx_off := tags_off + 256
+        $low_off := idx_off + (n_idx + 1) / 2
+        if (low_off & 1) != 0 { low_off += 1 }
+        $full_off := low_off + n_low * 2
+        $pad_d := 0
+        while (full_off & 3) != 0 && pad_d < 4 {
+            full_off += 1
+            pad_d += 1
+        }
+        if full_off + n_full * 4 > src_len {
+            << false
+        }
+
+        $c_idx := 0
+        $c_low := 0
+        $c_full := 0
+
+        $wi := 0
+        while wi < WKDM_WORDS {
+            tb := u32(*(((src as usize) + usize(tags_off + (wi >> 2))) as *raw u8))
+            tag := (tb >> u32((wi & 3) * 2)) & u32(3)
+            $out_w := u32(0)
+            if tag == u32(WK_TAG_ZERO) {
+                out_w = u32(0)
+            } else if tag == u32(WK_TAG_EXACT) {
+                ib := *(((src as usize) + usize(idx_off + (c_idx >> 1))) as *raw u8)
+                $slot := int(ib & u8(0x0F))
+                if (c_idx & 1) != 0 { slot = int((ib >> u8(4)) & u8(0x0F)) }
+                c_idx += 1
+                out_w = dict[slot]
+            } else if tag == u32(WK_TAG_PARTIAL) {
+                ib := *(((src as usize) + usize(idx_off + (c_idx >> 1))) as *raw u8)
+                $slot := int(ib & u8(0x0F))
+                if (c_idx & 1) != 0 { slot = int((ib >> u8(4)) & u8(0x0F)) }
+                c_idx += 1
+                low10 := u32(*(((src as usize) + usize(low_off + c_low * 2)) as *raw u16)) & u32(0x3FF)
+                c_low += 1
+                out_w = (dict[slot] & u32(0xFFFFFC00)) | low10
+                dict[slot] = out_w
+            } else {
+                out_w = *(((src as usize) + usize(full_off + c_full * 4)) as *raw u32)
+                c_full += 1
+                slot := wkdm_hash(out_w >> u32(10))
+                dict[slot] = out_w
+            }
+            *(((dst4k as usize) + usize(wi * 4)) as *raw u32) = out_w
+            wi += 1
+        }
+        g_vmc_pages_decompressed += u64(1)
+    }
+    << true
+}
+
+pub fn vm_compressor_pages() u64 {
+    unsafe { << g_vmc_pages_compressed }
+}
+
+pub fn vm_compressor_saved_bytes() u64 {
+    unsafe { << g_vmc_bytes_saved }
+}
+
+pub fn vm_compress_self_test() bool {
+    free_before := pmm_free_frames()
+
+    raw_pa := pmm_alloc_contiguous(4)
+    cmp_pa := pmm_alloc_contiguous(2)
+    scratch_pa := pmm_alloc_contiguous(2)
+    if raw_pa == u64(0) || cmp_pa == u64(0) || scratch_pa == u64(0) {
+        if raw_pa != u64(0) { pmm_free_contiguous(raw_pa, 4) }
+        if cmp_pa != u64(0) { pmm_free_contiguous(cmp_pa, 2) }
+        if scratch_pa != u64(0) { pmm_free_contiguous(scratch_pa, 2) }
+        << false
+    }
+
+    $ok := true
+    $total_cmp_bytes := 0
+    $sizes := [4]int{}
+    $offs := [4]int{}
+
+    unsafe {
+        mem.memset(raw_pa as *raw u8, u8(0), 16384)
+
+        // Page 0: Kernel stack / heap frame pointers (zero words + exact repeats + 10-bit low-offset partials)
+        $w := 0
+        while w < 1024 {
+            $val := u32(0)
+            if (w & 3) == 0 {
+                val = u32(0x80104000) | u32(((w >> 4) * 16) & 0x3FF)
+            } else if (w & 7) == 1 {
+                val = u32(0xFFFF8000) | u32(((w >> 5) * 8) & 0x3FF)
+            }
+            *((raw_pa + u64(w * 4)) as *raw u32) = val
+            w += 1
+        }
+
+        // Page 1: Sparse BSS / thread stack page (700 zero words + 324 structured frame words)
+        w = 700
+        while w < 1024 {
+            *((raw_pa + u64(4096 + w * 4)) as *raw u32) = u32(0x7FFF0000) | u32(((w >> 3) * 8) & 0x1FF)
+            w += 1
+        }
+
+        // Page 2: Mach-O / ELF symbol & vtable page (8 distinct high-22-bit bases with exact & partial hits)
+        w = 0
+        while w < 1024 {
+            base_idx := (w >> 4) & 7
+            off10 := ((w >> 4) * 12) & 0x3FF
+            *((raw_pa + u64(8192 + w * 4)) as *raw u32) = u32(0x01002000 + (base_idx << 10) + off10)
+            w += 1
+        }
+
+        // Page 3: Compositor ARGB row buffer (runs of identical pixels + bevel edge transitions)
+        w = 0
+        while w < 1024 {
+            run_id := (w >> 5) & 7
+            *((raw_pa + u64(12288 + w * 4)) as *raw u32) = u32(0xFF1E2800 + run_id * 16)
+            w += 1
+        }
+
+        $p := 0
+        while p < 4 {
+            offs[p] = total_cmp_bytes
+            csz := wkdm_compress_4k((raw_pa + u64(p * 4096)) as *raw u8, scratch_pa as *raw u8, 8192)
+            if csz <= 0 || csz >= 2400 || total_cmp_bytes + csz > 8192 {
+                ok = false
+            } else {
+                mem.memcpy((cmp_pa + u64(total_cmp_bytes)) as *raw u8, scratch_pa as *raw u8, csz)
+                sizes[p] = csz
+                total_cmp_bytes += csz
+            }
+            p += 1
+        }
+
+        // All 4 x 4 KiB pages (16384 B) compress into < 4096 B (> 4:1 ratio)!
+        if total_cmp_bytes <= 0 || total_cmp_bytes >= 4096 {
+            ok = false
+        }
+
+        p = 0
+        while p < 4 {
+            mem.memset(scratch_pa as *raw u8, u8(0xAA), 4096)
+            if !wkdm_decompress_4k((cmp_pa + u64(offs[p])) as *raw u8, sizes[p], scratch_pa as *raw u8) {
+                ok = false
+            }
+            $bi := 0
+            while bi < 4096 {
+                if *((scratch_pa + u64(bi)) as *raw u8) != *((raw_pa + u64(p * 4096 + bi)) as *raw u8) {
+                    ok = false
+                    <-
+                }
+                bi += 1
+            }
+            p += 1
+        }
+    }
+
+    pmm_free_contiguous(scratch_pa, 2)
+    pmm_free_contiguous(cmp_pa, 2)
+    pmm_free_contiguous(raw_pa, 4)
+
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+
+    if ok {
+        oslog_record(1, "com.apple.xnu.vm", "WKdm compressed 16384B -> <4KiB slot pool bit-exact")
+        unsafe {
+            $buf := [128]u8{}
+            $fb := fmt.fmt_buf_new(($&buf[0]) as *raw u8, usize(128))
+            fb.write_str("[VM-COMPRESS] algo=WKdm raw=16384B compressed=")
+            fb.write_u64(u64(total_cmp_bytes))
+            fb.write_str("B pages=4 roundtrip=BIT_EXACT OK\n")
+            serial_put_buf(fb.buf, int(fb.len))
+        }
+    }
+    << ok
+}

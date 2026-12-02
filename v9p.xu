@@ -1,0 +1,1231 @@
+@main
+$freestanding
+
+#core/arch
+#core/mem
+#core/pci
+#core/sync
+#core/virtio
+
+const V9P_DEV_LEGACY = 0x1009
+const V9P_DEV_MODERN = 0x1049
+const V9P_FEAT_MOUNT_TAG = 0x01
+
+const V9P_Q_SIZE = 8
+const V9P_DMA_PAGES = 10
+const V9P_DMA_BYTES = 40960
+const V9P_MSG_CAP = 16384
+
+// 9P2000.L message types
+const P9_RLERROR = 7
+const P9_TLOPEN = 12
+const P9_RLOPEN = 13
+const P9_TLCREATE = 14
+const P9_RLCREATE = 15
+const P9_TGETATTR = 24
+const P9_RGETATTR = 25
+const P9_TSETATTR = 26
+const P9_RSETATTR = 27
+const P9_TREADDIR = 40
+const P9_RREADDIR = 41
+const P9_TMKDIR = 72
+const P9_RMKDIR = 73
+const P9_TRENAMEAT = 74
+const P9_RRENAMEAT = 75
+const P9_TUNLINKAT = 76
+const P9_RUNLINKAT = 77
+const P9_TVERSION = 100
+const P9_RVERSION = 101
+const P9_TATTACH = 104
+const P9_RATTACH = 105
+const P9_TWALK = 110
+const P9_RWALK = 111
+const P9_TREAD = 116
+const P9_RREAD = 117
+const P9_TWRITE = 118
+const P9_RWRITE = 119
+const P9_TCLUNK = 120
+const P9_RCLUNK = 121
+
+const P9_NOFID = 0xFFFFFFFF
+const P9_NOTAG = 0xFFFF
+const P9_GETATTR_BASIC = 0x07FFu64
+const V9P_ROOT_FID = 64
+const V9P_WORK_FID = 65
+const V9P_WORK2_FID = 66
+const V9P_IO_CHUNK = 12288
+
+@repr("C")
+struct V9pState {
+    pub ready u64
+    pub session_ready u64
+    pub q_size u32
+    pub tag_len u32
+    pub tag [32]u8
+    pub dma_base u64
+    pub common_cfg u64
+    pub isr_cfg u64
+    pub device_cfg u64
+    pub notify_addr u64
+    pub desc_pa u64
+    pub avail_pa u64
+    pub used_pa u64
+    pub req_pa u64
+    pub resp_pa u64
+    pub avail_idx u16
+    pub last_used u16
+    pub next_tag u16
+    pub pad0 u16
+    pub lock sync.IrqSpinlock
+}
+
+@align(64)
+static $g_v9p_state V9pState
+
+fn v9p_align_up_4k(v u64) u64 {
+    << ((v + u64(4095)) / u64(4096)) * u64(4096)
+}
+
+fn v9p_align_down_4k(v u64) u64 {
+    << v - (v & u64(4095))
+}
+
+fn v9p_read_mmio_bar(bus u8, dev u8, func u8, bar_idx u8) u64 {
+    if bar_idx >= u8(6) {
+        << u64(0)
+    }
+    reg := u8(0x10 + int(bar_idx) * 4)
+    lo := pci.pci_read32(bus, dev, func, reg)
+    if (lo & u32(1)) != u32(0) {
+        << u64(0)
+    }
+    $base := u64(lo & u32(0xFFFFFFF0))
+    if (lo & u32(6)) == u32(4) && bar_idx < u8(5) {
+        hi := pci.pci_read32(bus, dev, func, u8(0x10 + (int(bar_idx) + 1) * 4))
+        base = base | (u64(hi) << u64(32))
+    }
+    << base
+}
+
+fn v9p_find_device(out *raw pci.PciDevice) bool {
+    if (out as usize) == usize(0) {
+        << false
+    }
+    if pci.pci_find_device(u16(virtio.VIRTIO_PCI_VENDOR), u16(V9P_DEV_LEGACY), out) {
+        << true
+    }
+    if pci.pci_find_device(u16(virtio.VIRTIO_PCI_VENDOR), u16(V9P_DEV_MODERN), out) {
+        << true
+    }
+    << false
+}
+
+fn v9p_probe_modern_caps(vdev &pci.PciDevice, out *raw virtio.VirtioPciModernCaps) bool {
+    if (out as usize) == usize(0) {
+        << false
+    }
+    status := pci.pci_read16(vdev.bus, vdev.dev, vdev.func, u8(0x06))
+    if (status & u16(0x0010)) == u16(0) {
+        << false
+    }
+
+    $cap_off := pci.pci_read8(vdev.bus, vdev.dev, vdev.func, u8(0x34)) & u8(0xFC)
+    $common := u64(0)
+    $notify := u64(0)
+    $isr := u64(0)
+    $devcfg := u64(0)
+    $mult := u32(0)
+    $min_pa := u64(0)
+    $max_pa := u64(0)
+    $steps := 0
+
+    while cap_off >= u8(0x40) && steps < 48 {
+        d0 := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, cap_off)
+        cap_id := d0 & u32(0xFF)
+        next_off := u8((d0 >> u32(8)) & u32(0xFC))
+        if cap_id == u32(pci.PCI_CAP_VENDOR) {
+            cfg_type := (d0 >> u32(24)) & u32(0xFF)
+            d1 := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 4))
+            bar_idx := u8(d1 & u32(0xFF))
+            off := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 8))
+            $length := pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 12))
+            if length == u32(0) || length > u32(0x10000) {
+                length = u32(4096)
+            }
+            bar_base := v9p_read_mmio_bar(vdev.bus, vdev.dev, vdev.func, bar_idx)
+            if bar_base != u64(0) {
+                pa := bar_base + u64(off)
+                pa_end := pa + u64(length)
+                if cfg_type == u32(virtio.VIRTIO_PCI_CAP_COMMON_CFG) && common == u64(0) {
+                    common = pa
+                } else if cfg_type == u32(virtio.VIRTIO_PCI_CAP_NOTIFY_CFG) && notify == u64(0) {
+                    notify = pa
+                    mult = pci.pci_read32(vdev.bus, vdev.dev, vdev.func, u8(int(cap_off) + 16))
+                } else if cfg_type == u32(virtio.VIRTIO_PCI_CAP_ISR_CFG) && isr == u64(0) {
+                    isr = pa
+                } else if cfg_type == u32(virtio.VIRTIO_PCI_CAP_DEVICE_CFG) && devcfg == u64(0) {
+                    devcfg = pa
+                }
+                if cfg_type >= u32(virtio.VIRTIO_PCI_CAP_COMMON_CFG) && cfg_type <= u32(virtio.VIRTIO_PCI_CAP_DEVICE_CFG) {
+                    if min_pa == u64(0) || pa < min_pa {
+                        min_pa = pa
+                    }
+                    if pa_end > max_pa {
+                        max_pa = pa_end
+                    }
+                }
+            }
+        }
+        if next_off == cap_off {
+            <-
+        }
+        cap_off = next_off
+        steps += 1
+    }
+
+    if common == u64(0) || notify == u64(0) || isr == u64(0) || devcfg == u64(0) || min_pa == u64(0) {
+        << false
+    }
+
+    aligned_base := v9p_align_down_4k(min_pa)
+    aligned_end := v9p_align_up_4k(max_pa)
+    span := aligned_end - aligned_base
+    if span == u64(0) || span > u64(0x100000) {
+        << false
+    }
+
+    unsafe {
+        *out = virtio.VirtioPciModernCaps{
+            pci_dev: vdev.dev,
+            pad0: u8(0),
+            pad1: u16(0),
+            notify_off_multiplier: mult,
+            bar_phys: aligned_base,
+            bar_span: span,
+            common_cfg: common,
+            notify_base: notify,
+            isr_cfg: isr,
+            device_cfg: devcfg
+        }
+    }
+    << true
+}
+
+fn v9p_map_mmio(bar_phys u64, bar_span u64) bool {
+    pml4 := vmm_kernel_pml4()
+    flags := u64(VMM_PAGE_WRITABLE | VMM_PAGE_PCD | VMM_PAGE_PWT) | vmm_nx_bit()
+    $off := u64(0)
+    while off < bar_span {
+        pa := bar_phys + off
+        if !vmm_map_page(pml4, pa, pa, flags) {
+            << false
+        }
+        off += u64(4096)
+    }
+    << true
+}
+
+pub fn v9p_init() bool {
+    unsafe {
+        if g_v9p_state.ready != u64(0) {
+            << true
+        }
+    }
+
+    $vdev := pci.PciDevice{
+        bus: u8(0), dev: u8(0), func: u8(0), header_type: u8(0),
+        vendor_id: u16(0), device_id: u16(0), class_code: u8(0),
+        subclass: u8(0), prog_if: u8(0), irq_line: u8(0), bar0: u32(0), bar1: u32(0)
+    }
+    $found := false
+    unsafe {
+        found = v9p_find_device(($&vdev) as *raw pci.PciDevice)
+    }
+    if !found {
+        << false
+    }
+
+    $caps := virtio.VirtioPciModernCaps{
+        pci_dev: u8(0), pad0: u8(0), pad1: u16(0),
+        notify_off_multiplier: u32(0), bar_phys: u64(0), bar_span: u64(0),
+        common_cfg: u64(0), notify_base: u64(0), isr_cfg: u64(0), device_cfg: u64(0)
+    }
+    $caps_ok := false
+    unsafe {
+        caps_ok = v9p_probe_modern_caps(&vdev, ($&caps) as *raw virtio.VirtioPciModernCaps)
+    }
+    if !caps_ok || !v9p_map_mmio(caps.bar_phys, caps.bar_span) {
+        << false
+    }
+
+    dma_pa := pmm_alloc_contiguous(V9P_DMA_PAGES)
+    if dma_pa == u64(0) {
+        << false
+    }
+
+    pci.pci_enable_bus_master(vdev.bus, vdev.dev, vdev.func)
+
+    unsafe {
+        st_p := usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8
+        volatile_write(st_p, u8(virtio.VIRTIO_STATUS_RESET))
+        arch.fence()
+        volatile_write(st_p, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE))
+        volatile_write(st_p, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER))
+
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(0))
+        feat_lo := volatile_read(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT)) as *raw u32)
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(0))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT)) as *raw u32, feat_lo & u32(V9P_FEAT_MOUNT_TAG))
+
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(1))
+        feat_hi := volatile_read(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT)) as *raw u32)
+        if (feat_hi & u32(1)) == u32(0) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            pmm_free_contiguous(dma_pa, V9P_DMA_PAGES)
+            << false
+        }
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(1))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT)) as *raw u32, u32(1))
+
+        st_fok := u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER | virtio.VIRTIO_STATUS_FEATURES_OK)
+        volatile_write(st_p, st_fok)
+        if (volatile_read(st_p) & u8(virtio.VIRTIO_STATUS_FEATURES_OK)) == u8(0) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            pmm_free_contiguous(dma_pa, V9P_DMA_PAGES)
+            << false
+        }
+
+        mem.memset(dma_pa as *raw u8, u8(0), V9P_DMA_BYTES)
+        desc_pa := dma_pa
+        avail_pa := dma_pa + u64(0x0200)
+        used_pa := dma_pa + u64(0x1000)
+        req_pa := dma_pa + u64(0x2000)
+        resp_pa := dma_pa + u64(0x6000)
+
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_SELECT)) as *raw u16, u16(0))
+        qmax := volatile_read(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_SIZE)) as *raw u16)
+        if qmax < u16(V9P_Q_SIZE) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            pmm_free_contiguous(dma_pa, V9P_DMA_PAGES)
+            << false
+        }
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_SIZE)) as *raw u16, u16(V9P_Q_SIZE))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_MSIX)) as *raw u16, u16(0xFFFF))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_DESC_LO)) as *raw u32, u32(desc_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_DESC_HI)) as *raw u32, u32(desc_pa >> u64(32)))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_AVAIL_LO)) as *raw u32, u32(avail_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_AVAIL_HI)) as *raw u32, u32(avail_pa >> u64(32)))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_USED_LO)) as *raw u32, u32(used_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_USED_HI)) as *raw u32, u32(used_pa >> u64(32)))
+
+        q_notify_off := volatile_read(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_NOTIFY_OFF)) as *raw u16)
+        notify_addr := caps.notify_base + u64(q_notify_off) * u64(caps.notify_off_multiplier)
+        volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_Q_ENABLE)) as *raw u16, u16(1))
+
+        $tag_len := int(volatile_read(usize(caps.device_cfg) as *raw u16))
+        if tag_len > 31 {
+            tag_len = 31
+        }
+        mem.memset(($&g_v9p_state.tag[0]) as *raw u8, u8(0), 32)
+        for ti in 0:tag_len {
+            g_v9p_state.tag[ti] = volatile_read(usize(caps.device_cfg + u64(2 + ti)) as *raw u8)
+        }
+
+        volatile_write(st_p, st_fok | u8(virtio.VIRTIO_STATUS_DRIVER_OK))
+        arch.mb()
+
+        g_v9p_state.q_size = u32(V9P_Q_SIZE)
+        g_v9p_state.tag_len = u32(tag_len)
+        g_v9p_state.dma_base = dma_pa
+        g_v9p_state.common_cfg = caps.common_cfg
+        g_v9p_state.isr_cfg = caps.isr_cfg
+        g_v9p_state.device_cfg = caps.device_cfg
+        g_v9p_state.notify_addr = notify_addr
+        g_v9p_state.desc_pa = desc_pa
+        g_v9p_state.avail_pa = avail_pa
+        g_v9p_state.used_pa = used_pa
+        g_v9p_state.req_pa = req_pa
+        g_v9p_state.resp_pa = resp_pa
+        g_v9p_state.avail_idx = u16(0)
+        g_v9p_state.last_used = u16(0)
+        g_v9p_state.next_tag = u16(1)
+        g_v9p_state.session_ready = u64(0)
+        g_v9p_state.lock = sync.irq_spinlock_new()
+        g_v9p_state.ready = u64(1)
+    }
+    << true
+}
+
+fn v9p_put_u8(buf *raw u8, off int, v u8) int {
+    unsafe {
+        *(((buf as usize) + usize(off)) as *raw u8) = v
+    }
+    << off + 1
+}
+
+fn v9p_put_u16(buf *raw u8, off int, v u16) int {
+    unsafe {
+        *(((buf as usize) + usize(off)) as *raw u16) = v
+    }
+    << off + 2
+}
+
+fn v9p_put_u32(buf *raw u8, off int, v u32) int {
+    unsafe {
+        *(((buf as usize) + usize(off)) as *raw u32) = v
+    }
+    << off + 4
+}
+
+fn v9p_put_u64(buf *raw u8, off int, v u64) int {
+    unsafe {
+        *(((buf as usize) + usize(off)) as *raw u64) = v
+    }
+    << off + 8
+}
+
+fn v9p_put_str(buf *raw u8, off int, s &string) int {
+    $cur := v9p_put_u16(buf, off, u16(s.len))
+    unsafe {
+        for i in 0:s.len {
+            *(((buf as usize) + usize(cur + i)) as *raw u8) = u8(s[i] & 255)
+        }
+    }
+    << cur + s.len
+}
+
+fn v9p_get_u8(buf *raw u8, off int) u8 {
+    unsafe {
+        << *(((buf as usize) + usize(off)) as *raw u8)
+    }
+}
+
+fn v9p_get_u16(buf *raw u8, off int) u16 {
+    unsafe {
+        << *(((buf as usize) + usize(off)) as *raw u16)
+    }
+}
+
+fn v9p_get_u32(buf *raw u8, off int) u32 {
+    unsafe {
+        << *(((buf as usize) + usize(off)) as *raw u32)
+    }
+}
+
+fn v9p_get_u64(buf *raw u8, off int) u64 {
+    unsafe {
+        << *(((buf as usize) + usize(off)) as *raw u64)
+    }
+}
+
+fn v9p_put_raw_str(buf *raw u8, off int, ptr *raw u8, slen int) int {
+    $cur := v9p_put_u16(buf, off, u16(slen))
+    unsafe {
+        if slen > 0 {
+            mem.memcpy(((buf as usize) + usize(cur)) as *raw u8, ptr, slen)
+        }
+    }
+    << cur + slen
+}
+
+fn v9p_alloc_tag_locked() u16 {
+    unsafe {
+        $t := g_v9p_state.next_tag
+        if t == u16(0) || t >= u16(0xFF00) {
+            t = u16(100)
+        }
+        g_v9p_state.next_tag = u16(int(t) + 1)
+        << t
+    }
+}
+
+/// Submit a 9P2000.L request stored in `g_v9p_state.req_pa` of `req_len` bytes and wait for reply.
+fn v9p_rpc(msg_type u8, tag u16, req_len int, out_rtype *raw u8, out_rlen *raw int) bool {
+    if req_len < 7 || req_len > V9P_MSG_CAP {
+        << false
+    }
+    unsafe {
+        req_buf := g_v9p_state.req_pa as *raw u8
+        resp_buf := g_v9p_state.resp_pa as *raw u8
+        _ := v9p_put_u32(req_buf, 0, u32(req_len))
+        _ := v9p_put_u8(req_buf, 4, msg_type)
+        _ := v9p_put_u16(req_buf, 5, tag)
+        mem.memset(resp_buf, u8(0), 256)
+
+        d0 := usize(g_v9p_state.desc_pa) as *raw virtio.VirtqDesc
+        d1 := usize(g_v9p_state.desc_pa + u64(16)) as *raw virtio.VirtqDesc
+        *d0 = virtio.VirtqDesc{
+            addr: g_v9p_state.req_pa,
+            len: u32(req_len),
+            flags: u16(virtio.VIRTQ_DESC_F_NEXT),
+            next: u16(1)
+        }
+        *d1 = virtio.VirtqDesc{
+            addr: g_v9p_state.resp_pa,
+            len: u32(V9P_MSG_CAP),
+            flags: u16(virtio.VIRTQ_DESC_F_WRITE),
+            next: u16(0)
+        }
+
+        slot := u64(g_v9p_state.avail_idx) & u64(g_v9p_state.q_size - u32(1))
+        volatile_write(usize(g_v9p_state.avail_pa + u64(4) + slot * u64(2)) as *raw u16, u16(0))
+        arch.wmb()
+        next_avail := u16((u32(g_v9p_state.avail_idx) + u32(1)) & u32(0xFFFF))
+        g_v9p_state.avail_idx = next_avail
+        volatile_write(usize(g_v9p_state.avail_pa + u64(2)) as *raw u16, next_avail)
+        arch.mb()
+
+        volatile_write(usize(g_v9p_state.notify_addr) as *raw u16, u16(0))
+
+        used_idx_p := usize(g_v9p_state.used_pa + u64(2)) as *raw u16
+        $spins := 0
+        $cur_used := g_v9p_state.last_used
+        while spins < 5000000 {
+            arch.rmb()
+            cur_used = volatile_read(used_idx_p)
+            if cur_used != g_v9p_state.last_used {
+                <-
+            }
+            arch.pause()
+            spins += 1
+        }
+        if cur_used == g_v9p_state.last_used {
+            << false
+        }
+        g_v9p_state.last_used = cur_used
+        arch.rmb()
+
+        rsize := int(v9p_get_u32(resp_buf, 0))
+        rtype := v9p_get_u8(resp_buf, 4)
+        rtag := v9p_get_u16(resp_buf, 5)
+        if rsize < 7 || rsize > V9P_MSG_CAP || rtag != tag {
+            << false
+        }
+        *out_rtype = rtype
+        *out_rlen = rsize
+        << rtype != u8(P9_RLERROR)
+    }
+}
+
+fn v9p_clunk(fid u32, tag u16) bool {
+    $rtype := u8(0)
+    $rlen := 0
+    unsafe {
+        req := g_v9p_state.req_pa as *raw u8
+        off := v9p_put_u32(req, 7, fid)
+        if !v9p_rpc(u8(P9_TCLUNK), tag, off, ($&rtype) as *raw u8, ($&rlen) as *raw int) {
+            << false
+        }
+    }
+    << rtype == u8(P9_RCLUNK)
+}
+
+/// Subsystem 46 self-test: VirtIO-9P Modern 1.0 + 9P2000.L host directory read/create/write/verify.
+pub fn v9p_self_test() bool {
+    if !v9p_init() {
+        serial_puts("[V9P] FAIL: virtio-9p-pci initialization failed\n")
+        << false
+    }
+
+    $rtype := u8(0)
+    $rlen := 0
+    ver_str := "9P2000.L"
+    uname_str := "root"
+    empty_str := ""
+    seed_name := "hello_host.txt"
+    expected_seed := "XUOS-9P2000L-HOST-SEED!\n"
+    out_name := "guest_out.txt"
+    out_payload := "XUOS-9P-WRITE-OK"
+
+    unsafe {
+        _g := g_v9p_state.lock.acquire()
+        g_v9p_state.session_ready = u64(0)
+        req := g_v9p_state.req_pa as *raw u8
+        resp := g_v9p_state.resp_pa as *raw u8
+
+        // 1. Tversion (tag = P9_NOTAG, msize = 4096, "9P2000.L")
+        $off := v9p_put_u32(req, 7, u32(V9P_MSG_CAP))
+        off = v9p_put_str(req, off, &ver_str)
+        if !v9p_rpc(u8(P9_TVERSION), u16(P9_NOTAG), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RVERSION) {
+            serial_puts("[V9P] FAIL: Tversion negotiation failed\n")
+            << false
+        }
+
+        // 2. Tattach (fid = 0, afid = NOFID, uname = "root", aname = "", n_uname = 0)
+        off = v9p_put_u32(req, 7, u32(0))
+        off = v9p_put_u32(req, off, u32(P9_NOFID))
+        off = v9p_put_str(req, off, &uname_str)
+        off = v9p_put_str(req, off, &empty_str)
+        off = v9p_put_u32(req, off, u32(0))
+        if !v9p_rpc(u8(P9_TATTACH), u16(1), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RATTACH) || rlen < 20 {
+            serial_puts("[V9P] FAIL: Tattach root fid failed\n")
+            << false
+        }
+        root_qid_type := v9p_get_u8(resp, 7)
+
+        // 3. Twalk (fid = 0 -> newfid = 1, wname = ["hello_host.txt"])
+        off = v9p_put_u32(req, 7, u32(0))
+        off = v9p_put_u32(req, off, u32(1))
+        off = v9p_put_u16(req, off, u16(1))
+        off = v9p_put_str(req, off, &seed_name)
+        if !v9p_rpc(u8(P9_TWALK), u16(2), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RWALK) {
+            _ := v9p_clunk(u32(0), u16(90))
+            serial_puts("[V9P] FAIL: Twalk hello_host.txt failed\n")
+            << false
+        }
+
+        // 4. Tlopen (fid = 1, flags = L_O_RDONLY = 0)
+        off = v9p_put_u32(req, 7, u32(1))
+        off = v9p_put_u32(req, off, u32(0))
+        if !v9p_rpc(u8(P9_TLOPEN), u16(3), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RLOPEN) {
+            _ := v9p_clunk(u32(1), u16(91))
+            _ := v9p_clunk(u32(0), u16(92))
+            serial_puts("[V9P] FAIL: Tlopen hello_host.txt failed\n")
+            << false
+        }
+
+        // 5. Tread (fid = 1, offset = 0, count = 256)
+        off = v9p_put_u32(req, 7, u32(1))
+        off = v9p_put_u64(req, off, u64(0))
+        off = v9p_put_u32(req, off, u32(256))
+        if !v9p_rpc(u8(P9_TREAD), u16(4), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RREAD) || rlen < 11 {
+            _ := v9p_clunk(u32(1), u16(91))
+            _ := v9p_clunk(u32(0), u16(92))
+            serial_puts("[V9P] FAIL: Tread hello_host.txt failed\n")
+            << false
+        }
+        read_cnt := int(v9p_get_u32(resp, 7))
+        if read_cnt != expected_seed.len {
+            _ := v9p_clunk(u32(1), u16(91))
+            _ := v9p_clunk(u32(0), u16(92))
+            serial_puts("[V9P] FAIL: unexpected seed length\n")
+            << false
+        }
+        for si in 0:expected_seed.len {
+            if int(v9p_get_u8(resp, 11 + si)) != (expected_seed[si] & 255) {
+                _ := v9p_clunk(u32(1), u16(91))
+                _ := v9p_clunk(u32(0), u16(92))
+                serial_puts("[V9P] FAIL: seed payload mismatch\n")
+                << false
+            }
+        }
+        _ := v9p_clunk(u32(1), u16(5))
+
+        // 6. Best-effort Tunlinkat (dirfd = 0, "guest_out.txt", flags = 0) so repeated runs are idempotent
+        off = v9p_put_u32(req, 7, u32(0))
+        off = v9p_put_str(req, off, &out_name)
+        off = v9p_put_u32(req, off, u32(0))
+        _ := v9p_rpc(u8(P9_TUNLINKAT), u16(6), off, ($&rtype) as *raw u8, ($&rlen) as *raw int)
+
+        // 7. Clone root fid (0 -> 2) via 0-element Twalk, then Tlcreate + Twrite "guest_out.txt"
+        off = v9p_put_u32(req, 7, u32(0))
+        off = v9p_put_u32(req, off, u32(2))
+        off = v9p_put_u16(req, off, u16(0))
+        if !v9p_rpc(u8(P9_TWALK), u16(7), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RWALK) {
+            _ := v9p_clunk(u32(0), u16(92))
+            serial_puts("[V9P] FAIL: Twalk clone root failed\n")
+            << false
+        }
+
+        // Tlcreate(dfid=2, name="guest_out.txt", flags=L_O_RDWR|L_O_TRUNC=0x202, mode=0644=0x1A4, gid=0)
+        off = v9p_put_u32(req, 7, u32(2))
+        off = v9p_put_str(req, off, &out_name)
+        off = v9p_put_u32(req, off, u32(0x202))
+        off = v9p_put_u32(req, off, u32(0x1A4))
+        off = v9p_put_u32(req, off, u32(0))
+        if !v9p_rpc(u8(P9_TLCREATE), u16(8), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RLCREATE) {
+            _ := v9p_clunk(u32(2), u16(93))
+            _ := v9p_clunk(u32(0), u16(94))
+            serial_puts("[V9P] FAIL: Tlcreate guest_out.txt failed\n")
+            << false
+        }
+
+        // Twrite(fid=2, offset=0, count=16, data="XUOS-9P-WRITE-OK")
+        off = v9p_put_u32(req, 7, u32(2))
+        off = v9p_put_u64(req, off, u64(0))
+        off = v9p_put_u32(req, off, u32(out_payload.len))
+        for wi in 0:out_payload.len {
+            _ := v9p_put_u8(req, off + wi, u8(out_payload[wi] & 255))
+        }
+        off += out_payload.len
+        if !v9p_rpc(u8(P9_TWRITE), u16(9), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RWRITE) {
+            _ := v9p_clunk(u32(2), u16(93))
+            _ := v9p_clunk(u32(0), u16(94))
+            serial_puts("[V9P] FAIL: Twrite guest_out.txt failed\n")
+            << false
+        }
+        wrote_cnt := int(v9p_get_u32(resp, 7))
+        _ := v9p_clunk(u32(2), u16(10))
+
+        // 8. Re-walk & read back guest_out.txt (fid 0 -> 3) to confirm round-trip persistence
+        off = v9p_put_u32(req, 7, u32(0))
+        off = v9p_put_u32(req, off, u32(3))
+        off = v9p_put_u16(req, off, u16(1))
+        off = v9p_put_str(req, off, &out_name)
+        if !v9p_rpc(u8(P9_TWALK), u16(11), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RWALK) {
+            _ := v9p_clunk(u32(0), u16(94))
+            serial_puts("[V9P] FAIL: Twalk guest_out.txt failed\n")
+            << false
+        }
+        off = v9p_put_u32(req, 7, u32(3))
+        off = v9p_put_u32(req, off, u32(0))
+        if !v9p_rpc(u8(P9_TLOPEN), u16(12), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RLOPEN) {
+            _ := v9p_clunk(u32(3), u16(95))
+            _ := v9p_clunk(u32(0), u16(94))
+            serial_puts("[V9P] FAIL: Tlopen guest_out.txt failed\n")
+            << false
+        }
+        off = v9p_put_u32(req, 7, u32(3))
+        off = v9p_put_u64(req, off, u64(0))
+        off = v9p_put_u32(req, off, u32(64))
+        if !v9p_rpc(u8(P9_TREAD), u16(13), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RREAD) {
+            _ := v9p_clunk(u32(3), u16(95))
+            _ := v9p_clunk(u32(0), u16(94))
+            serial_puts("[V9P] FAIL: Tread guest_out.txt failed\n")
+            << false
+        }
+        rb_cnt := int(v9p_get_u32(resp, 7))
+        $payload_ok := true
+        if wrote_cnt != out_payload.len || rb_cnt != out_payload.len || root_qid_type == u8(0) {
+            payload_ok = false
+        } else {
+            for ri in 0:out_payload.len {
+                if int(v9p_get_u8(resp, 11 + ri)) != (out_payload[ri] & 255) {
+                    payload_ok = false
+                }
+            }
+        }
+        _ := v9p_clunk(u32(3), u16(14))
+        _ := v9p_clunk(u32(0), u16(15))
+
+        if !payload_ok {
+            serial_puts("[V9P] FAIL: readback payload mismatch\n")
+            << false
+        }
+
+        serial_puts("[V9P] tag=")
+        serial_put_buf(($&g_v9p_state.tag[0]) as *raw u8, int(g_v9p_state.tag_len))
+        serial_puts(" proto=9P2000.L read=")
+        serial_put_dec(read_cnt)
+        serial_puts("B write=")
+        serial_put_dec(wrote_cnt)
+        serial_puts("B qid=OK\n")
+    }
+    << true
+}
+
+pub fn v9p_is_ready() bool {
+    << v9p_init()
+}
+
+fn v9p_ensure_session_locked() bool {
+    unsafe {
+        if g_v9p_state.ready == u64(0) {
+            << false
+        }
+        if g_v9p_state.session_ready != u64(0) {
+            << true
+        }
+        $rtype := u8(0)
+        $rlen := 0
+        ver_str := "9P2000.L"
+        uname_str := "root"
+        empty_str := ""
+        req := g_v9p_state.req_pa as *raw u8
+        $off := v9p_put_u32(req, 7, u32(V9P_MSG_CAP))
+        off = v9p_put_str(req, off, &ver_str)
+        if !v9p_rpc(u8(P9_TVERSION), u16(P9_NOTAG), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RVERSION) {
+            << false
+        }
+        off = v9p_put_u32(req, 7, u32(V9P_ROOT_FID))
+        off = v9p_put_u32(req, off, u32(P9_NOFID))
+        off = v9p_put_str(req, off, &uname_str)
+        off = v9p_put_str(req, off, &empty_str)
+        off = v9p_put_u32(req, off, u32(0))
+        tag := v9p_alloc_tag_locked()
+        if !v9p_rpc(u8(P9_TATTACH), tag, off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RATTACH) {
+            << false
+        }
+        g_v9p_state.session_ready = u64(1)
+        << true
+    }
+}
+
+fn v9p_walk_rel_locked(newfid u32, rel *raw u8, rel_len int) bool {
+    if rel_len < 0 || rel_len > 512 {
+        << false
+    }
+    unsafe {
+        req := g_v9p_state.req_pa as *raw u8
+        resp := g_v9p_state.resp_pa as *raw u8
+        $off := v9p_put_u32(req, 7, u32(V9P_ROOT_FID))
+        off = v9p_put_u32(req, off, newfid)
+        cnt_pos := off
+        off = v9p_put_u16(req, off, u16(0))
+        $comp_cnt := 0
+        $pos := 0
+        while pos < rel_len && comp_cnt < 16 {
+            while pos < rel_len && *(((rel as usize) + usize(pos)) as *raw u8) == u8(47) {
+                pos += 1
+            }
+            if pos >= rel_len {
+                <-
+            }
+            start := pos
+            while pos < rel_len && *(((rel as usize) + usize(pos)) as *raw u8) != u8(47) {
+                pos += 1
+            }
+            clen := pos - start
+            if clen == 1 && *(((rel as usize) + usize(start)) as *raw u8) == u8(46) {
+                ->
+            }
+            if clen > 0 && off + 2 + clen < 2048 {
+                off = v9p_put_raw_str(req, off, ((rel as usize) + usize(start)) as *raw u8, clen)
+                comp_cnt += 1
+            }
+        }
+        _ := v9p_put_u16(req, cnt_pos, u16(comp_cnt))
+        $rtype := u8(0)
+        $rlen := 0
+        tag := v9p_alloc_tag_locked()
+        if !v9p_rpc(u8(P9_TWALK), tag, off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RWALK) || rlen < 9 {
+            << false
+        }
+        nwqid := int(v9p_get_u16(resp, 7))
+        if nwqid != comp_cnt {
+            << false
+        }
+        << true
+    }
+}
+
+fn v9p_split_parent_leaf(rel *raw u8, rel_len int, out_dir_len *raw int, out_leaf_off *raw int, out_leaf_len *raw int) bool {
+    if (rel as usize) == usize(0) || rel_len <= 0 {
+        << false
+    }
+    unsafe {
+        $end := rel_len
+        while end > 0 && *(((rel as usize) + usize(end - 1)) as *raw u8) == u8(47) {
+            end -= 1
+        }
+        if end <= 0 {
+            << false
+        }
+        $slash := -1
+        $i := 0
+        while i < end {
+            if *(((rel as usize) + usize(i)) as *raw u8) == u8(47) {
+                slash = i
+            }
+            i += 1
+        }
+        if slash < 0 {
+            *out_dir_len = 0
+            *out_leaf_off = 0
+            *out_leaf_len = end
+            << true
+        }
+        leaf_off := slash + 1
+        leaf_len := end - leaf_off
+        if leaf_len <= 0 || leaf_len > 128 {
+            << false
+        }
+        *out_dir_len = slash
+        *out_leaf_off = leaf_off
+        *out_leaf_len = leaf_len
+        << true
+    }
+}
+
+pub fn v9p_stat_path(rel *raw u8, rel_len int, out_size *raw u64, out_mode *raw u32, out_ino *raw u64) bool {
+    if !v9p_init() {
+        << false
+    }
+    unsafe {
+        _g := g_v9p_state.lock.acquire()
+        if !v9p_ensure_session_locked() {
+            << false
+        }
+        if !v9p_walk_rel_locked(u32(V9P_WORK_FID), rel, rel_len) {
+            << false
+        }
+        req := g_v9p_state.req_pa as *raw u8
+        resp := g_v9p_state.resp_pa as *raw u8
+        $off := v9p_put_u32(req, 7, u32(V9P_WORK_FID))
+        off = v9p_put_u64(req, off, P9_GETATTR_BASIC)
+        $rtype := u8(0)
+        $rlen := 0
+        tag := v9p_alloc_tag_locked()
+        ok := v9p_rpc(u8(P9_TGETATTR), tag, off, ($&rtype) as *raw u8, ($&rlen) as *raw int) && rtype == u8(P9_RGETATTR) && rlen >= 64
+        $fsize := u64(0)
+        $fmode := u32(0)
+        $fino := u64(0)
+        if ok {
+            fino = v9p_get_u64(resp, 20)
+            fmode = v9p_get_u32(resp, 28)
+            fsize = v9p_get_u64(resp, 56)
+        }
+        _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+        if !ok {
+            << false
+        }
+        if (out_size as usize) != usize(0) { *out_size = fsize }
+        if (out_mode as usize) != usize(0) { *out_mode = fmode }
+        if (out_ino as usize) != usize(0) { *out_ino = fino }
+        << true
+    }
+}
+
+pub fn v9p_read_at(rel *raw u8, rel_len int, file_off u64, dst *raw u8, max_len int) int {
+    if max_len < 0 || (max_len > 0 && (dst as usize) == usize(0)) {
+        << -1
+    }
+    if !v9p_init() {
+        << -1
+    }
+    unsafe {
+        _g := g_v9p_state.lock.acquire()
+        if !v9p_ensure_session_locked() {
+            << -1
+        }
+        if !v9p_walk_rel_locked(u32(V9P_WORK_FID), rel, rel_len) {
+            << -1
+        }
+        req := g_v9p_state.req_pa as *raw u8
+        resp := g_v9p_state.resp_pa as *raw u8
+        $off := v9p_put_u32(req, 7, u32(V9P_WORK_FID))
+        off = v9p_put_u32(req, off, u32(0))
+        $rtype := u8(0)
+        $rlen := 0
+        if !v9p_rpc(u8(P9_TLOPEN), v9p_alloc_tag_locked(), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RLOPEN) {
+            _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+            << -1
+        }
+        $done := 0
+        $iters := 0
+        max_iters := (max_len / V9P_IO_CHUNK) + 4
+        while done < max_len && iters < max_iters {
+            $chunk := max_len - done
+            if chunk > V9P_IO_CHUNK {
+                chunk = V9P_IO_CHUNK
+            }
+            off = v9p_put_u32(req, 7, u32(V9P_WORK_FID))
+            off = v9p_put_u64(req, off, file_off + u64(done))
+            off = v9p_put_u32(req, off, u32(chunk))
+            if !v9p_rpc(u8(P9_TREAD), v9p_alloc_tag_locked(), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RREAD) || rlen < 11 {
+                _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+                << -1
+            }
+            cnt := int(v9p_get_u32(resp, 7))
+            if cnt <= 0 || cnt > chunk || 11 + cnt > rlen {
+                <-
+            }
+            mem.memcpy(((dst as usize) + usize(done)) as *raw u8, ((resp as usize) + usize(11)) as *raw u8, cnt)
+            done += cnt
+            if cnt < chunk {
+                <-
+            }
+            iters += 1
+        }
+        _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+        << done
+    }
+}
+
+pub fn v9p_write_at(rel *raw u8, rel_len int, file_off u64, src *raw u8, len int, create bool, trunc bool) int {
+    if len < 0 || (len > 0 && (src as usize) == usize(0)) {
+        << -1
+    }
+    if !v9p_init() {
+        << -1
+    }
+    unsafe {
+        _g := g_v9p_state.lock.acquire()
+        if !v9p_ensure_session_locked() {
+            << -1
+        }
+        req := g_v9p_state.req_pa as *raw u8
+        resp := g_v9p_state.resp_pa as *raw u8
+        $rtype := u8(0)
+        $rlen := 0
+        if v9p_walk_rel_locked(u32(V9P_WORK_FID), rel, rel_len) {
+            $lflags := u32(2)
+            if trunc { lflags = lflags | u32(0x200) }
+            $off := v9p_put_u32(req, 7, u32(V9P_WORK_FID))
+            off = v9p_put_u32(req, off, lflags)
+            if !v9p_rpc(u8(P9_TLOPEN), v9p_alloc_tag_locked(), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RLOPEN) {
+                _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+                << -1
+            }
+        } else {
+            if !create {
+                << -1
+            }
+            $dir_len := 0
+            $leaf_off := 0
+            $leaf_len := 0
+            if !v9p_split_parent_leaf(rel, rel_len, ($&dir_len) as *raw int, ($&leaf_off) as *raw int, ($&leaf_len) as *raw int) {
+                << -1
+            }
+            if !v9p_walk_rel_locked(u32(V9P_WORK_FID), rel, dir_len) {
+                << -1
+            }
+            $off := v9p_put_u32(req, 7, u32(V9P_WORK_FID))
+            off = v9p_put_raw_str(req, off, ((rel as usize) + usize(leaf_off)) as *raw u8, leaf_len)
+            off = v9p_put_u32(req, off, u32(0x202))
+            off = v9p_put_u32(req, off, u32(0x1ED))
+            off = v9p_put_u32(req, off, u32(0))
+            if !v9p_rpc(u8(P9_TLCREATE), v9p_alloc_tag_locked(), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RLCREATE) {
+                _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+                << -1
+            }
+        }
+        $done := 0
+        $iters := 0
+        max_iters := (len / V9P_IO_CHUNK) + 4
+        while done < len && iters < max_iters {
+            $chunk := len - done
+            if chunk > V9P_IO_CHUNK {
+                chunk = V9P_IO_CHUNK
+            }
+            $off := v9p_put_u32(req, 7, u32(V9P_WORK_FID))
+            off = v9p_put_u64(req, off, file_off + u64(done))
+            off = v9p_put_u32(req, off, u32(chunk))
+            mem.memcpy(((req as usize) + usize(off)) as *raw u8, ((src as usize) + usize(done)) as *raw u8, chunk)
+            off += chunk
+            if !v9p_rpc(u8(P9_TWRITE), v9p_alloc_tag_locked(), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RWRITE) || rlen < 11 {
+                _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+                << -1
+            }
+            wrote := int(v9p_get_u32(resp, 7))
+            if wrote <= 0 {
+                <-
+            }
+            done += wrote
+            iters += 1
+        }
+        _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+        << done
+    }
+}
+
+pub fn v9p_truncate_path(rel *raw u8, rel_len int, new_size u64) bool {
+    if !v9p_init() {
+        << false
+    }
+    unsafe {
+        _g := g_v9p_state.lock.acquire()
+        if !v9p_ensure_session_locked() {
+            << false
+        }
+        if !v9p_walk_rel_locked(u32(V9P_WORK_FID), rel, rel_len) {
+            << false
+        }
+        req := g_v9p_state.req_pa as *raw u8
+        $off := v9p_put_u32(req, 7, u32(V9P_WORK_FID))
+        off = v9p_put_u32(req, off, u32(0x08))
+        off = v9p_put_u32(req, off, u32(0))
+        off = v9p_put_u32(req, off, u32(0))
+        off = v9p_put_u32(req, off, u32(0))
+        off = v9p_put_u64(req, off, new_size)
+        off = v9p_put_u64(req, off, u64(0))
+        off = v9p_put_u64(req, off, u64(0))
+        off = v9p_put_u64(req, off, u64(0))
+        off = v9p_put_u64(req, off, u64(0))
+        $rtype := u8(0)
+        $rlen := 0
+        ok := v9p_rpc(u8(P9_TSETATTR), v9p_alloc_tag_locked(), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) && rtype == u8(P9_RSETATTR)
+        _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+        << ok
+    }
+}
+
+pub fn v9p_mkdir_path(rel *raw u8, rel_len int, mode u32) bool {
+    if !v9p_init() {
+        << false
+    }
+    unsafe {
+        _g := g_v9p_state.lock.acquire()
+        if !v9p_ensure_session_locked() {
+            << false
+        }
+        $dir_len := 0
+        $leaf_off := 0
+        $leaf_len := 0
+        if !v9p_split_parent_leaf(rel, rel_len, ($&dir_len) as *raw int, ($&leaf_off) as *raw int, ($&leaf_len) as *raw int) {
+            << false
+        }
+        if !v9p_walk_rel_locked(u32(V9P_WORK_FID), rel, dir_len) {
+            << false
+        }
+        req := g_v9p_state.req_pa as *raw u8
+        $off := v9p_put_u32(req, 7, u32(V9P_WORK_FID))
+        off = v9p_put_raw_str(req, off, ((rel as usize) + usize(leaf_off)) as *raw u8, leaf_len)
+        off = v9p_put_u32(req, off, (mode & u32(0xFFF)) | u32(0x1ED))
+        off = v9p_put_u32(req, off, u32(0))
+        $rtype := u8(0)
+        $rlen := 0
+        ok := v9p_rpc(u8(P9_TMKDIR), v9p_alloc_tag_locked(), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) && rtype == u8(P9_RMKDIR)
+        _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+        << ok
+    }
+}
+
+pub fn v9p_unlink_path(rel *raw u8, rel_len int, flags u32) bool {
+    if !v9p_init() {
+        << false
+    }
+    unsafe {
+        _g := g_v9p_state.lock.acquire()
+        if !v9p_ensure_session_locked() {
+            << false
+        }
+        $dir_len := 0
+        $leaf_off := 0
+        $leaf_len := 0
+        if !v9p_split_parent_leaf(rel, rel_len, ($&dir_len) as *raw int, ($&leaf_off) as *raw int, ($&leaf_len) as *raw int) {
+            << false
+        }
+        if !v9p_walk_rel_locked(u32(V9P_WORK_FID), rel, dir_len) {
+            << false
+        }
+        req := g_v9p_state.req_pa as *raw u8
+        $off := v9p_put_u32(req, 7, u32(V9P_WORK_FID))
+        off = v9p_put_raw_str(req, off, ((rel as usize) + usize(leaf_off)) as *raw u8, leaf_len)
+        off = v9p_put_u32(req, off, flags)
+        $rtype := u8(0)
+        $rlen := 0
+        ok := v9p_rpc(u8(P9_TUNLINKAT), v9p_alloc_tag_locked(), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) && rtype == u8(P9_RUNLINKAT)
+        _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+        << ok
+    }
+}
+
+pub fn v9p_rename_path(old_rel *raw u8, old_len int, new_rel *raw u8, new_len int) bool {
+    if !v9p_init() {
+        << false
+    }
+    unsafe {
+        _g := g_v9p_state.lock.acquire()
+        if !v9p_ensure_session_locked() {
+            << false
+        }
+        $od_len := 0
+        $ol_off := 0
+        $ol_len := 0
+        $nd_len := 0
+        $nl_off := 0
+        $nl_len := 0
+        if !v9p_split_parent_leaf(old_rel, old_len, ($&od_len) as *raw int, ($&ol_off) as *raw int, ($&ol_len) as *raw int) {
+            << false
+        }
+        if !v9p_split_parent_leaf(new_rel, new_len, ($&nd_len) as *raw int, ($&nl_off) as *raw int, ($&nl_len) as *raw int) {
+            << false
+        }
+        if !v9p_walk_rel_locked(u32(V9P_WORK_FID), old_rel, od_len) {
+            << false
+        }
+        if !v9p_walk_rel_locked(u32(V9P_WORK2_FID), new_rel, nd_len) {
+            _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+            << false
+        }
+        req := g_v9p_state.req_pa as *raw u8
+        $off := v9p_put_u32(req, 7, u32(V9P_WORK_FID))
+        off = v9p_put_raw_str(req, off, ((old_rel as usize) + usize(ol_off)) as *raw u8, ol_len)
+        off = v9p_put_u32(req, off, u32(V9P_WORK2_FID))
+        off = v9p_put_raw_str(req, off, ((new_rel as usize) + usize(nl_off)) as *raw u8, nl_len)
+        $rtype := u8(0)
+        $rlen := 0
+        ok := v9p_rpc(u8(P9_TRENAMEAT), v9p_alloc_tag_locked(), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) && rtype == u8(P9_RRENAMEAT)
+        _ := v9p_clunk(u32(V9P_WORK2_FID), v9p_alloc_tag_locked())
+        _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+        << ok
+    }
+}
+
+pub fn v9p_append_dirent64(dst *raw u8, cap int, cur_pos int, ino u64, dtype u8, name_ptr *raw u8, name_len int) int {
+    if name_len <= 0 || name_len > 200 {
+        << cur_pos
+    }
+    reclen := ((19 + name_len + 1 + 7) / 8) * 8
+    if cur_pos + reclen > cap {
+        << cur_pos
+    }
+    unsafe {
+        ent := ((dst as usize) + usize(cur_pos)) as *raw u8
+        mem.memset(ent, u8(0), reclen)
+        $fino := ino
+        if fino == u64(0) { fino = u64(cur_pos + 1) }
+        _ := v9p_put_u64(ent, 0, fino)
+        _ := v9p_put_u64(ent, 8, u64(cur_pos + reclen))
+        _ := v9p_put_u16(ent, 16, u16(reclen))
+        _ := v9p_put_u8(ent, 18, dtype)
+        mem.memcpy(((ent as usize) + usize(19)) as *raw u8, name_ptr, name_len)
+    }
+    << cur_pos + reclen
+}
+
+pub fn v9p_readdir_dirents(rel *raw u8, rel_len int, dst *raw u8, cap int) int {
+    if (dst as usize) == usize(0) || cap < 32 || !v9p_init() {
+        << -1
+    }
+    unsafe {
+        _g := g_v9p_state.lock.acquire()
+        if !v9p_ensure_session_locked() {
+            << -1
+        }
+        if !v9p_walk_rel_locked(u32(V9P_WORK_FID), rel, rel_len) {
+            << -1
+        }
+        req := g_v9p_state.req_pa as *raw u8
+        resp := g_v9p_state.resp_pa as *raw u8
+        $off := v9p_put_u32(req, 7, u32(V9P_WORK_FID))
+        off = v9p_put_u32(req, off, u32(0x10000))
+        $rtype := u8(0)
+        $rlen := 0
+        if !v9p_rpc(u8(P9_TLOPEN), v9p_alloc_tag_locked(), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RLOPEN) {
+            _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+            << -1
+        }
+        $cookie := u64(0)
+        $out_pos := 0
+        $batches := 0
+        while batches < 128 {
+            off = v9p_put_u32(req, 7, u32(V9P_WORK_FID))
+            off = v9p_put_u64(req, off, cookie)
+            off = v9p_put_u32(req, off, u32(8192))
+            if !v9p_rpc(u8(P9_TREADDIR), v9p_alloc_tag_locked(), off, ($&rtype) as *raw u8, ($&rlen) as *raw int) || rtype != u8(P9_RREADDIR) || rlen < 11 {
+                <-
+            }
+            cnt := int(v9p_get_u32(resp, 7))
+            if cnt <= 0 || 11 + cnt > rlen {
+                <-
+            }
+            $p := 0
+            $ents := 0
+            while p + 24 <= cnt && ents < 512 {
+                ebase := 11 + p
+                ino := v9p_get_u64(resp, ebase + 5)
+                next_cookie := v9p_get_u64(resp, ebase + 13)
+                dtype := v9p_get_u8(resp, ebase + 21)
+                nlen := int(v9p_get_u16(resp, ebase + 22))
+                if p + 24 + nlen > cnt {
+                    <-
+                }
+                cookie = next_cookie
+                nptr := ((resp as usize) + usize(ebase + 24)) as *raw u8
+                $is_dot := false
+                if nlen == 1 && *nptr == u8(46) { is_dot = true }
+                if nlen == 2 && *nptr == u8(46) && *(((nptr as usize) + usize(1)) as *raw u8) == u8(46) { is_dot = true }
+                if !is_dot && nlen > 0 {
+                    out_pos = v9p_append_dirent64(dst, cap, out_pos, ino, dtype, nptr, nlen)
+                }
+                p += 24 + nlen
+                ents += 1
+            }
+            batches += 1
+        }
+        _ := v9p_clunk(u32(V9P_WORK_FID), v9p_alloc_tag_locked())
+        << out_pos
+    }
+}

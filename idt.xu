@@ -7,6 +7,7 @@ $freestanding
 #core/task
 
 const NUM_ISR_STUBS = 48
+pub const PIT_HZ = 1000
 
 extern "C" {
     let os_boot_info BootInfo
@@ -76,7 +77,8 @@ pub fn trap_handler(tf *raw task.TrapFrame) u64 {
             cr2 := arch.read_cr2()
             is_user := ((*tf).cs & u64(3)) == u64(3)
             if vec == u64(14) && !is_user {
-                if vmm_handle_demand_pf(cr2, (*tf).error_code) || vmm_handle_cow_pf(cr2, (*tf).error_code) || user_handle_cow_pf(cr2, (*tf).error_code) {
+                allow_user_pf := !vmm_smap_enabled() || ((*tf).rflags & u64(0x40000)) != u64(0)
+                if vmm_handle_demand_pf(cr2, (*tf).error_code) || (allow_user_pf && user_handle_demand_pf(cr2, (*tf).error_code)) || vmm_handle_cow_pf(cr2, (*tf).error_code) || user_handle_cow_pf(cr2, (*tf).error_code) {
                     << tf as u64
                 }
             }
@@ -150,6 +152,7 @@ pub fn trap_handler(tf *raw task.TrapFrame) u64 {
         if vec == u64(44) {
             (*ts).total_irqs += u64(1)
             input_on_mouse_irq()
+            fb_irq_sync_cursor(mouse_irq_x(), mouse_irq_y())
             arch.pic_eoi(u8(12))
             << tf as u64
         }
@@ -198,8 +201,8 @@ pub fn idt_init() {
         // Remap 8259A PIC to vectors 32..47 (leaves all IRQs masked until idt_enable_irqs())
         arch.pic_remap(u8(32), u8(40))
 
-        // Configure 8254 PIT Channel 0 at 100 Hz (10 ms tick)
-        arch.pit_init(u32(100))
+        // Configure 8254 PIT Channel 0 at 1000 Hz (1 ms tick)
+        arch.pit_init(u32(PIT_HZ))
     }
 }
 

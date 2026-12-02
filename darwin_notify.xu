@@ -1,0 +1,269 @@
+@main
+$freestanding
+
+#core/arch
+#core/fmt
+#core/mem
+
+pub const CP_OFF_NOTIFY_MASTER_GEN = 0x200
+pub const CP_OFF_NOTIFY_SLOTS = 0x208
+pub const CP_OFF_NOTIFY_STATES = 0x288
+
+const NOTIFY_MAX_TOPICS = 32
+
+@repr("C")
+struct NotifyTopic {
+    used u8
+    name_len u8
+    kq_bound u8
+    kq_slot u8
+    kq_ident u32
+    posts u32
+    state64 u64
+    name [40]u8
+}
+
+static $g_notify_ready int
+static $g_notify_topics [NOTIFY_MAX_TOPICS]NotifyTopic
+static $g_notify_total_posts u64
+
+fn notify_name_eq(slot int, name *raw u8, nlen int) bool {
+    unsafe {
+        if int(g_notify_topics[slot].name_len) != nlen {
+            << false
+        }
+        $i := 0
+        while i < nlen {
+            if g_notify_topics[slot].name[i] != *(((name as usize) + usize(i)) as *raw u8) {
+                << false
+            }
+            i += 1
+        }
+    }
+    << true
+}
+
+pub fn notify_register_topic(name *raw u8, nlen int) int {
+    if nlen <= 0 || nlen > 39 {
+        << -1
+    }
+    commpage_init()
+    unsafe {
+        $i := 0
+        while i < NOTIFY_MAX_TOPICS {
+            if g_notify_topics[i].used != u8(0) && notify_name_eq(i, name, nlen) {
+                << i
+            }
+            i += 1
+        }
+        i = 0
+        while i < NOTIFY_MAX_TOPICS {
+            if g_notify_topics[i].used == u8(0) {
+                mem.memset(($&g_notify_topics[i]) as *raw u8, u8(0), sizeof(NotifyTopic))
+                g_notify_topics[i].used = u8(1)
+                g_notify_topics[i].name_len = u8(nlen)
+                for k in 0:nlen {
+                    g_notify_topics[i].name[k] = *(((name as usize) + usize(k)) as *raw u8)
+                }
+                base := commpage_phys_addr()
+                volatile_write((base + u64(CP_OFF_NOTIFY_SLOTS + i * 4)) as *raw u32, u32(1))
+                volatile_write((base + u64(CP_OFF_NOTIFY_STATES + i * 8)) as *raw u64, u64(0))
+                << i
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+fn notify_register_str(s string) int {
+    $b := [40]u8{}
+    $n := s.len
+    if n > 39 { n = 39 }
+    for i in 0:n { b[i] = u8(s[i] & 255) }
+    unsafe {
+        << notify_register_topic(($&b[0]) as *raw u8, n)
+    }
+}
+
+pub fn notify_init() {
+    unsafe {
+        if g_notify_ready != 0 {
+            <<
+        }
+        g_notify_ready = 1
+        commpage_init()
+        base := commpage_phys_addr()
+        volatile_write((base + u64(CP_OFF_NOTIFY_MASTER_GEN)) as *raw u32, u32(1))
+        _ := notify_register_str("com.apple.ui.appearance")
+        _ := notify_register_str("com.apple.system.timezone")
+        _ := notify_register_str("com.apple.system.lowpowermode")
+        _ := notify_register_str("com.apple.xnu.memory_pressure")
+    }
+}
+
+pub fn notify_set_state(token int, val u64) bool {
+    notify_init()
+    if token < 0 || token >= NOTIFY_MAX_TOPICS {
+        << false
+    }
+    unsafe {
+        if g_notify_topics[token].used == u8(0) {
+            << false
+        }
+        g_notify_topics[token].state64 = val
+        base := commpage_phys_addr()
+        volatile_write((base + u64(CP_OFF_NOTIFY_STATES + token * 8)) as *raw u64, val)
+        arch.wmb()
+    }
+    << true
+}
+
+pub fn notify_bind_kqueue(token int, kq_slot int, ident u32) bool {
+    notify_init()
+    if token < 0 || token >= NOTIFY_MAX_TOPICS || kq_slot < 0 {
+        << false
+    }
+    unsafe {
+        if g_notify_topics[token].used == u8(0) {
+            << false
+        }
+        g_notify_topics[token].kq_bound = u8(1)
+        g_notify_topics[token].kq_slot = u8(kq_slot)
+        g_notify_topics[token].kq_ident = ident
+    }
+    << true
+}
+
+pub fn notify_post(token int) bool {
+    notify_init()
+    if token < 0 || token >= NOTIFY_MAX_TOPICS {
+        << false
+    }
+    unsafe {
+        if g_notify_topics[token].used == u8(0) {
+            << false
+        }
+        g_notify_topics[token].posts += u32(1)
+        g_notify_total_posts += u64(1)
+
+        base := commpage_phys_addr()
+        slot_ptr := (base + u64(CP_OFF_NOTIFY_SLOTS + token * 4)) as *raw u32
+        mast_ptr := (base + u64(CP_OFF_NOTIFY_MASTER_GEN)) as *raw u32
+        volatile_write(slot_ptr, volatile_read(slot_ptr) + u32(1))
+        volatile_write(mast_ptr, volatile_read(mast_ptr) + u32(1))
+        arch.wmb()
+
+        if g_notify_topics[token].kq_bound != u8(0) {
+            ff_base := u32(NOTE_FFCOPY | NOTE_TRIGGER)
+            $chg := Kevent64{
+                ident: u64(g_notify_topics[token].kq_ident),
+                filter: i16(EVFILT_USER),
+                flags: u16(0),
+                fflags: ff_base | (g_notify_topics[token].posts & u32(0xFFFF)),
+                data: i64(0),
+                udata: g_notify_topics[token].state64,
+                ext0: u64(0),
+                ext1: u64(0)
+            }
+            _ := kqueue_apply_change_kernel(int(g_notify_topics[token].kq_slot), ($&chg) as *raw Kevent64)
+        }
+    }
+    << true
+}
+
+pub fn notify_check_shm(token int, last_seen *raw u32) bool {
+    if token < 0 || token >= NOTIFY_MAX_TOPICS {
+        << false
+    }
+    unsafe {
+        base := commpage_phys_addr()
+        cur := volatile_read((base + u64(CP_OFF_NOTIFY_SLOTS + token * 4)) as *raw u32)
+        prev := *last_seen
+        *last_seen = cur
+        << cur != prev
+    }
+}
+
+pub fn notify_total_posts() u64 {
+    unsafe { << g_notify_total_posts }
+}
+
+pub fn darwin_notify_self_test() bool {
+    notify_init()
+    free_before := pmm_free_frames()
+    $ok := true
+
+    tok := notify_register_str("com.apple.ui.appearance")
+    if tok < 0 {
+        << false
+    }
+
+    kq_slot := kqueue_alloc_slot()
+    if kq_slot < 0 {
+        << false
+    }
+
+    $seen := u32(0)
+    $ev_out := Kevent64{
+        ident: u64(0), filter: i16(0), flags: u16(0), fflags: u32(0),
+        data: i64(0), udata: u64(0), ext0: u64(0), ext1: u64(0)
+    }
+
+    unsafe {
+        $reg := Kevent64{
+            ident: u64(0xA11CE),
+            filter: i16(EVFILT_USER),
+            flags: u16(EV_ADD | EV_CLEAR),
+            fflags: u32(0),
+            data: i64(0),
+            udata: u64(0),
+            ext0: u64(0),
+            ext1: u64(0)
+        }
+        if kqueue_apply_change_kernel(kq_slot, ($&reg) as *raw Kevent64) != 0 {
+            ok = false
+        }
+        _ := notify_bind_kqueue(tok, kq_slot, u32(0xA11CE))
+
+        _ := notify_check_shm(tok, ($&seen) as *raw u32)
+        if notify_check_shm(tok, ($&seen) as *raw u32) {
+            ok = false
+        }
+
+        if !notify_set_state(tok, 0xDA2C0001u64) { ok = false }
+        if !notify_post(tok) { ok = false }
+
+        if !notify_check_shm(tok, ($&seen) as *raw u32) {
+            ok = false
+        }
+        base := commpage_phys_addr()
+        st_read := volatile_read((base + u64(CP_OFF_NOTIFY_STATES + tok * 8)) as *raw u64)
+        if st_read != 0xDA2C0001u64 {
+            ok = false
+        }
+
+        nev := kqueue_poll_events_kernel(kq_slot, ($&ev_out) as *raw Kevent64, 1, false)
+        if nev != 1 || ev_out.ident != u64(0xA11CE) {
+            ok = false
+        }
+
+        g_notify_topics[tok].kq_bound = u8(0)
+        kqueue_close_slot(kq_slot)
+    }
+
+    if pmm_free_frames() != free_before {
+        ok = false
+    }
+
+    if ok {
+        oslog_record(1, "com.apple.notifyd", "CommPage 0-syscall notify_check + kqueue push verified")
+        unsafe {
+            $buf := [128]u8{}
+            $fb := fmt.fmt_buf_new(($&buf[0]) as *raw u8, usize(128))
+            fb.write_str("[NOTIFY] shm_va=0x7fffffe00200 check_0syscall=OK state64=0xda2c0001 kqueue_push=OK\n")
+            serial_put_buf(fb.buf, int(fb.len))
+        }
+    }
+    << ok
+}
