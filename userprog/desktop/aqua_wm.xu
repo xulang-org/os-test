@@ -129,6 +129,13 @@ pub struct AqDesktop {
     pub ql_scroll int
     pub ql_row int
     pub ql_col int
+    pub ql_sel_active bool
+    pub ql_sel_r0 int
+    pub ql_sel_c0 int
+    pub ql_drag_sel bool
+    pub ql_click_mode int
+    pub ql_click_mx int
+    pub ql_click_my int
     pub ed_path string
     pub ed_lines []string
     pub ed_row int
@@ -138,9 +145,23 @@ pub struct AqDesktop {
     pub ed_diag string
     pub ed_diag_ok bool
     pub ed_clip string
+    pub ed_sel_active bool
+    pub ed_sel_r0 int
+    pub ed_sel_c0 int
+    pub ed_drag_sel bool
+    pub ed_click_mode int
     pub ed_click_pending bool
     pub ed_click_mx int
     pub ed_click_my int
+    pub term_sel_active bool
+    pub term_sel_r0 int
+    pub term_sel_c0 int
+    pub term_sel_r1 int
+    pub term_sel_c1 int
+    pub term_drag_sel bool
+    pub term_click_mode int
+    pub term_click_mx int
+    pub term_click_my int
     pub wp_theme int       // 0 = XU Cyber-Oracle, 1 = Sonoma Horizon, 2 = Sequoia Sunset
     pub open_widgets bool
     pub request_swap bool
@@ -2569,6 +2590,67 @@ fn aq_hit_code_col(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas,
     << line.len
 }
 
+fn aq_is_word_byte(b int) bool {
+    << (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 64 || b == 35 || b == 46 || b == 47
+}
+
+fn aq_word_bounds_at(line &string, col int, out_c0 $&int, out_c1 $&int) {
+    if line.len == 0 {
+        *out_c0 = 0
+        *out_c1 = 0
+        <<
+    }
+    idx := aq_clamp_i(col, 0, line.len - 1)
+    ch := line[idx] & 255
+    is_w := aq_is_word_byte(ch)
+    is_sp := ch == 32 || ch == 9
+    $l := idx
+    while l > 0 {
+        pb := line[l - 1] & 255
+        if is_sp {
+            if pb != 32 && pb != 9 { <- }
+        } else if is_w {
+            if !aq_is_word_byte(pb) { <- }
+        } else {
+            if pb == 32 || pb == 9 || aq_is_word_byte(pb) { <- }
+        }
+        l -= 1
+    }
+    $r := idx + 1
+    while r < line.len {
+        nb := line[r] & 255
+        if is_sp {
+            if nb != 32 && nb != 9 { <- }
+        } else if is_w {
+            if !aq_is_word_byte(nb) { <- }
+        } else {
+            if nb == 32 || nb == 9 || aq_is_word_byte(nb) { <- }
+        }
+        r += 1
+    }
+    *out_c0 = l
+    *out_c1 = r
+}
+
+fn aq_sel_f(cond bool, a f64, b f64) f64 {
+    if cond { << a }
+    << b
+}
+
+fn aq_order_sel(r0 int, c0 int, r1 int, c1 int, sr0 $&int, sc0 $&int, sr1 $&int, sc1 $&int) {
+    if r0 < r1 || (r0 == r1 && c0 <= c1) {
+        *sr0 = r0
+        *sc0 = c0
+        *sr1 = r1
+        *sc1 = c1
+    } else {
+        *sr0 = r1
+        *sc0 = c1
+        *sr1 = r0
+        *sc1 = c0
+    }
+}
+
 fn aq_draw_wifi_icon(base *raw u32, cx f64, base_y f64, rgb int, alpha int) {
     aq_fill_circle(base, cx, base_y, 1.55, rgb, alpha)
     cx_q4 := int(cx * 16.0 + 0.5)
@@ -2707,6 +2789,7 @@ fn aq_fmt_size(sz int) string {
 
 fn aq_file_kind(path &string) string {
     if aq_ends_with(path, ".xu") { << "XU Source Module (.xu)" }
+    if *path == "/bin/xu" { << "XU Native ELF64 Compiler" }
     if *path == "/bin/darwin_xnu.elf" { << "XU Darwin XNU Bundle" }
     if *path == "/bin/desktop_macos" { << "XU macOS Mach-O App" }
     if *path == "/bin/desktop_linux" { << "XU Linux ELF64 App" }
@@ -3221,11 +3304,65 @@ fn (d $&AqDesktop) render_terminal(base *raw u32, fstack &font.FontStack, atl $&
         start = end_idx - max_lines
     }
 
+    pfx_live := "dmy@XUOS " + d.term_cwd + " % "
+    prompt_live := pfx_live + d.term_input
+    max_t_idx := aq_sel_i(d.term_scroll == 0, d.term_lines.len, aq_max_i(0, end_idx - 1))
+
+    if d.term_click_mode > 0 {
+        rel_tr := aq_sel_i(d.term_click_my < wy + 42, -1, (d.term_click_my - (wy + 42)) / line_h)
+        hit_ti := aq_clamp_i(start + rel_tr, 0, max_t_idx)
+        $t_ln := ""
+        if hit_ti < d.term_lines.len { t_ln = d.term_lines[hit_ti] + "" } else { t_ln = prompt_live + "" }
+        hit_tc := aq_hit_code_col(base, fstack, atl, 12.8, false, &t_ln, f64(d.term_click_mx - (wx + 16)))
+        if d.term_click_mode == 1 {
+            d.term_sel_r0 = hit_ti
+            d.term_sel_c0 = hit_tc
+            d.term_sel_r1 = hit_ti
+            d.term_sel_c1 = hit_tc
+            d.term_sel_active = false
+            if hit_ti == d.term_lines.len && d.term_scroll == 0 && hit_tc >= pfx_live.len {
+                d.term_cursor = aq_clamp_i(hit_tc - pfx_live.len, 0, d.term_input.len)
+            }
+        } else if d.term_click_mode == 2 {
+            d.term_sel_r1 = hit_ti
+            d.term_sel_c1 = hit_tc
+            d.term_sel_active = d.term_sel_r0 != hit_ti || d.term_sel_c0 != hit_tc
+        } else if d.term_click_mode == 3 {
+            $w0 := 0
+            $w1 := 0
+            aq_word_bounds_at(&t_ln, hit_tc, $&w0, $&w1)
+            d.term_sel_r0 = hit_ti
+            d.term_sel_c0 = w0
+            d.term_sel_r1 = hit_ti
+            d.term_sel_c1 = w1
+            d.term_sel_active = w1 > w0
+        }
+        d.term_click_mode = 0
+    }
+
+    $tsr0 := 0
+    $tsc0 := 0
+    $tsr1 := 0
+    $tsc1 := 0
+    if d.term_sel_active {
+        aq_order_sel(d.term_sel_r0, d.term_sel_c0, d.term_sel_r1, d.term_sel_c1, $&tsr0, $&tsc0, $&tsr1, $&tsc1)
+    }
+
     $row := 0
     $idx := start
     while idx < end_idx {
         ln := d.term_lines[idx]
         ly := f64(wy + 42 + row * line_h)
+        if d.term_sel_active && idx >= tsr0 && idx <= tsr1 {
+            cs_t := aq_clamp_i(aq_sel_i(idx == tsr0, tsc0, 0), 0, ln.len)
+            ce_t := aq_clamp_i(aq_sel_i(idx == tsr1, tsc1, ln.len), 0, ln.len)
+            tx0 := math.max(f64(wx + 14), f64(wx + 16) + aq_measure_code_prefix(base, fstack, atl, 12.8, false, &ln, cs_t))
+            tx1 := math.min(f64(wx + ww - 16), f64(wx + 16) + aq_measure_code_prefix(base, fstack, atl, 12.8, false, &ln, ce_t) + aq_sel_f(idx < tsr1, 6.0, 0.0))
+            if tx1 > tx0 + 0.5 {
+                aq_fill_rrect(base, tx0, ly, math.max(3.0, tx1 - tx0), f64(line_h - 1), 3.0, XU_BRAND_500, 96)
+                aq_stroke_rrect(base, tx0, ly, math.max(3.0, tx1 - tx0), f64(line_h - 1), 3.0, 1.0, XU_BRAND_GLOW, 165)
+            }
+        }
         $col := 0xE2E8F0
         if strings.contains(&ln, " % ") { col = XU_BRAND_GLOW }
         else if strings.contains(&ln, "error:") || strings.contains(&ln, "not found") || strings.contains(&ln, "cannot ") { col = 0xFB7185 }
@@ -3239,11 +3376,24 @@ fn (d $&AqDesktop) render_terminal(base *raw u32, fstack &font.FontStack, atl $&
 
     if d.term_scroll == 0 {
         py := f64(wy + 42 + row * line_h)
-        pfx := "dmy@XUOS " + d.term_cwd + " % "
-        prompt := pfx + d.term_input
-        aq_draw_text_clipped(base, fstack, atl, f64(wx + 16), py, 12.8, XU_SUCCESS, 255, true, &prompt, wx + 12, wy + 36, wx + ww - 16, wy + wh - 6)
+        p_idx := d.term_lines.len
+        if d.term_sel_active && p_idx >= tsr0 && p_idx <= tsr1 {
+            cs_p := aq_clamp_i(aq_sel_i(p_idx == tsr0, tsc0, 0), 0, prompt_live.len)
+            ce_p := aq_clamp_i(aq_sel_i(p_idx == tsr1, tsc1, prompt_live.len), 0, prompt_live.len)
+            sub_p0 := prompt_live[0:cs_p]
+            sub_p1 := prompt_live[0:ce_p]
+            px0_w := aq_draw_text_span_clipped(base, fstack, atl, 100.0, 100.0, 12.8, 0xFFFFFF, 1, true, &sub_p0, 0, 0, 0, 0) - 100.0
+            px1_w := aq_draw_text_span_clipped(base, fstack, atl, 100.0, 100.0, 12.8, 0xFFFFFF, 1, true, &sub_p1, 0, 0, 0, 0) - 100.0
+            tx0_p := math.max(f64(wx + 14), f64(wx + 16) + px0_w)
+            tx1_p := math.min(f64(wx + ww - 16), f64(wx + 16) + px1_w)
+            if tx1_p > tx0_p + 0.5 {
+                aq_fill_rrect(base, tx0_p, py, math.max(3.0, tx1_p - tx0_p), f64(line_h - 1), 3.0, XU_BRAND_500, 96)
+                aq_stroke_rrect(base, tx0_p, py, math.max(3.0, tx1_p - tx0_p), f64(line_h - 1), 3.0, 1.0, XU_BRAND_GLOW, 165)
+            }
+        }
+        aq_draw_text_clipped(base, fstack, atl, f64(wx + 16), py, 12.8, XU_SUCCESS, 255, true, &prompt_live, wx + 12, wy + 36, wx + ww - 16, wy + wh - 6)
         cpos := aq_clamp_i(d.term_cursor, 0, d.term_input.len)
-        prefix := pfx + d.term_input[0:cpos]
+        prefix := pfx_live + d.term_input[0:cpos]
         pw := aq_draw_text_span_clipped(base, fstack, atl, 100.0, 100.0, 12.8, 0xFFFFFF, 1, true, &prefix, 0, 0, 0, 0) - 100.0
         cur_x := math.min(f64(wx + 16) + pw + 1.0, f64(wx + ww - 20))
         aq_fill_rrect(base, cur_x, py + 2.0, f64(aq_sel_i(cpos < d.term_input.len, 2, 7)), 14.5, 1.5, XU_BRAND_GLOW, 235)
@@ -3504,13 +3654,59 @@ fn (d $&AqDesktop) render_xu_editor(base *raw u32, fstack &font.FontStack, atl $
     d.ed_scroll = aq_clamp_i(d.ed_scroll, 0, max_sc)
 
     code_x := f64(wx + gutter_w + 10)
-    if d.ed_click_pending {
+    if d.ed_click_pending || d.ed_click_mode > 0 {
+        mode := aq_sel_i(d.ed_click_mode > 0, d.ed_click_mode, 1)
         d.ed_click_pending = false
-        rel_r := (d.ed_click_my - (cy0 + 6)) / line_h
+        d.ed_click_mode = 0
+        rel_r := aq_sel_i(d.ed_click_my < cy0 + 6, -1, (d.ed_click_my - (cy0 + 6)) / line_h)
         hit_r := aq_clamp_i(d.ed_scroll + rel_r, 0, d.ed_lines.len - 1)
-        hit_ln := d.ed_lines[hit_r]
-        d.ed_row = hit_r
-        d.ed_col = aq_hit_code_col(base, fstack, atl, 13.0, is_xu_src, &hit_ln, f64(d.ed_click_mx) - code_x)
+        hit_ln := d.ed_lines[hit_r] + ""
+        hit_c := aq_hit_code_col(base, fstack, atl, 13.0, is_xu_src, &hit_ln, f64(d.ed_click_mx) - code_x)
+        if mode == 1 {
+            d.ed_row = hit_r
+            d.ed_col = hit_c
+            d.ed_sel_r0 = hit_r
+            d.ed_sel_c0 = hit_c
+            d.ed_sel_active = false
+        } else if mode == 2 {
+            d.ed_row = hit_r
+            d.ed_col = hit_c
+            d.ed_sel_active = d.ed_sel_r0 != hit_r || d.ed_sel_c0 != hit_c
+        } else if mode == 3 {
+            $w0 := 0
+            $w1 := 0
+            aq_word_bounds_at(&hit_ln, hit_c, $&w0, $&w1)
+            d.ed_sel_r0 = hit_r
+            d.ed_sel_c0 = w0
+            d.ed_row = hit_r
+            d.ed_col = w1
+            d.ed_sel_active = w1 > w0
+        } else if mode == 4 {
+            d.ed_sel_r0 = hit_r
+            d.ed_sel_c0 = 0
+            d.ed_row = hit_r
+            d.ed_col = hit_ln.len
+            d.ed_sel_active = hit_ln.len > 0
+        }
+    }
+
+    $sr0 := 0
+    $sc0 := 0
+    $sr1 := 0
+    $sc1 := 0
+    $sel_chars := 0
+    if d.ed_sel_active {
+        r_a := aq_clamp_i(d.ed_sel_r0, 0, d.ed_lines.len - 1)
+        c_a := aq_clamp_i(d.ed_sel_c0, 0, d.ed_lines[r_a].len)
+        aq_order_sel(r_a, c_a, d.ed_row, d.ed_col, $&sr0, $&sc0, $&sr1, $&sc1)
+        if sr0 == sr1 {
+            sel_chars = sc1 - sc0
+        } else {
+            sel_chars = (d.ed_lines[sr0].len - sc0) + 1 + sc1
+            for mi in (sr0 + 1):sr1 {
+                sel_chars += d.ed_lines[mi].len + 1
+            }
+        }
     }
 
     $r := 0
@@ -3519,10 +3715,24 @@ fn (d $&AqDesktop) render_xu_editor(base *raw u32, fstack &font.FontStack, atl $
         ln := d.ed_lines[li]
         ly := f64(cy0 + 6 + r * line_h)
         is_cur_line := li == d.ed_row
-        if is_cur_line {
+        if is_cur_line && !d.ed_sel_active {
             aq_fill_rrect(base, f64(wx + gutter_w + 1), ly - 1.0, f64(ww - gutter_w - 12), f64(line_h), 0.0, aq_sel_i(d.dark_mode, 0x1E1A2C, 0xF1F5F9), 210)
             aq_fill_rrect(base, f64(wx + 1), ly - 1.0, 2.5, f64(line_h), 0.0, XU_BRAND_GLOW, 245)
+        } else if is_cur_line {
+            aq_fill_rrect(base, f64(wx + 1), ly - 1.0, 2.5, f64(line_h), 0.0, XU_BRAND_GLOW, 245)
         }
+
+        if d.ed_sel_active && li >= sr0 && li <= sr1 {
+            cs := aq_clamp_i(aq_sel_i(li == sr0, sc0, 0), 0, ln.len)
+            ce := aq_clamp_i(aq_sel_i(li == sr1, sc1, ln.len), 0, ln.len)
+            sx0 := math.max(f64(wx + gutter_w + 4), code_x + aq_measure_code_prefix(base, fstack, atl, 13.0, is_xu_src, &ln, cs))
+            sx1 := math.min(f64(wx + ww - 14), code_x + aq_measure_code_prefix(base, fstack, atl, 13.0, is_xu_src, &ln, ce) + aq_sel_f(li < sr1, 7.0, 0.0))
+            if sx1 > sx0 + 0.5 {
+                aq_fill_rrect(base, sx0, ly - 0.5, math.max(3.0, sx1 - sx0), f64(line_h - 1), 3.2, XU_BRAND_500, aq_sel_i(d.dark_mode, 102, 62))
+                aq_stroke_rrect(base, sx0, ly - 0.5, math.max(3.0, sx1 - sx0), f64(line_h - 1), 3.2, 1.0, XU_BRAND_GLOW, 175)
+            }
+        }
+
         lnum := str(li + 1)
         lnw := aq_text_width(fstack, atl, 11.4, &lnum)
         aq_text(base, fstack, atl, f64(wx + gutter_w - 8) - lnw, ly + 1.0, 11.4, aq_sel_i(is_cur_line, XU_BRAND_GLOW, sub), aq_sel_i(is_cur_line, 255, 165), is_cur_line, lnum)
@@ -3548,9 +3758,13 @@ fn (d $&AqDesktop) render_xu_editor(base *raw u32, fstack &font.FontStack, atl $
     diag_col := aq_sel_i(d.ed_diag_ok, XU_SUCCESS, XU_BRAND_GLOW)
     aq_fill_circle(base, f64(wx + 16), f64(sy + 14), 3.6, diag_col, 255)
     diag_s := d.ed_diag + ""
-    aq_draw_text_clipped(base, fstack, atl, f64(wx + 26), f64(sy + 6), 11.4, aq_sel_i(d.ed_diag_ok, sub, XU_BRAND_GLOW), 245, !d.ed_diag_ok, &diag_s, wx + 24, sy, wx + ww - 200, sy + 27)
+    aq_draw_text_clipped(base, fstack, atl, f64(wx + 26), f64(sy + 6), 11.4, aq_sel_i(d.ed_diag_ok, sub, XU_BRAND_GLOW), 245, !d.ed_diag_ok, &diag_s, wx + 24, sy, wx + ww - 236, sy + 27)
 
-    pos_s := "Ln " + str(d.ed_row + 1) + ", Col " + str(d.ed_col + 1) + " · " + aq_sel_s(is_xu_src, "XU 10-Token", "UTF-8 Text")
+    $sel_tag := ""
+    if d.ed_sel_active && sel_chars > 0 {
+        sel_tag = "Sel " + str(sel_chars) + " ch · "
+    }
+    pos_s := sel_tag + "Ln " + str(d.ed_row + 1) + ", Col " + str(d.ed_col + 1) + " · " + aq_sel_s(is_xu_src, "XU 10-Token", "UTF-8 Text")
     pw_s := aq_text_width(fstack, atl, 11.3, &pos_s)
     aq_draw_text_clipped(base, fstack, atl, f64(wx + ww - 18) - pw_s, f64(sy + 6), 11.3, sub, 235, false, &pos_s, wx + ww - 210, sy, wx + ww - 14, sy + 27)
 
@@ -3611,16 +3825,96 @@ fn (d $&AqDesktop) render_control_center(base *raw u32, fstack &font.FontStack, 
     aq_stroke_rrect(base, f64(cx), f64(cy), f64(cw), f64(ch), 16.0, 1.0, XU_BRAND_GLOW, 135)
 }
 
-// === Unified 8-Menu Bar & Cached Frosted Dropdown Primitives (`0=XU..7=Help`) ===
-fn aq_menu_x(menu_id int) int {
-    if menu_id == 0 { << 8 }
-    if menu_id == 1 { << 40 }
-    if menu_id == 2 { << 112 }
-    if menu_id == 3 { << 152 }
-    if menu_id == 4 { << 194 }
-    if menu_id == 5 { << 242 }
-    if menu_id == 6 { << 278 }
-    << 346
+// === Dynamic Per-Application Menu Responder Chain (`0=XU`, `1=ActiveApp`, `2..N=AppMenus`) ===
+fn aq_menu_drop_w() int {
+    << 296
+}
+
+pub fn (d &AqDesktop) active_app_id() int {
+    if d.desk_focused { << 0 }
+    tw := d.top_win()
+    if tw < 0 { << 0 }
+    << tw
+}
+
+pub fn (d &AqDesktop) has_real_xu() bool {
+    for fp in d.file_paths {
+        if fp == "/bin/xu" { << true }
+    }
+    << false
+}
+
+pub fn (d &AqDesktop) menu_titles() []string {
+    app := d.active_app_id()
+    if app == 4 {
+        << ["XU", "XU Editor", "File", "Edit", "Selection", "Build", "Window", "Help"]
+    }
+    if app == 2 {
+        << ["XU", "Terminal", "Shell", "Edit", "View", "Window", "Help"]
+    }
+    if app == 3 {
+        << ["XU", "Monitor", "View", "Diagnostics", "Window", "Help"]
+    }
+    if app == 1 {
+        << ["XU", "XUOS", "System", "Window", "Help"]
+    }
+    << ["XU", "Finder", "File", "Edit", "View", "Go", "Window", "Help"]
+}
+
+fn aq_est_menu_slot_w(s &string, bold bool) int {
+    $px := 0
+    for i in 0:s.len {
+        c := s[i] & 255
+        $cw := 7
+        if c == 32 { cw = 4 }
+        else if c == 105 || c == 108 || c == 73 || c == 46 { cw = 4 }
+        else if c == 116 || c == 102 || c == 114 || c == 106 { cw = 5 }
+        else if c == 109 || c == 119 || c == 77 || c == 87 { cw = 11 }
+        else if c >= 65 && c <= 90 { cw = 9 }
+        if bold && c != 32 { cw += 1 }
+        px += cw
+    }
+    $w := px + 20
+    if bold && w < 64 { w = 64 }
+    if !bold && w < 44 { w = 44 }
+    << w
+}
+
+pub fn (d &AqDesktop) menubar_slot_bounds(lo_out $&[]int, hi_out $&[]int) {
+    titles := d.menu_titles()
+    lo_out.push(6)
+    hi_out.push(40)
+    $cur_x := 42
+    for si in 1:titles.len {
+        lbl := titles[si]
+        sw := aq_est_menu_slot_w(&lbl, si == 1)
+        lo_out.push(cur_x)
+        hi_out.push(cur_x + sw)
+        cur_x += sw + 2
+    }
+}
+
+pub fn (d &AqDesktop) menubar_slot_x(menu_id int) int {
+    if menu_id <= 0 { << 8 }
+    $los := []int{}
+    $his := []int{}
+    d.menubar_slot_bounds($&los, $&his)
+    if menu_id >= 0 && menu_id < los.len {
+        << los[menu_id]
+    }
+    << 42
+}
+
+pub fn (d &AqDesktop) menubar_hit_menu(mx int) int {
+    $los := []int{}
+    $his := []int{}
+    d.menubar_slot_bounds($&los, $&his)
+    for i in 0:los.len {
+        if mx >= los[i] && mx < his[i] {
+            << i
+        }
+    }
+    << -1
 }
 
 fn aq_menu_dropdown_height(items &[]AqMenuItem) int {
@@ -3706,8 +4000,30 @@ pub fn (d $&AqDesktop) render_dropdown_cached_at(base *raw u32, sig_key int,
     }
 }
 
+fn (d &AqDesktop) window_menu_items() []AqMenuItem {
+    $items := []AqMenuItem{}
+    items.push(AqMenuItem{label: "Tile XU Editor & Terminal Split", shortcut: "", active: false, sep_after: false})
+    items.push(AqMenuItem{label: "Tile Finder & XU Editor Split", shortcut: "", active: false, sep_after: false})
+    items.push(AqMenuItem{label: "Restore Cascade Layout", shortcut: "", active: false, sep_after: true})
+    items.push(AqMenuItem{label: "Zoom / Restore Active Window", shortcut: "", active: false, sep_after: false})
+    items.push(AqMenuItem{label: "Minimize Active Window", shortcut: "Cmd+M", active: false, sep_after: true})
+    items.push(AqMenuItem{label: "Bring All Windows to Front", shortcut: "", active: false, sep_after: false})
+    << items
+}
+
+fn (d &AqDesktop) help_menu_items() []AqMenuItem {
+    $items := []AqMenuItem{}
+    items.push(AqMenuItem{label: "Keyboard & Mouse Shortcuts", shortcut: "F1", active: false, sep_after: true})
+    items.push(AqMenuItem{label: "Verify /bin/xu Native Compiler", shortcut: "", active: d.has_real_xu(), sep_after: false})
+    items.push(AqMenuItem{label: "Verify CodeSign & Seatbelt MAC", shortcut: "", active: false, sep_after: false})
+    items.push(AqMenuItem{label: "Verify WKdm VM Page Compressor", shortcut: "", active: false, sep_after: true})
+    items.push(AqMenuItem{label: "About XU Cyber-Oracle 24.0", shortcut: "", active: false, sep_after: false})
+    << items
+}
+
 fn (d &AqDesktop) menu_items(menu_id int) []AqMenuItem {
     $items := []AqMenuItem{}
+    app := d.active_app_id()
     if menu_id == 0 {
         items.push(AqMenuItem{label: "About XUOS Studio", shortcut: "", active: d.wins[1].vis == 1, sep_after: true})
         items.push(AqMenuItem{label: "Control Center & XU Theme...", shortcut: "", active: d.cc_open, sep_after: false})
@@ -3716,32 +4032,141 @@ fn (d &AqDesktop) menu_items(menu_id int) []AqMenuItem {
         items.push(AqMenuItem{label: "Run 60/60 Hardware Diagnostics", shortcut: "", active: false, sep_after: true})
         items.push(AqMenuItem{label: "Exit to Ring 0 Console", shortcut: "Esc", active: false, sep_after: false})
         items.push(AqMenuItem{label: "Shut Down XUOS...", shortcut: "", active: false, sep_after: false})
-    } else if menu_id == 1 {
-        tw := d.top_win()
-        $app_lbl := "About Finder"
-        if tw == 1 { app_lbl = "About XUOS Studio" }
-        else if tw == 2 { app_lbl = "About Terminal (zsh)" }
-        else if tw == 3 { app_lbl = "About Activity Monitor" }
-        else if tw == 4 { app_lbl = "About XU Code Editor" }
-        items.push(AqMenuItem{label: app_lbl, shortcut: "", active: false, sep_after: true})
-        items.push(AqMenuItem{label: "Open XU Code Editor", shortcut: "Cmd+E", active: d.wins[4].vis == 1, sep_after: false})
-        items.push(AqMenuItem{label: "Activity Monitor & os_log", shortcut: "", active: d.wins[3].vis == 1, sep_after: true})
-        items.push(AqMenuItem{label: "Hide Active Window", shortcut: "Cmd+M", active: false, sep_after: false})
+        << items
+    }
+    if menu_id == 1 {
+        $about_lbl := "About Finder"
+        $pref_lbl := "Finder Scope: XUOS HD & VirtIO-9P"
+        if app == 4 {
+            about_lbl = "About XU Code Editor"
+            pref_lbl = "Compiler: /bin/xu v0.16.5 (ELF64)"
+        } else if app == 2 {
+            about_lbl = "About Terminal (zsh + /bin/xu)"
+            pref_lbl = "Shell Profile: xterm-256color"
+        } else if app == 3 {
+            about_lbl = "About Activity Monitor"
+            pref_lbl = "Sampling: 120 Hz Mach Telemetry"
+        } else if app == 1 {
+            about_lbl = "About XUOS Studio"
+            pref_lbl = "Kernel: Hybrid XNU 24.0 (x86_64)"
+        }
+        items.push(AqMenuItem{label: about_lbl, shortcut: "", active: false, sep_after: true})
+        items.push(AqMenuItem{label: pref_lbl, shortcut: "", active: true, sep_after: true})
+        items.push(AqMenuItem{label: "Hide Active Application", shortcut: "Cmd+M", active: false, sep_after: false})
         items.push(AqMenuItem{label: "Show All Windows", shortcut: "", active: false, sep_after: true})
         items.push(AqMenuItem{label: "Close Active Window", shortcut: "Cmd+W", active: false, sep_after: false})
-    } else if menu_id == 2 {
+        << items
+    }
+
+    if app == 4 {
+        // === XU Code Editor Responder Chain (`File · Edit · Selection · Build · Window · Help`) ===
+        if menu_id == 2 {
+            items.push(AqMenuItem{label: "New .xu Source Module", shortcut: "Cmd+N", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Open /tmp/hello.xu", shortcut: "Cmd+O", active: d.ed_path == "/tmp/hello.xu", sep_after: true})
+            items.push(AqMenuItem{label: "Save Buffer to XuFS", shortcut: "Cmd+S", active: !d.ed_dirty, sep_after: false})
+            items.push(AqMenuItem{label: "Quick Look Active File", shortcut: "Space", active: d.ql_open, sep_after: true})
+            items.push(AqMenuItem{label: "Close XU Editor", shortcut: "Cmd+W", active: false, sep_after: false})
+        } else if menu_id == 3 {
+            items.push(AqMenuItem{label: "Cut Selection", shortcut: "Cmd+X", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Copy Selection", shortcut: "Cmd+C", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Paste Clipboard", shortcut: "Cmd+V", active: false, sep_after: true})
+            items.push(AqMenuItem{label: "Cut Current Line", shortcut: "Cmd+K", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Format .xu Indentation", shortcut: "", active: false, sep_after: false})
+        } else if menu_id == 4 {
+            items.push(AqMenuItem{label: "Select All Buffer", shortcut: "Cmd+A", active: false, sep_after: true})
+            items.push(AqMenuItem{label: "Select Current Line", shortcut: "Cmd+L", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Jump to File Top", shortcut: "Home", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Jump to File Bottom", shortcut: "End", active: false, sep_after: true})
+            items.push(AqMenuItem{label: "Clear Selection", shortcut: "", active: false, sep_after: false})
+        } else if menu_id == 5 {
+            items.push(AqMenuItem{label: "Check Syntax & Types (xu check)", shortcut: "F6", active: d.ed_diag_ok, sep_after: false})
+            items.push(AqMenuItem{label: "Build Native ELF64 (xu build)", shortcut: "F7", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Compile & Run Module (xu run)", shortcut: "Cmd+R", active: true, sep_after: true})
+            items.push(AqMenuItem{label: "Format & Save Buffer (xu fmt)", shortcut: "", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Inspect /bin/xu Toolchain Env", shortcut: "", active: d.has_real_xu(), sep_after: false})
+        } else if menu_id == 6 {
+            << d.window_menu_items()
+        } else if menu_id == 7 {
+            << d.help_menu_items()
+        }
+        << items
+    }
+
+    if app == 2 {
+        // === Terminal Responder Chain (`Shell · Edit · View · Window · Help`) ===
+        if menu_id == 2 {
+            items.push(AqMenuItem{label: "New Command Prompt", shortcut: "Ctrl+C", active: false, sep_after: true})
+            items.push(AqMenuItem{label: "Run /bin/xu --version", shortcut: "", active: d.has_real_xu(), sep_after: false})
+            items.push(AqMenuItem{label: "Run /bin/xu env", shortcut: "", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Compile & Run /tmp/hello.xu", shortcut: "Cmd+R", active: false, sep_after: true})
+            items.push(AqMenuItem{label: "Export Session to /tmp/term.log", shortcut: "", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Clear Scrollback", shortcut: "Ctrl+L", active: false, sep_after: true})
+            items.push(AqMenuItem{label: "Close Terminal", shortcut: "Cmd+W", active: false, sep_after: false})
+        } else if menu_id == 3 {
+            items.push(AqMenuItem{label: "Copy Transcript Selection", shortcut: "Cmd+C", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Paste into Prompt", shortcut: "Cmd+V", active: false, sep_after: true})
+            items.push(AqMenuItem{label: "Select All Transcript", shortcut: "Cmd+A", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Clear Input Line", shortcut: "Ctrl+U", active: false, sep_after: false})
+        } else if menu_id == 4 {
+            items.push(AqMenuItem{label: "XU Obsidian Dark Theme", shortcut: "Cmd+D", active: d.dark_mode, sep_after: false})
+            items.push(AqMenuItem{label: "XU Paper Light Theme", shortcut: "Cmd+D", active: !d.dark_mode, sep_after: true})
+            items.push(AqMenuItem{label: "Split Terminal & XU Editor", shortcut: "", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Zoom Terminal Window", shortcut: "", active: d.wins[2].zoomed, sep_after: false})
+        } else if menu_id == 5 {
+            << d.window_menu_items()
+        } else if menu_id == 6 {
+            << d.help_menu_items()
+        }
+        << items
+    }
+
+    if app == 3 {
+        // === Activity Monitor Responder Chain (`View · Diagnostics · Window · Help`) ===
+        if menu_id == 2 {
+            items.push(AqMenuItem{label: "CPU & Mach Scheduler Tab", shortcut: "1", active: d.act_tab == 0, sep_after: false})
+            items.push(AqMenuItem{label: "Memory & WKdm Compressor Tab", shortcut: "2", active: d.act_tab == 1, sep_after: false})
+            items.push(AqMenuItem{label: "Security & IOKit Registry Tab", shortcut: "3", active: d.act_tab == 2, sep_after: true})
+            items.push(AqMenuItem{label: "Toggle Dark / Light Appearance", shortcut: "Cmd+D", active: d.dark_mode, sep_after: false})
+        } else if menu_id == 3 {
+            items.push(AqMenuItem{label: "Spawn Kernel Worker Thread", shortcut: "", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Run WKdm VM Compressor Probe", shortcut: "", active: false, sep_after: false})
+            items.push(AqMenuItem{label: "Verify CodeSign & Seatbelt MAC", shortcut: "", active: false, sep_after: true})
+            items.push(AqMenuItem{label: "Refresh Live Kernel Telemetry", shortcut: "", active: false, sep_after: false})
+        } else if menu_id == 4 {
+            << d.window_menu_items()
+        } else if menu_id == 5 {
+            << d.help_menu_items()
+        }
+        << items
+    }
+
+    if app == 1 {
+        // === About XUOS Studio Responder Chain (`System · Window · Help`) ===
+        if menu_id == 2 {
+            items.push(AqMenuItem{label: "Switch ABI (Mach-O / ELF64)", shortcut: "", active: d.is_macos, sep_after: false})
+            items.push(AqMenuItem{label: "Open Control Center", shortcut: "", active: d.cc_open, sep_after: false})
+            items.push(AqMenuItem{label: "Open XUUI Studio (#ui/widgets)", shortcut: "", active: false, sep_after: true})
+            items.push(AqMenuItem{label: "Run 60/60 Subsystem Verification", shortcut: "", active: false, sep_after: false})
+        } else if menu_id == 3 {
+            << d.window_menu_items()
+        } else if menu_id == 4 {
+            << d.help_menu_items()
+        }
+        << items
+    }
+
+    // === Finder / Desktop Responder Chain (`File · Edit · View · Go · Window · Help`) ===
+    if menu_id == 2 {
         items.push(AqMenuItem{label: "New .xu Module in XU Editor", shortcut: "Cmd+E", active: false, sep_after: false})
         items.push(AqMenuItem{label: "New Note in XU Editor", shortcut: "Cmd+N", active: false, sep_after: true})
-        items.push(AqMenuItem{label: "Open Selected in XU Editor", shortcut: "Cmd+O", active: d.wins[4].vis == 1, sep_after: false})
+        items.push(AqMenuItem{label: "Open Selected Item", shortcut: "Cmd+O", active: false, sep_after: false})
         items.push(AqMenuItem{label: "Quick Look Preview", shortcut: "Space", active: d.ql_open, sep_after: true})
-        items.push(AqMenuItem{label: "Save File to XuFS", shortcut: "Cmd+S", active: false, sep_after: false})
-        items.push(AqMenuItem{label: "Close Active Window", shortcut: "Cmd+W", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Close Finder Window", shortcut: "Cmd+W", active: false, sep_after: false})
     } else if menu_id == 3 {
-        items.push(AqMenuItem{label: "Save Active Editor to XuFS", shortcut: "Cmd+S", active: false, sep_after: false})
-        items.push(AqMenuItem{label: "Check & Run Active .xu File", shortcut: "Cmd+R", active: false, sep_after: true})
-        items.push(AqMenuItem{label: "Format Active .xu Indentation", shortcut: "", active: false, sep_after: false})
-        items.push(AqMenuItem{label: "Clear Terminal Scrollback", shortcut: "Ctrl+L", active: false, sep_after: false})
-        items.push(AqMenuItem{label: "Run 'vm_stat' in Terminal", shortcut: "", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Copy Selection", shortcut: "Cmd+C", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Cut Selection", shortcut: "Cmd+X", active: false, sep_after: false})
+        items.push(AqMenuItem{label: "Paste Clipboard", shortcut: "Cmd+V", active: false, sep_after: true})
+        items.push(AqMenuItem{label: "Select All Desktop Icons", shortcut: "Cmd+A", active: false, sep_after: false})
     } else if menu_id == 4 {
         items.push(AqMenuItem{label: "XU Obsidian Dark Mode", shortcut: "Cmd+D", active: d.dark_mode, sep_after: false})
         items.push(AqMenuItem{label: "XU Paper Titanium Light", shortcut: "Cmd+D", active: !d.dark_mode, sep_after: true})
@@ -3754,37 +4179,30 @@ fn (d &AqDesktop) menu_items(menu_id int) []AqMenuItem {
         items.push(AqMenuItem{label: "Applications (/bin)", shortcut: "", active: d.finder_sect == 1, sep_after: false})
         items.push(AqMenuItem{label: "System Config (/etc)", shortcut: "", active: d.finder_sect == 2, sep_after: false})
         items.push(AqMenuItem{label: "Temp Workspace (/tmp)", shortcut: "", active: d.finder_sect == 3, sep_after: true})
-        items.push(AqMenuItem{label: "Open XU Code Editor", shortcut: "Cmd+E", active: d.top_win() == 4, sep_after: false})
-        items.push(AqMenuItem{label: "Open Terminal (zsh)", shortcut: "Cmd+T", active: d.top_win() == 2, sep_after: false})
+        items.push(AqMenuItem{label: "Open XU Code Editor", shortcut: "Cmd+E", active: d.wins[4].vis == 1, sep_after: false})
+        items.push(AqMenuItem{label: "Open Terminal (zsh)", shortcut: "Cmd+T", active: d.wins[2].vis == 1, sep_after: false})
     } else if menu_id == 6 {
-        items.push(AqMenuItem{label: "Tile XU Editor & Terminal Split", shortcut: "", active: false, sep_after: false})
-        items.push(AqMenuItem{label: "Tile Finder & XU Editor Split", shortcut: "", active: false, sep_after: false})
-        items.push(AqMenuItem{label: "Restore Cascade Layout", shortcut: "", active: false, sep_after: true})
-        items.push(AqMenuItem{label: "Zoom / Restore Active Window", shortcut: "", active: false, sep_after: false})
-        items.push(AqMenuItem{label: "Minimize Active Window", shortcut: "Cmd+M", active: false, sep_after: true})
-        items.push(AqMenuItem{label: "Bring All Windows to Front", shortcut: "", active: false, sep_after: false})
+        << d.window_menu_items()
     } else if menu_id == 7 {
-        items.push(AqMenuItem{label: "Keyboard & Mouse Shortcuts", shortcut: "F1", active: false, sep_after: true})
-        items.push(AqMenuItem{label: "Verify CodeSign & Seatbelt MAC", shortcut: "", active: false, sep_after: false})
-        items.push(AqMenuItem{label: "Verify WKdm VM Page Compressor", shortcut: "", active: false, sep_after: false})
-        items.push(AqMenuItem{label: "Verify launchd & libnotify IPC", shortcut: "", active: false, sep_after: true})
-        items.push(AqMenuItem{label: "About XU Cyber-Oracle 24.0", shortcut: "", active: false, sep_after: false})
+        << d.help_menu_items()
     }
     << items
 }
 
 fn (d &AqDesktop) dropdown_sig_key() int {
-    if d.menu_open < 0 || d.menu_open > 7 { << -1 }
-    << 1000 + d.menu_open * 16 + aq_sel_i(d.dark_mode, 8, 0) + d.wp_theme * 2 + aq_sel_i(d.top_win() >= 0, d.top_win(), 4) * 128
+    titles := d.menu_titles()
+    if d.menu_open < 0 || d.menu_open >= titles.len { << -1 }
+    << 1000 + d.menu_open * 16 + aq_sel_i(d.dark_mode, 8, 0) + d.wp_theme * 2 + d.active_app_id() * 256
 }
 
 fn (d $&AqDesktop) render_menubar_dropdown(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, mx int, my int) {
-    if d.menu_open < 0 || d.menu_open > 7 { << }
-    dx := aq_menu_x(d.menu_open)
+    titles := d.menu_titles()
+    if d.menu_open < 0 || d.menu_open >= titles.len { << }
+    dx := d.menubar_slot_x(d.menu_open)
     items := d.menu_items(d.menu_open)
     dark := d.dark_mode
     skey := d.dropdown_sig_key()
-    d.render_dropdown_cached_at(base, skey, fstack, atl, dark, dx, AQ_MENUBAR_H + 4, 276, &items, mx, my)
+    d.render_dropdown_cached_at(base, skey, fstack, atl, dark, dx, AQ_MENUBAR_H + 4, aq_menu_drop_w(), &items, mx, my)
 }
 
 fn (d $&AqDesktop) render_context_menu(base *raw u32, fstack &font.FontStack, atl $&font.GlyphAtlas, mx int, my int) {
@@ -3803,6 +4221,13 @@ fn (d $&AqDesktop) render_context_menu(base *raw u32, fstack &font.FontStack, at
         items.push("Clear Icon Selection")
         items.push("New .xu Module in /tmp...")
         items.push("Show Volume Info in Terminal")
+    } else if d.ctx_kind == 3 {
+        items.push("Copy Selection (Cmd+C)")
+        items.push("Cut Selection (Cmd+X)")
+        items.push("Paste Clipboard (Cmd+V)")
+        items.push("Select All Text (Cmd+A)")
+        items.push("Format .xu Indentation")
+        items.push("Check & Run .xu (Cmd+R)")
     } else {
         items.push("Open XU Code Editor")
         items.push("New .xu Module in /tmp...")
@@ -3886,11 +4311,53 @@ fn (d $&AqDesktop) render_quicklook(base *raw u32, fstack &font.FontStack, atl $
     aq_fill_rrect(base, bx, by, bw, bh, 10.0, card, 248)
     aq_stroke_rrect(base, bx, by, bw, bh, 10.0, 1.0, line_c, 215)
 
-    lines := strings.split(&d.ql_body, "\n")
+    $lines := strings.split(&d.ql_body, "\n")
+    if lines.len == 0 { lines.push("") }
     max_vis := aq_max_i(1, int((bh - 20.0) / 20.0))
     max_sc := aq_max_i(0, lines.len - max_vis)
     if d.ql_scroll > max_sc { d.ql_scroll = max_sc }
     if d.ql_scroll < 0 { d.ql_scroll = 0 }
+
+    if d.ql_click_mode > 0 {
+        qmode := d.ql_click_mode
+        d.ql_click_mode = 0
+        rel_qr := aq_sel_i(d.ql_click_my < int(by + 10.0), -1, (d.ql_click_my - int(by + 10.0)) / 20)
+        hit_qr := aq_clamp_i(d.ql_scroll + rel_qr, 0, lines.len - 1)
+        hit_qln := lines[hit_qr] + ""
+        hit_qc := aq_hit_code_col(base, fstack, atl, 13.0, is_xu_src, &hit_qln, f64(d.ql_click_mx) - (bx + 40.0))
+        if qmode == 1 {
+            d.ql_row = hit_qr
+            d.ql_col = hit_qc
+            d.ql_sel_r0 = hit_qr
+            d.ql_sel_c0 = hit_qc
+            d.ql_sel_active = false
+        } else if qmode == 2 {
+            d.ql_row = hit_qr
+            d.ql_col = hit_qc
+            d.ql_sel_active = d.ql_sel_r0 != hit_qr || d.ql_sel_c0 != hit_qc
+        } else if qmode == 3 {
+            $qw0 := 0
+            $qw1 := 0
+            aq_word_bounds_at(&hit_qln, hit_qc, $&qw0, $&qw1)
+            d.ql_sel_r0 = hit_qr
+            d.ql_sel_c0 = qw0
+            d.ql_row = hit_qr
+            d.ql_col = qw1
+            d.ql_sel_active = qw1 > qw0
+        }
+    }
+
+    $qsr0 := 0
+    $qsc0 := 0
+    $qsr1 := 0
+    $qsc1 := 0
+    if d.ql_sel_active {
+        qr_a := aq_clamp_i(d.ql_sel_r0, 0, lines.len - 1)
+        qc_a := aq_clamp_i(d.ql_sel_c0, 0, lines[qr_a].len)
+        qr_b := aq_clamp_i(d.ql_row, 0, lines.len - 1)
+        qc_b := aq_clamp_i(d.ql_col, 0, lines[qr_b].len)
+        aq_order_sel(qr_a, qc_a, qr_b, qc_b, $&qsr0, $&qsc0, $&qsr1, $&qsc1)
+    }
 
     $r := 0
     while r < max_vis && (d.ql_scroll + r) < lines.len {
@@ -3899,6 +4366,17 @@ fn (d $&AqDesktop) render_quicklook(base *raw u32, fstack &font.FontStack, atl $
         ly := by + 10.0 + f64(r * 20)
         lnum := str(li + 1)
         aq_text(base, fstack, atl, bx + 10.0, ly, 11.5, sub, 165, false, lnum)
+
+        if d.ql_sel_active && li >= qsr0 && li <= qsr1 {
+            qcs := aq_clamp_i(aq_sel_i(li == qsr0, qsc0, 0), 0, ln.len)
+            qce := aq_clamp_i(aq_sel_i(li == qsr1, qsc1, ln.len), 0, ln.len)
+            qsx0 := math.max(bx + 38.0, bx + 40.0 + aq_measure_code_prefix(base, fstack, atl, 13.0, is_xu_src, &ln, qcs))
+            qsx1 := math.min(bx + bw - 16.0, bx + 40.0 + aq_measure_code_prefix(base, fstack, atl, 13.0, is_xu_src, &ln, qce) + aq_sel_f(li < qsr1, 7.0, 0.0))
+            if qsx1 > qsx0 + 0.5 {
+                aq_fill_rrect(base, qsx0, ly - 0.5, math.max(3.0, qsx1 - qsx0), 19.0, 3.2, XU_BRAND_500, aq_sel_i(d.dark_mode, 102, 62))
+                aq_stroke_rrect(base, qsx0, ly - 0.5, math.max(3.0, qsx1 - qsx0), 19.0, 3.2, 1.0, XU_BRAND_GLOW, 175)
+            }
+        }
 
         if is_xu_src {
             _ := aq_draw_xu_syntax_line(base, fstack, atl, bx + 40.0, ly, 13.0, d.dark_mode, &ln, int(bx + 38.0), int(by + 6.0), int(bx + bw - 16.0), int(by + bh - 6.0))
@@ -3995,23 +4473,17 @@ fn (d $&AqDesktop) render_spotlight(base *raw u32, fstack &font.FontStack, atl $
 fn (d &AqDesktop) calc_menubar_sig(mx int, my int) int {
     $hov_slot := 0
     if my < AQ_MENUBAR_H && d.menu_open < 0 {
-        if mx >= 6 && mx < 40 { hov_slot = 1 }
-        else if mx >= 40 && mx < 110 { hov_slot = 2 }
-        else if mx >= 110 && mx < 151 { hov_slot = 3 }
-        else if mx >= 151 && mx < 193 { hov_slot = 4 }
-        else if mx >= 193 && mx < 241 { hov_slot = 5 }
-        else if mx >= 241 && mx < 277 { hov_slot = 6 }
-        else if mx >= 277 && mx < 345 { hov_slot = 7 }
-        else if mx >= 345 && mx < 396 { hov_slot = 8 }
-        else if mx >= 844 && mx <= 920 { hov_slot = 9 }
-        else if mx >= 924 && mx <= 948 { hov_slot = 10 }
-        else if mx >= 952 && mx <= 1036 { hov_slot = 11 }
-        else if mx >= 1040 && mx <= 1068 { hov_slot = 12 }
-        else if mx >= 1072 && mx <= 1108 { hov_slot = 13 }
+        hm := d.menubar_hit_menu(mx)
+        if hm >= 0 { hov_slot = 1 + hm }
+        else if mx >= 844 && mx <= 920 { hov_slot = 10 }
+        else if mx >= 924 && mx <= 948 { hov_slot = 11 }
+        else if mx >= 952 && mx <= 1036 { hov_slot = 12 }
+        else if mx >= 1040 && mx <= 1068 { hov_slot = 13 }
+        else if mx >= 1072 && mx <= 1108 { hov_slot = 14 }
     }
     secs := d.ticks_val / 1000
     free_mb := d.mem_tot_mb - d.mem_used_mb
-    $acc := hov_slot + (d.menu_open + 2) * 16 + (d.top_win() + 2) * 256
+    $acc := hov_slot + (d.menu_open + 2) * 16 + (d.active_app_id() + 2) * 256
     acc += aq_sel_i(d.dark_mode, 2048, 0) + aq_sel_i(d.is_macos, 4096, 0)
     acc += aq_sel_i(d.spotlight_open, 8192, 0) + aq_sel_i(d.cc_open, 16384, 0)
     acc += (free_mb & 255) * 32768 + ((secs % 3600) * 131)
@@ -4033,41 +4505,33 @@ fn (d $&AqDesktop) render_menubar_strip(base *raw u32, fstack &font.FontStack, a
     aq_fill_rrect(base, 0.0, f64(AQ_MENUBAR_H - 1), f64(AQ_W), 1.0, 0.0, aq_sel_i(d.dark_mode, XU_BRAND_500, 0x0F172A), aq_sel_i(d.dark_mode, 72, 34))
 
     hov_bar := my < AQ_MENUBAR_H && d.menu_open < 0
+    titles := d.menu_titles()
+    $los := []int{}
+    $his := []int{}
+    d.menubar_slot_bounds($&los, $&his)
 
-    // 0: Official XU Oracle Mark System Menu
-    if d.menu_open == 0 || (hov_bar && mx >= 6 && mx < 40) {
+    // 0: Global XU Oracle Mark System Menu
+    if d.menu_open == 0 || (hov_bar && mx >= los[0] && mx < his[0]) {
         aq_fill_rrect(base, 8.0, 3.0, 30.0, 22.0, 5.5, XU_BRAND_500, aq_sel_i(d.menu_open == 0, 130, 48))
     }
     aq_blit_rgba_sprite(base, &d.xu_menu_brand, 22, 22, 12, 3)
 
-    // 1: Bold Active Application Menu
-    top_w := d.top_win()
-    $app_nm := "Finder"
-    if top_w == 1 { app_nm = "XUOS" }
-    else if top_w == 2 { app_nm = "Terminal" }
-    else if top_w == 3 { app_nm = "Monitor" }
-    app_w := aq_text_width(fstack, atl, 13.4, &app_nm) + f64(app_nm.len) * 0.45
-    if d.menu_open == 1 || (hov_bar && mx >= 40 && mx < 110) {
-        aq_fill_rrect(base, 40.0, 3.0, math.max(58.0, app_w + 14.0), 22.0, 5.5, XU_BRAND_500, aq_sel_i(d.menu_open == 1, 130, 48))
-    }
-    aq_text(base, fstack, atl, 46.0, 5.5, 13.4, aq_sel_i(d.menu_open == 1, 0xFFFFFF, mb_fg), 255, true, app_nm)
-
-    // 2..7: Standard Menus (`File`, `Edit`, `View`, `Go`, `Window`, `Help`)
-    menus := ["File", "Edit", "View", "Go", "Window", "Help"]
-    menu_xs := [118.0, 158.0, 200.0, 248.0, 284.0, 352.0]
-    hit_lo := [110, 151, 193, 241, 277, 345]
-    hit_hi := [151, 193, 241, 277, 345, 396]
-    for mi_idx in 0:menus.len {
-        m := menus[mi_idx]
-        mx_cur := menu_xs[mi_idx]
-        mw := aq_text_width(fstack, atl, 13.2, &m)
-        m_id := mi_idx + 2
-        is_open := d.menu_open == m_id
-        is_hov := hov_bar && mx >= hit_lo[mi_idx] && mx < hit_hi[mi_idx]
+    // 1..N-1: Active Application Responder Chain Menus
+    for si in 1:titles.len {
+        lbl := titles[si]
+        lo := los[si]
+        hi := his[si]
+        slot_w := f64(hi - lo)
+        is_app := si == 1
+        is_open := d.menu_open == si
+        is_hov := hov_bar && mx >= lo && mx < hi
+        fsize := aq_sel_f(is_app, 13.4, 13.2)
+        mw := aq_text_width(fstack, atl, fsize, &lbl) + aq_sel_f(is_app, f64(lbl.len) * 0.42, 0.0)
         if is_open || is_hov {
-            aq_fill_rrect(base, mx_cur - 7.0, 3.0, mw + 14.0, 22.0, 5.0, XU_BRAND_500, aq_sel_i(is_open, 130, 46))
+            aq_fill_rrect(base, f64(lo), 3.0, slot_w, 22.0, 5.2, XU_BRAND_500, aq_sel_i(is_open, 132, 48))
         }
-        aq_text(base, fstack, atl, mx_cur, 5.5, 13.2, aq_sel_i(is_open, 0xFFFFFF, mb_fg), 245, is_open, m)
+        tx := f64(lo) + math.max(6.0, (slot_w - mw) * 0.5)
+        aq_text(base, fstack, atl, tx, 5.5, fsize, aq_sel_i(is_open, 0xFFFFFF, mb_fg), aq_sel_i(is_app, 255, 246), is_app || is_open, lbl)
     }
 
     $abi_short := "XU·ELF64"

@@ -1399,6 +1399,9 @@ fn shell_dispatch(buf *raw u8, len int, coop_ok bool) {
             <<
         }
     }
+    if user_try_shell_exec(buf, len) {
+        <<
+    }
     serial_puts("Unknown command: ")
     serial_put_buf(buf, len)
     serial_puts(" (type 'help')\n")

@@ -152,9 +152,9 @@ pub fn vmm_init() bool {
         *((pd + u64(0)) as *raw u64) = pt0 | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
         *((pd + u64(8)) as *raw u64) = pt1 | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
 
-        // Identity-map [4 MiB, 128 MiB) via 2 MiB huge pages at pd[2..63]
+        // Identity-map [4 MiB, 256 MiB) via 2 MiB huge pages at pd[2..127]
         $i := 2
-        while i < 64 {
+        while i < 128 {
             slot := (pd + u64(i * 8)) as *raw u64
             *slot = u64(i * 0x200000) | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_HUGE)
             i += 1
